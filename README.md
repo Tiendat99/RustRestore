@@ -1,11 +1,52 @@
 # Rust Restore
 
-[![CI](../../actions/workflows/ci.yml/badge.svg)](../../actions/workflows/ci.yml)
-[![Release](../../actions/workflows/release.yml/badge.svg)](../../actions/workflows/release.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/Tiendat99/RustRestore?label=Release&color=2ea44f)](https://github.com/Tiendat99/RustRestore/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/Tiendat99/RustRestore/total?label=Downloads&color=0078D6)](https://github.com/Tiendat99/RustRestore/releases)
+[![CI](https://github.com/Tiendat99/RustRestore/actions/workflows/ci.yml/badge.svg)](https://github.com/Tiendat99/RustRestore/actions/workflows/ci.yml)
+[![Release](https://github.com/Tiendat99/RustRestore/actions/workflows/release.yml/badge.svg)](https://github.com/Tiendat99/RustRestore/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#building-from-source)
+[![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#download-portable-zip)
 
 A fast, standalone, zero-dependency native Windows GUI tool written in Rust for backing up and restoring `C:` drive user data, developer environments, browser profiles, system configuration, and Winget app lists across Windows reinstalls.
+
+[Download ZIP](#download-portable-zip) · [Quick Start](#quick-start) · [Key Features](#key-features) · [How to Use](#how-to-use) · [Build from Source](#building-from-source) · [Contributing](#contributing)
+
+---
+
+## Download (Portable ZIP)
+
+> **[Download `RUST-RESTORE-win64-portable.zip` (Latest Release)](https://github.com/Tiendat99/RustRestore/releases/latest/download/RUST-RESTORE-win64-portable.zip)**
+>
+> • **Release Notes & Older Versions**: [GitHub Releases](https://github.com/Tiendat99/RustRestore/releases)
+> • **Verify File Integrity**: [`SHA256SUMS.txt`](https://github.com/Tiendat99/RustRestore/releases/latest/download/SHA256SUMS.txt)
+
+| Item | Details |
+| :--- | :--- |
+| **Package** | `RUST-RESTORE-win64-portable.zip` |
+| **Includes** | `Rust Restore.exe`, `README.txt`, `LICENSE`, `SHA256SUMS.txt` |
+| **Requirements** | Windows 10 / 11 (x64) — zero runtime dependencies, no installer |
+| **Self-Update** | Click **Check Update** in the toolbar anytime to download & verify new releases (`WinHTTP` + `SHA-256`) |
+
+### Quick Start
+
+1. **Download** [`RUST-RESTORE-win64-portable.zip`](https://github.com/Tiendat99/RustRestore/releases/latest/download/RUST-RESTORE-win64-portable.zip).
+2. **Extract** the ZIP anywhere — e.g. a USB drive, secondary partition, or `E:\Backup\Rust Restore\`.
+3. **Double-click `Rust Restore.exe`** to launch immediately.
+
+<details>
+<summary>Optional: Verify SHA-256 checksum &amp; Windows SmartScreen note</summary>
+
+Verify your downloaded ZIP against [`SHA256SUMS.txt`](https://github.com/Tiendat99/RustRestore/releases/latest/download/SHA256SUMS.txt) in PowerShell:
+
+```powershell
+(Get-FileHash .\RUST-RESTORE-win64-portable.zip -Algorithm SHA256).Hash.ToLower()
+```
+
+**Windows SmartScreen**: Because this open-source binary is not Authenticode-signed, Windows Defender SmartScreen may show *"Windows protected your PC"* on first launch. Click **More info → Run anyway**, verify the SHA-256 hash above, or [build locally from source](#building-from-source).
+
+</details>
+
+---
 
 ## Key Features
 
@@ -35,9 +76,9 @@ A fast, standalone, zero-dependency native Windows GUI tool written in Rust for 
 - **Manual-Only GitHub Self-Update (`Check Update`)**: Click **Check Update** in the top toolbar to check `Tiendat99/RustRestore` Releases on GitHub via Windows `WinHTTP` (zero background or startup network requests). When a newer version is available and confirmed by the user, `Rust Restore` downloads the portable package, verifies its SHA-256 hash via Windows CNG (`BCrypt`) against `SHA256SUMS.txt`, safely updates `Rust Restore.exe` in place, and restarts automatically.
 - **Zero External Runtime Dependencies**: Built purely on the Windows Win32 API (`windows-sys`), Common Controls v6 (`ComCtl32`), and Per-Monitor V2 DPI awareness (`SetProcessDpiAwarenessContext`), with a procedurally rendered multi-resolution icon (`16`, `32`, `48`, `256` px), embedded COFF `.rsrc` manifest, and `VS_VERSION_INFO` metadata—linking only against standard Windows system DLLs.
 
-## Portable Usage
+---
 
-Download `RUST-RESTORE-win64-portable.zip` from [Releases](../../releases) (or build locally with `.\scripts\build-portable.ps1`) and extract it anywhere (USB drive, secondary partition, or `E:\Backup\Rust Restore\`). Double-click `Rust Restore.exe`—no installation required.
+## How to Use
 
 Use the top toolbar to choose the **Backup Folder** (`Browse...` / `Open`), check your current privilege level (`Administrator` or `Standard`), click **Check Update** to manually check and apply GitHub portable updates, toggle **Theme: Dark / Light**, or switch between the 8 supported UI languages.
 
@@ -64,6 +105,8 @@ Use the top toolbar to choose the **Backup Folder** (`Browse...` / `Open`), chec
 3. **Package Managers & Logs**: Inspect live availability of `winget`, `scoop`, and `choco`, or open `AutoBackup.log`.
 
 > **Administrator Privileges Note**: `Rust Restore.exe` runs with `asInvoker` privileges by default. Standard user permissions are sufficient for most user folders, browsers, and dev tools. Right-click `Rust Restore.exe` and choose **Run as administrator** when restoring `C:\Windows\System32\drivers\etc\hosts`, `HKLM` registry entries (`HKLM_Run.reg`), or `%ProgramData%\Windhawk`.
+
+---
 
 ## Architecture
 
@@ -122,10 +165,20 @@ The release binary is output to `target\x86_64-pc-windows-gnu\release\rust-resto
 .\scripts\build-portable.ps1 -SkipTests -OutputDir .\dist\portable -Offline
 ```
 
+## Contributing
+
+Contributions are welcome! Anyone can fork this repository, create commits on a feature/fix branch, and open a Pull Request for review before merging into `main`:
+
+1. **Fork** [Tiendat99/RustRestore](https://github.com/Tiendat99/RustRestore/fork) on GitHub.
+2. Create a branch, commit your changes, and run the local verification suite (`cargo fmt --check`, `cargo clippy`, `cargo test`).
+3. Open a **Pull Request** targeting `main`. CI runs automatically, and `@Tiendat99` reviews every PR before merging.
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the full step-by-step Git guide and engineering guidelines, or open a [Bug Report / Feature Request](https://github.com/Tiendat99/RustRestore/issues/new/choose).
+
 ## Security & Privacy
 
 See [SECURITY.md](SECURITY.md) for important details regarding Administrator elevation boundaries, Windows DPAPI behavior for Chromium passwords, encrypted `snapshot.rrbak` archives, and WiFi plaintext key exports (`netsh ... key=clear`).
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT License](LICENSE). See [`CHANGELOG.md`](CHANGELOG.md) for version history.

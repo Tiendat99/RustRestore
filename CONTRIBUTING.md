@@ -46,6 +46,37 @@ cargo test --locked
 
 ## Pull Request Process
 
-1. Fork the repository and create a descriptive feature or bugfix branch.
-2. Keep changes focused and well-scoped.
-3. Fill out [`.github/pull_request_template.md`](.github/pull_request_template.md) when submitting your PR.
+All changes to `main` are reviewed by the maintainer (`@Tiendat99`) via Pull Requests. Anyone can fork the repository, commit changes on a branch, and submit a PR for review:
+
+1. **Fork the repository** on GitHub (`https://github.com/Tiendat99/RustRestore`).
+2. **Clone your fork** and track upstream `main`:
+
+   ```powershell
+   git clone https://github.com/<your-username>/RustRestore.git
+   cd RustRestore
+   git remote add upstream https://github.com/Tiendat99/RustRestore.git
+   ```
+
+3. **Create a focused feature or bugfix branch** (never commit directly to `main`):
+
+   ```powershell
+   git checkout -b feat/short-description
+   ```
+
+4. **Make your edits, verify locally, and commit**:
+
+   ```powershell
+   cargo fmt --check
+   cargo clippy --locked --all-targets -- -D warnings
+   cargo test --locked
+   git add -A
+   git commit -m "feat: clear summary of your change"
+   ```
+
+5. **Push to your fork and open a Pull Request** targeting `Tiendat99/RustRestore:main`:
+
+   ```powershell
+   git push -u origin feat/short-description
+   ```
+
+6. Fill out [`.github/pull_request_template.md`](.github/pull_request_template.md). Automated CI checks must pass, and `@Tiendat99` (via [`.github/CODEOWNERS`](.github/CODEOWNERS)) will review and approve before merging into `main`.

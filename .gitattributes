@@ -1,0 +1,12 @@
+# Normalize line endings across Windows, macOS, and Linux contributors
+* text=auto eol=lf
+*.ps1 text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets
+*.exe binary
+*.ico binary
+*.png binary
+*.zip binary
