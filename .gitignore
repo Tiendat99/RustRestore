@@ -1,0 +1,17 @@
+# Build artifacts
+/target/
+dist/
+
+# Procedurally generated icon (rebuilt by build.rs)
+assets/*.ico
+
+# Compiled Windows binaries and debug symbols
+*.exe
+*.pdb
+
+# Rustfmt backup files
+**/*.rs.bk
+
+# OS metadata
+.DS_Store
+Thumbs.db

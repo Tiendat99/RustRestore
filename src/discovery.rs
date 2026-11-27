@@ -1,0 +1,949 @@
+use std::collections::VecDeque;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+
+use crate::crypto::ENCRYPTED_ARCHIVE_FILE;
+use crate::fs_ops::{dir_size, format_bytes, is_reparse_point};
+use crate::i18n::{
+    builtin_item_texts, category_label, fmt_combo_snapshot, fmt_encrypted_subdir,
+    fmt_pkg_count_note, tr, Lang, K,
+};
+use crate::items::{EntryKind, Manifest, ManifestEntry, MANIFEST_FILE};
+use crate::theme::CellTone;
+use crate::win::{
+    parse_choco_packages, parse_scoop_packages, parse_winget_packages, remap_user_path, AppPackage,
+    PackageSource, WingetPackage,
+};
+
+const MAX_SCAN_DEPTH: usize = 3;
+const MAX_SCAN_DIRS: usize = 2000;
+
+pub struct SnapshotInfo {
+    pub snapshot_dir: PathBuf,
+    pub display_name: String,
+    pub manifest: Manifest,
+    pub size_bytes: u64,
+    pub encrypted: bool,
+    pub winget_packages: Vec<WingetPackage>,
+    pub scoop_packages: Vec<AppPackage>,
+    pub choco_packages: Vec<AppPackage>,
+}
+
+impl SnapshotInfo {
+    #[cfg(test)]
+    pub fn combo_label(&self) -> String {
+        self.combo_label_lang(Lang::En)
+    }
+
+    pub fn combo_label_lang(&self, lang: Lang) -> String {
+        let date = self
+            .manifest
+            .created_at
+            .get(..10)
+            .unwrap_or(&self.manifest.created_at);
+        fmt_combo_snapshot(
+            lang,
+            self.encrypted,
+            &self.display_name,
+            self.manifest.items.len(),
+            &format_bytes(self.size_bytes),
+            &self.manifest.username,
+            &self.manifest.hostname,
+            date,
+        )
+    }
+
+    pub fn all_packages(&self) -> Vec<AppPackage> {
+        let mut all: Vec<AppPackage> = self
+            .winget_packages
+            .iter()
+            .map(|p| AppPackage {
+                source: PackageSource::Winget,
+                id: p.id.clone(),
+                version: p.version.clone(),
+                extra: None,
+            })
+            .collect();
+        all.extend(self.scoop_packages.iter().cloned());
+        all.extend(self.choco_packages.iter().cloned());
+        all
+    }
+
+    pub fn default_package_keys(&self) -> Vec<String> {
+        self.all_packages()
+            .into_iter()
+            .filter(|p| {
+                p.source != PackageSource::Winget
+                    || (!p.id.starts_with("Microsoft.VCRedist")
+                        && !p.id.starts_with("Microsoft.EdgeWebView2"))
+            })
+            .map(|p| p.key())
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn default_winget_ids(&self) -> Vec<String> {
+        self.winget_packages
+            .iter()
+            .filter(|p| {
+                !p.id.starts_with("Microsoft.VCRedist")
+                    && !p.id.starts_with("Microsoft.EdgeWebView2")
+            })
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub fn format_restore_row<'a>(
+        &self,
+        entry: &'a ManifestEntry,
+    ) -> (&'a str, &'a str, String, String) {
+        let short_name = entry
+            .display
+            .split_once('|')
+            .map(|(_, r)| r.trim())
+            .unwrap_or(&entry.display);
+        let action = if entry.restorable {
+            entry.restore_note.clone()
+        } else {
+            "reference only".to_string()
+        };
+        let total_pkgs =
+            self.winget_packages.len() + self.scoop_packages.len() + self.choco_packages.len();
+        let notes = match entry.kind {
+            EntryKind::CustomPath => entry
+                .original_path
+                .as_deref()
+                .map(|o| {
+                    format!(
+                        "-> {}",
+                        remap_user_path(Path::new(o), &self.manifest.username).display()
+                    )
+                })
+                .unwrap_or_default(),
+            _ if entry.needs_admin => "Needs Administrator".to_string(),
+            _ if entry.id == "apps_list" && total_pkgs > 0 => {
+                format!(
+                    "{} pkg(s) (W:{}, S:{}, C:{})",
+                    total_pkgs,
+                    self.winget_packages.len(),
+                    self.scoop_packages.len(),
+                    self.choco_packages.len()
+                )
+            }
+            _ if self.encrypted => format!("{} (encrypted)", entry.subdir),
+            _ => entry.subdir.clone(),
+        };
+        (short_name, &entry.category, action, notes)
+    }
+
+    pub fn format_restore_row_lang(
+        &self,
+        entry: &ManifestEntry,
+        lang: Lang,
+    ) -> (String, String, String, String, CellTone, CellTone) {
+        let fallback_short = entry
+            .display
+            .split_once('|')
+            .map(|(_, r)| r.trim())
+            .unwrap_or(&entry.display);
+
+        let (short_name, cat, action) = match entry.kind {
+            EntryKind::BuiltIn => {
+                if let Some(t) = builtin_item_texts(lang, &entry.id) {
+                    let act = if entry.restorable {
+                        t.restore_note.to_string()
+                    } else {
+                        tr(lang, K::RefOnly).to_string()
+                    };
+                    (t.short_name.to_string(), t.category.to_string(), act)
+                } else {
+                    let act = if entry.restorable {
+                        entry.restore_note.clone()
+                    } else {
+                        tr(lang, K::RefOnly).to_string()
+                    };
+                    (
+                        fallback_short.to_string(),
+                        category_label(lang, &entry.category).to_string(),
+                        act,
+                    )
+                }
+            }
+            EntryKind::AppDataRoaming | EntryKind::AppDataLocal => {
+                let act = if !entry.restorable {
+                    tr(lang, K::RefOnly).to_string()
+                } else if entry.kind == EntryKind::AppDataRoaming {
+                    tr(lang, K::ActionCopyAppDataRoaming).to_string()
+                } else {
+                    tr(lang, K::ActionCopyAppDataLocal).to_string()
+                };
+                (
+                    fallback_short.to_string(),
+                    tr(lang, K::CatAppData).to_string(),
+                    act,
+                )
+            }
+            EntryKind::CustomPath => {
+                let act = if entry.restorable {
+                    tr(lang, K::ActionRestoreOrigPath).to_string()
+                } else {
+                    tr(lang, K::RefOnly).to_string()
+                };
+                (
+                    fallback_short.to_string(),
+                    tr(lang, K::CatCustom).to_string(),
+                    act,
+                )
+            }
+        };
+
+        let col2_tone = if !entry.restorable || entry.needs_admin {
+            CellTone::Amber
+        } else {
+            CellTone::Green
+        };
+
+        let total_pkgs =
+            self.winget_packages.len() + self.scoop_packages.len() + self.choco_packages.len();
+        let (notes, col3_tone) = match entry.kind {
+            EntryKind::CustomPath => (
+                entry
+                    .original_path
+                    .as_deref()
+                    .map(|o| {
+                        format!(
+                            "-> {}",
+                            remap_user_path(Path::new(o), &self.manifest.username).display()
+                        )
+                    })
+                    .unwrap_or_default(),
+                CellTone::Muted,
+            ),
+            _ if entry.needs_admin => (tr(lang, K::NeedsAdmin).to_string(), CellTone::Amber),
+            _ if entry.id == "apps_list" && total_pkgs > 0 => (
+                fmt_pkg_count_note(
+                    lang,
+                    total_pkgs,
+                    self.winget_packages.len(),
+                    self.scoop_packages.len(),
+                    self.choco_packages.len(),
+                ),
+                CellTone::Muted,
+            ),
+            _ if self.encrypted => (fmt_encrypted_subdir(lang, &entry.subdir), CellTone::Amber),
+            _ => (entry.subdir.clone(), CellTone::Muted),
+        };
+        (short_name, cat, action, notes, col2_tone, col3_tone)
+    }
+}
+
+/// Normalize user-entered Backup Folder text (strips surrounding quotes from Explorer "Copy as path").
+pub fn clean_root_input(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.len() == 2
+        && trimmed.as_bytes()[1] == b':'
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return PathBuf::from(format!(r"{}\", trimmed));
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn resolve_default_backup_root() -> PathBuf {
+    let exe = env::current_exe().ok();
+    let exe_dir = exe.as_deref().and_then(Path::parent);
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_default_backup_root_from(exe_dir, Path::new(r"E:\Backup"), &cwd)
+}
+
+pub fn resolve_default_backup_root_from(
+    exe_dir: Option<&Path>,
+    fallback_e: &Path,
+    cwd: &Path,
+) -> PathBuf {
+    if let Some(dir) = exe_dir {
+        if has_direct_snapshots(dir) {
+            return dir.to_path_buf();
+        }
+        if let Some(sub) = find_nested_snapshot_container(dir) {
+            return sub;
+        }
+        if is_named_backup_dir(dir) {
+            return dir.to_path_buf();
+        }
+        // If placed inside "...\Backup\Rust Restore\Rust Restore.exe", check parent & its Backup Data subfolder
+        if let Some(parent) = dir.parent() {
+            if has_direct_snapshots(parent) {
+                return parent.to_path_buf();
+            }
+            if let Some(sub) = find_nested_snapshot_container(parent) {
+                return sub;
+            }
+            if is_named_backup_dir(parent) {
+                return parent.to_path_buf();
+            }
+        }
+    }
+
+    if has_direct_snapshots(fallback_e) {
+        return fallback_e.to_path_buf();
+    }
+    if let Some(sub) = find_nested_snapshot_container(fallback_e) {
+        return sub;
+    }
+    if fallback_e.exists() || fallback_e.parent().is_some_and(Path::exists) {
+        return fallback_e.to_path_buf();
+    }
+    cwd.join("Backups")
+}
+
+fn is_named_backup_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Backup") || n.eq_ignore_ascii_case("Backups"))
+}
+
+fn has_direct_snapshots(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            return false;
+        };
+        !is_reparse_point(&meta) && meta.is_dir() && p.join(MANIFEST_FILE).is_file()
+    })
+}
+
+fn find_nested_snapshot_container(dir: &Path) -> Option<PathBuf> {
+    for preferred in ["Backup Data", "Backups", "Backup"] {
+        let cand = dir.join(preferred);
+        if cand.is_dir() && has_direct_snapshots(&cand) {
+            return Some(cand);
+        }
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return None;
+    };
+    let mut matches = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if is_reparse_point(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if should_skip_scan_dir(&name) {
+            continue;
+        }
+        if has_direct_snapshots(&p) {
+            matches.push(p);
+            if matches.len() > 1 {
+                return None;
+            }
+        }
+    }
+    matches.into_iter().next()
+}
+
+fn should_skip_scan_dir(name: &str) -> bool {
+    if name.starts_with('.') {
+        return true;
+    }
+    const SKIP_DIRS: &[&str] = &[
+        "$recycle.bin",
+        "system volume information",
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "target",
+        "node_modules",
+        // Snapshot internal folders (skip descending if manifest is absent)
+        "appdata",
+        "appdata_local",
+        "appdata_roaming",
+        "apps",
+        "browsers",
+        "dev",
+        "gaming",
+        "licenses",
+        "network",
+        "system",
+        "userfolders",
+        "custom",
+    ];
+    SKIP_DIRS.iter().any(|s| name.eq_ignore_ascii_case(s))
+}
+
+pub fn discover_snapshots(root: &Path) -> Vec<SnapshotInfo> {
+    let mut out = Vec::new();
+    if root.as_os_str().is_empty() || !root.is_dir() {
+        return out;
+    }
+
+    // If user selected a snapshot folder directly, load it right away without descending into it.
+    if let Some(snap) = try_load_snapshot(root, root) {
+        out.push(snap);
+        return out;
+    }
+
+    let mut queue = VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+    let mut visited = 0usize;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth >= MAX_SCAN_DEPTH || visited >= MAX_SCAN_DIRS {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if visited >= MAX_SCAN_DIRS {
+                break;
+            }
+            let sub = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&sub) else {
+                continue;
+            };
+            if is_reparse_point(&meta) || !meta.is_dir() {
+                continue;
+            }
+            visited += 1;
+
+            if let Some(snap) = try_load_snapshot(&sub, root) {
+                out.push(snap);
+                continue;
+            }
+
+            if depth + 1 < MAX_SCAN_DEPTH {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !should_skip_scan_dir(&name) {
+                    queue.push_back((sub, depth + 1));
+                }
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        b.manifest
+            .created_at
+            .cmp(&a.manifest.created_at)
+            .then_with(|| b.display_name.cmp(&a.display_name))
+    });
+    out
+}
+
+fn try_load_snapshot(dir: &Path, root: &Path) -> Option<SnapshotInfo> {
+    let mpath = dir.join(MANIFEST_FILE);
+    if !mpath.is_file() {
+        return None;
+    }
+    let content = fs::read_to_string(&mpath).ok()?;
+    let manifest: Manifest = serde_json::from_str(content.trim_start_matches('\u{FEFF}')).ok()?;
+    let encrypted = manifest.encrypted || dir.join(ENCRYPTED_ARCHIVE_FILE).is_file();
+    let size_bytes = dir_size(dir);
+    let apps_dir = dir.join("Apps");
+    let winget_packages = parse_winget_packages(&apps_dir.join("WingetApps.json"));
+    let scoop_packages = parse_scoop_packages(&apps_dir.join("ScoopApps.json"));
+    let choco_packages = parse_choco_packages(&apps_dir.join("ChocoApps.json"));
+    let folder_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| dir.to_string_lossy().to_string());
+    let display_name = dir
+        .strip_prefix(root)
+        .ok()
+        .map(|rel| rel.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(folder_name);
+
+    Some(SnapshotInfo {
+        snapshot_dir: dir.to_path_buf(),
+        display_name,
+        manifest,
+        size_bytes,
+        encrypted,
+        winget_packages,
+        scoop_packages,
+        choco_packages,
+    })
+}
+
+pub fn save_manifest(snapshot_dir: &Path, manifest: &Manifest) -> Result<()> {
+    let json = serde_json::to_string_pretty(manifest).context("serialize manifest")?;
+    fs::write(snapshot_dir.join(MANIFEST_FILE), json).context("write backup_manifest.json")
+}
+
+/// Remove a single entry from `snapshot` (deleting its plaintext folder if safe) and rewrite manifest.
+#[cfg(test)]
+pub fn delete_entry_from_snapshot(snap: &mut SnapshotInfo, entry_index: usize) -> Result<()> {
+    delete_entry_from_snapshot_lang(snap, entry_index, Lang::En)
+}
+
+pub fn delete_entry_from_snapshot_lang(
+    snap: &mut SnapshotInfo,
+    entry_index: usize,
+    lang: Lang,
+) -> Result<()> {
+    if snap.encrypted {
+        bail!("{}", tr(lang, K::ErrSnapEncDelete));
+    }
+    if entry_index >= snap.manifest.items.len() {
+        bail!("{}", tr(lang, K::ErrEntryOutOfRange));
+    }
+    let removed = snap.manifest.items.remove(entry_index);
+    let subdir_still_shared = snap
+        .manifest
+        .items
+        .iter()
+        .any(|e| e.subdir.eq_ignore_ascii_case(&removed.subdir));
+    if !subdir_still_shared && !removed.subdir.is_empty() {
+        let target = snap.snapshot_dir.join(&removed.subdir);
+        if target.exists() {
+            if target.is_dir() {
+                fs::remove_dir_all(&target)
+                    .with_context(|| format!("Failed to delete {}", target.display()))?;
+            } else {
+                fs::remove_file(&target)
+                    .with_context(|| format!("Failed to delete {}", target.display()))?;
+            }
+        }
+    }
+    save_manifest(&snap.snapshot_dir, &snap.manifest)?;
+    snap.size_bytes = dir_size(&snap.snapshot_dir);
+    Ok(())
+}
+
+/// Update `original_path` of a CustomPath entry inside `backup_manifest.json`.
+#[cfg(test)]
+pub fn update_custom_entry_target(
+    snap: &mut SnapshotInfo,
+    entry_index: usize,
+    new_path: &str,
+) -> Result<()> {
+    update_custom_entry_target_lang(snap, entry_index, new_path, Lang::En)
+}
+
+pub fn update_custom_entry_target_lang(
+    snap: &mut SnapshotInfo,
+    entry_index: usize,
+    new_path: &str,
+    lang: Lang,
+) -> Result<()> {
+    let trimmed = new_path.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        bail!("{}", tr(lang, K::ErrTargetEmpty));
+    }
+    let entry = snap
+        .manifest
+        .items
+        .get_mut(entry_index)
+        .with_context(|| tr(lang, K::ErrEntryOutOfRange).to_string())?;
+    if entry.kind != EntryKind::CustomPath {
+        bail!("{}", tr(lang, K::ErrOnlyCustomEditable));
+    }
+    entry.original_path = Some(trimmed.to_string());
+    entry.display = format!("Custom | {}", trimmed);
+    save_manifest(&snap.snapshot_dir, &snap.manifest)
+}
+
+/// Delete an entire snapshot directory after confirming it contains `backup_manifest.json`.
+pub fn delete_snapshot_dir(snapshot_dir: &Path) -> Result<()> {
+    delete_snapshot_dir_lang(snapshot_dir, Lang::En)
+}
+
+pub fn delete_snapshot_dir_lang(snapshot_dir: &Path, lang: Lang) -> Result<()> {
+    if !snapshot_dir.join(MANIFEST_FILE).is_file() {
+        bail!("{}", tr(lang, K::ErrNoManifestDelete));
+    }
+    fs::remove_dir_all(snapshot_dir)
+        .with_context(|| format!("Failed to delete snapshot {}", snapshot_dir.display()))
+}
+
+/// Delete oldest `Backup_YYYY-MM-DD_*` snapshots directly under `root` beyond `keep_last_n`.
+pub fn prune_old_snapshots(root: &Path, keep_last_n: usize) -> Vec<PathBuf> {
+    if keep_last_n == 0 || !root.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut timestamped: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("Backup_20") && !name.starts_with("Backup_19") {
+            continue;
+        }
+        if let Some(snap) = try_load_snapshot(&p, root) {
+            timestamped.push((snap.manifest.created_at, p));
+        }
+    }
+    timestamped.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut deleted = Vec::new();
+    for (_, path) in timestamped.into_iter().skip(keep_last_n) {
+        if delete_snapshot_dir(&path).is_ok() {
+            deleted.push(path);
+        }
+    }
+    deleted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::items::EntryKind;
+
+    fn write_test_manifest(snap_dir: &Path, created_at: &str, with_bom: bool) {
+        fs::create_dir_all(snap_dir.join("Apps")).unwrap();
+        let manifest = Manifest {
+            schema_version: 1,
+            created_at: created_at.into(),
+            hostname: "TESTPC".into(),
+            username: "Admin".into(),
+            encrypted: false,
+            items: vec![ManifestEntry {
+                id: "apps_list".into(),
+                display: "Apps | Installed Apps".into(),
+                category: "Apps".into(),
+                subdir: "Apps".into(),
+                restorable: true,
+                restore_note: "winget".into(),
+                kind: EntryKind::BuiltIn,
+                target_name: None,
+                original_path: None,
+                needs_admin: false,
+            }],
+        };
+        let mut json = serde_json::to_string_pretty(&manifest).unwrap();
+        if with_bom {
+            json = format!("\u{FEFF}{}", json);
+        }
+        fs::write(snap_dir.join(MANIFEST_FILE), json).unwrap();
+    }
+
+    #[test]
+    fn clean_root_input_strips_quotes_and_fixes_drive_only() {
+        assert_eq!(
+            clean_root_input(r#"  "E:\Backup\Backup Data"  "#),
+            PathBuf::from(r"E:\Backup\Backup Data")
+        );
+        assert_eq!(clean_root_input("E:"), PathBuf::from(r"E:\"));
+    }
+
+    #[test]
+    fn resolve_default_backup_root_finds_nested_backup_data() {
+        let base = std::env::temp_dir().join(format!("gui_root_nested_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let exe_dir = base.join("Backup").join("Rust Restore");
+        let snap_dir = base
+            .join("Backup")
+            .join("Backup Data")
+            .join("Backup_2026-11-26_224559");
+        fs::create_dir_all(&exe_dir).unwrap();
+        write_test_manifest(&snap_dir, "2026-11-26T22:45:59", false);
+
+        let resolved =
+            resolve_default_backup_root_from(Some(&exe_dir), &base.join("NonExistent"), &base);
+        assert_eq!(resolved, base.join("Backup").join("Backup Data"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_default_backup_root_falls_back_to_parent_backup_when_empty() {
+        let base = std::env::temp_dir().join(format!("gui_root_empty_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let exe_dir = base.join("Backup").join("Rust Restore");
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        let resolved =
+            resolve_default_backup_root_from(Some(&exe_dir), &base.join("NonExistent"), &base);
+        assert_eq!(resolved, base.join("Backup"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_snapshots_handles_direct_nested_bom_and_sorting() {
+        let base = std::env::temp_dir().join(format!("gui_discover_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let backup_root = base.join("Backup");
+        let snap_old = backup_root
+            .join("Backup Data")
+            .join("Backup_2026-11-25_100000");
+        let snap_new = backup_root.join("Backup Data").join("CustomNamedBackup");
+        write_test_manifest(&snap_old, "2026-11-25T10:00:00", false);
+        write_test_manifest(&snap_new, "2026-11-26T22:45:59", true);
+        // Should be skipped during discovery without breaking anything
+        fs::create_dir_all(backup_root.join(".agent")).unwrap();
+        fs::create_dir_all(backup_root.join("Rust Restore")).unwrap();
+
+        // Depth 2: selecting "Backup" finds snapshots inside "Backup Data"
+        let from_parent = discover_snapshots(&backup_root);
+        assert_eq!(from_parent.len(), 2);
+        assert_eq!(from_parent[0].snapshot_dir, snap_new);
+        assert_eq!(
+            from_parent[0].display_name,
+            r"Backup Data\CustomNamedBackup"
+        );
+        assert_eq!(from_parent[1].snapshot_dir, snap_old);
+
+        // Depth 3: selecting drive-level root finds snapshots under Backup/Backup Data
+        let from_drive = discover_snapshots(&base);
+        assert_eq!(from_drive.len(), 2);
+        assert_eq!(from_drive[0].snapshot_dir, snap_new);
+
+        // Depth 1: selecting "Backup Data" directly
+        let from_data = discover_snapshots(&backup_root.join("Backup Data"));
+        assert_eq!(from_data.len(), 2);
+        assert_eq!(from_data[0].display_name, "CustomNamedBackup");
+
+        // Depth 0: selecting the snapshot folder itself directly
+        let from_direct = discover_snapshots(&snap_new);
+        assert_eq!(from_direct.len(), 1);
+        assert_eq!(from_direct[0].snapshot_dir, snap_new);
+        assert_eq!(from_direct[0].display_name, "CustomNamedBackup");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_snapshots_ignores_corrupted_manifests_without_breaking_siblings() {
+        let base =
+            std::env::temp_dir().join(format!("discovery_corrupt_manifest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let valid_snap = base.join("Backup_Valid");
+        write_test_manifest(&valid_snap, "2026-11-26T12:00:00", false);
+
+        let corrupt_snap = base.join("Backup_Corrupt");
+        fs::create_dir_all(&corrupt_snap).unwrap();
+        fs::write(corrupt_snap.join(MANIFEST_FILE), "{not valid json").unwrap();
+
+        let empty_snap = base.join("Backup_EmptyManifest");
+        fs::create_dir_all(&empty_snap).unwrap();
+        fs::write(empty_snap.join(MANIFEST_FILE), "").unwrap();
+
+        let snaps = discover_snapshots(&base);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].snapshot_dir, valid_snap);
+        assert_eq!(snaps[0].display_name, "Backup_Valid");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discover_snapshots_enforces_max_depth_and_skips_excluded_dirs() {
+        let base =
+            std::env::temp_dir().join(format!("discovery_depth_and_skip_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let depth3_snap = base.join("l1").join("l2").join("depth3_snap");
+        write_test_manifest(&depth3_snap, "2026-11-26T12:00:00", false);
+
+        let depth4_snap = base.join("d1").join("d2").join("d3").join("depth4_snap");
+        write_test_manifest(&depth4_snap, "2026-11-26T13:00:00", false);
+
+        for skipped in ["AppData_Local", ".git", "target"] {
+            let hidden_snap = base.join(skipped).join("ignored_snap");
+            write_test_manifest(&hidden_snap, "2026-11-26T14:00:00", false);
+        }
+
+        let snaps = discover_snapshots(&base);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].snapshot_dir, depth3_snap);
+        assert_eq!(snaps[0].display_name, r"l1\l2\depth3_snap");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn snapshot_info_filters_winget_and_formats_labels_and_rows() {
+        let snap = SnapshotInfo {
+            snapshot_dir: PathBuf::from(r"E:\Backup\Backup_2026-11-26_224559"),
+            display_name: "Backup_2026-11-26_224559".into(),
+            manifest: Manifest {
+                schema_version: 1,
+                created_at: "2026-11-26T22:45:59".into(),
+                hostname: "WORKSTATION".into(),
+                username: "OldUser_Test_XYZ".into(),
+                encrypted: false,
+                items: vec![
+                    ManifestEntry {
+                        id: "apps_list".into(),
+                        display: "Apps   | Installed Apps List".into(),
+                        category: "Apps".into(),
+                        subdir: "Apps".into(),
+                        restorable: true,
+                        restore_note: "winget reinstall picker".into(),
+                        kind: EntryKind::BuiltIn,
+                        target_name: None,
+                        original_path: None,
+                        needs_admin: false,
+                    },
+                    ManifestEntry {
+                        id: "hosts".into(),
+                        display: "Sys    | Hosts File".into(),
+                        category: "System".into(),
+                        subdir: r"System\Hosts".into(),
+                        restorable: true,
+                        restore_note: "copy back (needs Admin)".into(),
+                        kind: EntryKind::BuiltIn,
+                        target_name: None,
+                        original_path: None,
+                        needs_admin: true,
+                    },
+                    ManifestEntry {
+                        id: "custom::0".into(),
+                        display: "Custom | My Desktop".into(),
+                        category: "Custom".into(),
+                        subdir: r"Custom\0_Desktop".into(),
+                        restorable: true,
+                        restore_note: "restore to original path".into(),
+                        kind: EntryKind::CustomPath,
+                        target_name: Some("Desktop".into()),
+                        original_path: Some(r"C:\Users\OldUser_Test_XYZ\Desktop".into()),
+                        needs_admin: false,
+                    },
+                    ManifestEntry {
+                        id: "store_apps".into(),
+                        display: "Apps   | Microsoft Store Apps List".into(),
+                        category: "Apps".into(),
+                        subdir: "Apps".into(),
+                        restorable: false,
+                        restore_note: "manual export".into(),
+                        kind: EntryKind::BuiltIn,
+                        target_name: None,
+                        original_path: None,
+                        needs_admin: false,
+                    },
+                ],
+            },
+            size_bytes: 2048,
+            encrypted: false,
+            winget_packages: vec![
+                WingetPackage {
+                    id: "7zip.7zip".into(),
+                    version: Some("24.08".into()),
+                },
+                WingetPackage {
+                    id: "Microsoft.VCRedist.2015+.x64".into(),
+                    version: None,
+                },
+                WingetPackage {
+                    id: "Microsoft.EdgeWebView2Runtime".into(),
+                    version: None,
+                },
+                WingetPackage {
+                    id: "Git.Git".into(),
+                    version: Some("2.47".into()),
+                },
+            ],
+            scoop_packages: Vec::new(),
+            choco_packages: Vec::new(),
+        };
+
+        assert_eq!(snap.default_winget_ids(), vec!["7zip.7zip", "Git.Git"]);
+        assert_eq!(
+            snap.combo_label(),
+            "Backup_2026-11-26_224559  —  4 items, 2 KB, OldUser_Test_XYZ@WORKSTATION (2026-11-26)"
+        );
+
+        let (name, cat, action, notes) = snap.format_restore_row(&snap.manifest.items[0]);
+        assert_eq!(name, "Installed Apps List");
+        assert_eq!(cat, "Apps");
+        assert_eq!(action, "winget reinstall picker");
+        assert_eq!(notes, "4 pkg(s) (W:4, S:0, C:0)");
+
+        let (_, _, _, admin_notes) = snap.format_restore_row(&snap.manifest.items[1]);
+        assert_eq!(admin_notes, "Needs Administrator");
+
+        let expected_remap = format!(
+            "-> {}",
+            crate::win::user_profile().join("Desktop").display()
+        );
+        let (_, _, _, custom_notes) = snap.format_restore_row(&snap.manifest.items[2]);
+        assert_eq!(custom_notes, expected_remap);
+
+        let (ref_name, _, ref_action, ref_notes) = snap.format_restore_row(&snap.manifest.items[3]);
+        assert_eq!(ref_name, "Microsoft Store Apps List");
+        assert_eq!(ref_action, "reference only");
+        assert_eq!(ref_notes, "Apps");
+
+        let mut snap_no_apps = snap;
+        snap_no_apps.winget_packages.clear();
+        snap_no_apps.manifest.created_at = "short".into();
+        let (_, _, _, fallback_notes) =
+            snap_no_apps.format_restore_row(&snap_no_apps.manifest.items[0]);
+        assert_eq!(fallback_notes, "Apps");
+        assert!(snap_no_apps.combo_label().ends_with("(short)"));
+    }
+
+    #[test]
+    fn snapshot_entry_edit_delete_and_retention_pruning_work_safely() {
+        let base = std::env::temp_dir().join(format!("snap_edit_prune_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+
+        let s1 = root.join("Backup_2026-01-01_100000");
+        let s2 = root.join("Backup_2026-01-02_100000");
+        let s3 = root.join("Backup_2026-01-03_100000");
+        let latest = root.join("Backup_Latest");
+        let unrelated = root.join("KeepMe");
+        write_test_manifest(&s1, "2026-01-01T10:00:00", false);
+        write_test_manifest(&s2, "2026-01-02T10:00:00", false);
+        write_test_manifest(&s3, "2026-01-03T10:00:00", false);
+        write_test_manifest(&latest, "2026-01-04T10:00:00", false);
+        fs::create_dir_all(&unrelated).unwrap();
+
+        let mut snap3 = try_load_snapshot(&s3, &root).unwrap();
+        fs::create_dir_all(s3.join("Custom").join("0_Tools")).unwrap();
+        fs::write(s3.join("Custom").join("0_Tools").join("x.txt"), b"hi").unwrap();
+        snap3.manifest.items.push(ManifestEntry {
+            id: "custom::0".into(),
+            display: "Custom | C:\\OldTools".into(),
+            category: "Custom".into(),
+            subdir: r"Custom\0_Tools".into(),
+            restorable: true,
+            restore_note: "restore".into(),
+            kind: EntryKind::CustomPath,
+            target_name: Some("Tools".into()),
+            original_path: Some(r"C:\OldTools".into()),
+            needs_admin: false,
+        });
+        save_manifest(&s3, &snap3.manifest).unwrap();
+
+        update_custom_entry_target(&mut snap3, 1, r"D:\NewTools").unwrap();
+        assert_eq!(
+            snap3.manifest.items[1].original_path.as_deref(),
+            Some(r"D:\NewTools")
+        );
+
+        delete_entry_from_snapshot(&mut snap3, 1).unwrap();
+        assert_eq!(snap3.manifest.items.len(), 1);
+        assert!(!s3.join("Custom").join("0_Tools").exists());
+
+        let pruned = prune_old_snapshots(&root, 2);
+        assert_eq!(pruned, vec![s1.clone()]);
+        assert!(!s1.exists());
+        assert!(s2.exists());
+        assert!(s3.exists());
+        assert!(latest.exists());
+        assert!(unrelated.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

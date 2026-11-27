@@ -1,0 +1,1262 @@
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::env;
+use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use windows_sys::Win32::Foundation::{GetLastError, NTSTATUS};
+use windows_sys::Win32::Networking::WinHttp::{
+    WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
+    BCryptGetProperty, BCryptHashData, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE,
+    BCRYPT_HASH_HANDLE, BCRYPT_OBJECT_LENGTH, BCRYPT_SHA256_ALGORITHM,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+use crate::i18n::{fmt_update_applying_log, tr, Lang, K};
+use crate::runner::{WorkerEvent, WM_APP_WORKER};
+use crate::win::{hidden_cmd, ps_quote, run_ps, to_wide};
+
+pub const GITHUB_OWNER: &str = "Tiendat99";
+pub const GITHUB_REPO: &str = "RustRestore";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const MAX_API_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
+const NOTES_PREVIEW_MAX_CHARS: usize = 420;
+const NOTES_PREVIEW_MAX_LINES: usize = 7;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Option<String>,
+}
+
+impl SemVer {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        let core_and_pre = trimmed.split('+').next().unwrap_or("");
+        let (ver_part, pre) = match core_and_pre.split_once('-') {
+            Some((v, p)) if !p.is_empty() => (v, Some(p.to_string())),
+            Some((_, _)) => return None,
+            None => (core_and_pre, None),
+        };
+        let parts: Vec<&str> = ver_part.split('.').collect();
+        if parts.is_empty() || parts.len() > 3 {
+            return None;
+        }
+        let major = parts[0].parse::<u64>().ok()?;
+        let minor = parts.get(1).copied().unwrap_or("0").parse::<u64>().ok()?;
+        let patch = parts.get(2).copied().unwrap_or("0").parse::<u64>().ok()?;
+        Some(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+}
+
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    for (pa, pb) in a.split('.').zip(b.split('.')) {
+        let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+            (Ok(na), Ok(nb)) => na.cmp(&nb),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => pa.cmp(pb),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.split('.').count().cmp(&b.split('.').count())
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => cmp_prerelease(a, b),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitHubAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GitHubRelease {
+    pub tag_name: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub html_url: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub prerelease: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub draft: bool,
+    #[serde(default)]
+    pub assets: Vec<GitHubAsset>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateCheckInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    #[allow(dead_code)]
+    pub tag_name: String,
+    pub release_name: String,
+    pub published_date: String,
+    pub notes_preview: String,
+    pub has_update: bool,
+    pub release: GitHubRelease,
+}
+
+#[derive(Debug, Clone)]
+pub enum CheckOutcome {
+    NoReleasesYet,
+    Ready(Box<UpdateCheckInfo>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageKind {
+    PortableZip,
+    StandaloneExe,
+}
+
+struct WinHttpHandle(*mut c_void);
+
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+struct AlgGuard(BCRYPT_ALG_HANDLE);
+impl Drop for AlgGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                BCryptCloseAlgorithmProvider(self.0, 0);
+            }
+        }
+    }
+}
+
+struct HashGuard(BCRYPT_HASH_HANDLE);
+impl Drop for HashGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                BCryptDestroyHash(self.0);
+            }
+        }
+    }
+}
+
+struct StagingCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl StagingCleanupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
+}
+
+impl Drop for StagingCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(p) = &self.path {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+fn nt_ok(status: NTSTATUS, op: &str) -> Result<()> {
+    if status >= 0 {
+        Ok(())
+    } else {
+        bail!("{op} failed (NTSTATUS 0x{:08X})", status as u32);
+    }
+}
+
+fn post_wakeup(hwnd_raw: isize) {
+    unsafe {
+        PostMessageW(hwnd_raw as _, WM_APP_WORKER, 0, 0);
+    }
+}
+
+pub fn parse_https_url(url: &str) -> Result<(String, u16, String)> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .context("Only HTTPS URLs are permitted")?;
+    if rest.is_empty() || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("Invalid HTTPS URL");
+    }
+    let (authority, path_and_query) = match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            let (auth, tail) = rest.split_at(idx);
+            let path = if tail.starts_with('/') {
+                tail.split('#').next().unwrap_or("/")
+            } else {
+                "/"
+            };
+            (auth, path.to_string())
+        }
+        None => (rest, "/".to_string()),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        bail!("Invalid URL authority");
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() && !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            let port_num = p.parse::<u16>().context("Invalid URL port")?;
+            if port_num == 0 {
+                bail!("Invalid port 0");
+            }
+            (h.to_string(), port_num)
+        }
+        _ => (authority.to_string(), 443u16),
+    };
+    if host.is_empty() {
+        bail!("Missing URL host");
+    }
+    Ok((host, port, path_and_query))
+}
+
+pub fn is_allowed_github_url(url: &str) -> bool {
+    let Ok((host, _, _)) = parse_https_url(url) else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    h == "github.com"
+        || h == "api.github.com"
+        || h.ends_with(".github.com")
+        || h.ends_with(".githubusercontent.com")
+}
+
+pub fn format_notes_preview(body: Option<&str>) -> String {
+    let Some(raw) = body else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    let mut total_chars = 0usize;
+    let mut truncated = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if lines.len() >= NOTES_PREVIEW_MAX_LINES {
+            truncated = true;
+            break;
+        }
+        let remaining = NOTES_PREVIEW_MAX_CHARS.saturating_sub(total_chars);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let clean = trimmed
+            .trim_start_matches('#')
+            .trim()
+            .replace(['\r', '\0'], "");
+        if clean.is_empty() {
+            continue;
+        }
+        let take: String = clean.chars().take(remaining).collect();
+        if take.chars().count() < clean.chars().count() {
+            lines.push(format!("{take}..."));
+            truncated = true;
+            break;
+        }
+        total_chars += take.chars().count() + 1;
+        lines.push(take);
+    }
+
+    if truncated && !lines.last().is_some_and(|l| l.ends_with("...")) {
+        lines.push("...".to_string());
+    }
+    lines.join("\n")
+}
+
+pub fn parse_sha256sums(content: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let cleaned = content.trim_start_matches('\u{FEFF}');
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((hash_part, name_part)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let hash = hash_part.trim().to_ascii_lowercase();
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let name = name_part
+            .trim()
+            .trim_start_matches('*')
+            .trim_start_matches("./")
+            .trim_start_matches(".\\")
+            .to_ascii_lowercase();
+        if !name.is_empty() {
+            out.insert(name, hash);
+        }
+    }
+    out
+}
+
+fn select_release_assets(
+    release: &GitHubRelease,
+) -> Result<(&GitHubAsset, PackageKind, Option<&GitHubAsset>)> {
+    let sums = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"));
+
+    let preferred_zip = release
+        .assets
+        .iter()
+        .filter(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
+        .max_by_key(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            let mut score = 0u8;
+            if lower.contains("portable") {
+                score += 4;
+            }
+            if lower.contains("win64") || lower.contains("x64") {
+                score += 2;
+            }
+            if lower.contains("rust-restore") {
+                score += 1;
+            }
+            score
+        });
+
+    if let Some(zip_asset) = preferred_zip {
+        return Ok((zip_asset, PackageKind::PortableZip, sums));
+    }
+
+    if let Some(exe_asset) = release
+        .assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+    {
+        return Ok((exe_asset, PackageKind::StandaloneExe, sums));
+    }
+
+    bail!(
+        "Release '{}' does not contain a portable ZIP or EXE asset",
+        release.tag_name
+    )
+}
+
+pub fn is_newer_version(current: &str, remote: &str) -> Result<bool> {
+    let cur =
+        SemVer::parse(current).with_context(|| format!("Invalid current version '{current}'"))?;
+    let rem =
+        SemVer::parse(remote).with_context(|| format!("Invalid remote release tag '{remote}'"))?;
+    Ok(rem > cur)
+}
+
+pub fn verify_pe_header(exe_path: &Path) -> Result<()> {
+    let bytes = fs::read(exe_path)
+        .with_context(|| format!("Failed to read executable {}", exe_path.display()))?;
+    if bytes.len() < 0x40 || bytes[0] != b'M' || bytes[1] != b'Z' {
+        bail!("Downloaded file is not a valid Windows executable (missing MZ header)");
+    }
+    let pe_off = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    if pe_off == 0 || pe_off + 4 > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+        bail!("Downloaded file has an invalid PE signature");
+    }
+    Ok(())
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let file = File::open(path)
+        .with_context(|| format!("Failed to open {} for SHA-256", path.display()))?;
+    let mut reader = BufReader::new(file);
+
+    let mut alg_raw: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
+    nt_ok(
+        unsafe {
+            BCryptOpenAlgorithmProvider(&mut alg_raw, BCRYPT_SHA256_ALGORITHM, std::ptr::null(), 0)
+        },
+        "BCryptOpenAlgorithmProvider(SHA256)",
+    )?;
+    let alg = AlgGuard(alg_raw);
+
+    let mut obj_len: u32 = 0;
+    let mut cb_res: u32 = 0;
+    nt_ok(
+        unsafe {
+            BCryptGetProperty(
+                alg.0 as _,
+                BCRYPT_OBJECT_LENGTH,
+                (&mut obj_len as *mut u32).cast::<u8>(),
+                std::mem::size_of::<u32>() as u32,
+                &mut cb_res,
+                0,
+            )
+        },
+        "BCryptGetProperty(ObjectLength)",
+    )?;
+
+    let mut hash_obj = vec![0u8; obj_len as usize];
+    let mut hash_raw: BCRYPT_HASH_HANDLE = std::ptr::null_mut();
+    nt_ok(
+        unsafe {
+            BCryptCreateHash(
+                alg.0,
+                &mut hash_raw,
+                hash_obj.as_mut_ptr(),
+                obj_len,
+                std::ptr::null(),
+                0,
+                0,
+            )
+        },
+        "BCryptCreateHash(SHA256)",
+    )?;
+    let hash = HashGuard(hash_raw);
+
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        nt_ok(
+            unsafe { BCryptHashData(hash.0, buf.as_ptr(), n as u32, 0) },
+            "BCryptHashData",
+        )?;
+    }
+
+    let mut digest = [0u8; 32];
+    nt_ok(
+        unsafe { BCryptFinishHash(hash.0, digest.as_mut_ptr(), digest.len() as u32, 0) },
+        "BCryptFinishHash",
+    )?;
+
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn open_winhttp_request(
+    url: &str,
+    accept_header: Option<&str>,
+) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle)> {
+    let (host, port, path) = parse_https_url(url)?;
+    let ua = to_wide(&format!("RustRestore/{CURRENT_VERSION}"));
+
+    let mut session_raw = unsafe {
+        WinHttpOpen(
+            ua.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if session_raw.is_null() {
+        session_raw = unsafe {
+            WinHttpOpen(
+                ua.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            )
+        };
+    }
+    if session_raw.is_null() {
+        bail!("WinHttpOpen failed (error {})", unsafe { GetLastError() });
+    }
+    let session = WinHttpHandle(session_raw);
+    unsafe {
+        WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 60_000);
+    }
+
+    let host_w = to_wide(&host);
+    let conn_raw = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
+    if conn_raw.is_null() {
+        bail!("WinHttpConnect failed (error {})", unsafe {
+            GetLastError()
+        });
+    }
+    let conn = WinHttpHandle(conn_raw);
+
+    let verb_w = to_wide("GET");
+    let path_w = to_wide(&path);
+
+    let req_raw = unsafe {
+        WinHttpOpenRequest(
+            conn.0,
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    };
+    if req_raw.is_null() {
+        bail!("WinHttpOpenRequest failed (error {})", unsafe {
+            GetLastError()
+        });
+    }
+    let req = WinHttpHandle(req_raw);
+
+    let extra_headers = accept_header.map(|h| to_wide(&format!("Accept: {h}\r\n")));
+    let (hdr_ptr, hdr_len) = match &extra_headers {
+        Some(w) => (w.as_ptr(), u32::MAX),
+        None => (std::ptr::null(), 0),
+    };
+
+    let sent = unsafe { WinHttpSendRequest(req.0, hdr_ptr, hdr_len, std::ptr::null(), 0, 0, 0) };
+    if sent == 0 {
+        bail!("WinHttpSendRequest failed (error {})", unsafe {
+            GetLastError()
+        });
+    }
+
+    let recv = unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) };
+    if recv == 0 {
+        bail!("WinHttpReceiveResponse failed (error {})", unsafe {
+            GetLastError()
+        });
+    }
+
+    Ok((session, conn, req))
+}
+
+fn query_http_status_and_len(req: *mut c_void) -> Result<(u32, Option<u64>)> {
+    let mut status_code: u32 = 0;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            (&mut status_code as *mut u32).cast::<c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        bail!(
+            "WinHttpQueryHeaders(STATUS_CODE) failed (error {})",
+            unsafe { GetLastError() }
+        );
+    }
+
+    let mut content_len: u32 = 0;
+    let mut len_sz: u32 = std::mem::size_of::<u32>() as u32;
+    let has_len = unsafe {
+        WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            (&mut content_len as *mut u32).cast::<c_void>(),
+            &mut len_sz,
+            std::ptr::null_mut(),
+        )
+    };
+    let len_opt = if has_len != 0 && content_len > 0 {
+        Some(content_len as u64)
+    } else {
+        None
+    };
+
+    Ok((status_code, len_opt))
+}
+
+fn http_get_bytes(
+    url: &str,
+    accept_header: Option<&str>,
+    max_bytes: usize,
+) -> Result<(u32, Vec<u8>)> {
+    let (_session, _conn, req) = open_winhttp_request(url, accept_header)?;
+    let (status, _) = query_http_status_and_len(req.0)?;
+    let mut body = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+
+    loop {
+        let mut avail: u32 = 0;
+        if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
+            bail!("WinHttpQueryDataAvailable failed (error {})", unsafe {
+                GetLastError()
+            });
+        }
+        if avail == 0 {
+            break;
+        }
+        let mut remaining = avail as usize;
+        while remaining > 0 {
+            let chunk = remaining.min(buf.len());
+            let mut read: u32 = 0;
+            if unsafe {
+                WinHttpReadData(
+                    req.0,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    chunk as u32,
+                    &mut read,
+                )
+            } == 0
+            {
+                bail!("WinHttpReadData failed (error {})", unsafe {
+                    GetLastError()
+                });
+            }
+            if read == 0 {
+                break;
+            }
+            if body.len() + read as usize > max_bytes {
+                bail!("HTTP response exceeded {max_bytes} byte limit");
+            }
+            body.extend_from_slice(&buf[..read as usize]);
+            remaining -= read as usize;
+        }
+    }
+
+    Ok((status, body))
+}
+
+fn http_download_to_file(
+    url: &str,
+    dest: &Path,
+    max_bytes: usize,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<()> {
+    if !is_allowed_github_url(url) {
+        bail!("Blocked untrusted download URL: {url}");
+    }
+    let (_session, _conn, req) = open_winhttp_request(url, None)?;
+    let (status, content_len) = query_http_status_and_len(req.0)?;
+    if status != 200 {
+        bail!("Download returned HTTP {status}");
+    }
+    if let Some(len) = content_len {
+        if len as usize > max_bytes {
+            bail!("Download size ({len} bytes) exceeds limit");
+        }
+    }
+
+    let mut file = File::create(dest)
+        .with_context(|| format!("Failed to create download file {}", dest.display()))?;
+    let mut total_written: u64 = 0;
+    let mut buf = [0u8; 64 * 1024];
+
+    loop {
+        let mut avail: u32 = 0;
+        if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
+            bail!("WinHttpQueryDataAvailable failed (error {})", unsafe {
+                GetLastError()
+            });
+        }
+        if avail == 0 {
+            break;
+        }
+        let mut remaining = avail as usize;
+        while remaining > 0 {
+            let chunk = remaining.min(buf.len());
+            let mut read: u32 = 0;
+            if unsafe {
+                WinHttpReadData(
+                    req.0,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    chunk as u32,
+                    &mut read,
+                )
+            } == 0
+            {
+                bail!("WinHttpReadData failed (error {})", unsafe {
+                    GetLastError()
+                });
+            }
+            if read == 0 {
+                break;
+            }
+            if total_written as usize + read as usize > max_bytes {
+                bail!("Download exceeded {max_bytes} byte limit");
+            }
+            file.write_all(&buf[..read as usize])?;
+            total_written += read as u64;
+            on_progress(total_written, content_len);
+            remaining -= read as usize;
+        }
+    }
+    file.flush()?;
+    Ok(())
+}
+
+pub fn check_latest_release() -> Result<CheckOutcome> {
+    let url = format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
+    let (status, bytes) = http_get_bytes(&url, Some("application/vnd.github+json"), MAX_API_BYTES)?;
+    if status == 404 {
+        return Ok(CheckOutcome::NoReleasesYet);
+    }
+    if status != 200 {
+        let preview = String::from_utf8_lossy(&bytes);
+        let msg: String = preview.chars().take(160).collect();
+        bail!("GitHub API returned HTTP {status}: {msg}");
+    }
+
+    let release: GitHubRelease =
+        serde_json::from_slice(&bytes).context("Failed to parse GitHub release JSON")?;
+    let latest_semver = SemVer::parse(&release.tag_name)
+        .with_context(|| format!("Invalid release tag '{}'", release.tag_name))?;
+    let latest_version = format!(
+        "{}.{}.{}{}",
+        latest_semver.major,
+        latest_semver.minor,
+        latest_semver.patch,
+        latest_semver
+            .pre
+            .as_deref()
+            .map_or_else(String::new, |p| format!("-{p}"))
+    );
+    let has_update = is_newer_version(CURRENT_VERSION, &release.tag_name)?;
+    let release_name = release
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&release.tag_name)
+        .to_string();
+    let published_date = release
+        .published_at
+        .as_deref()
+        .and_then(|s| s.get(..10))
+        .unwrap_or("")
+        .to_string();
+    let notes_preview = format_notes_preview(release.body.as_deref());
+
+    Ok(CheckOutcome::Ready(Box::new(UpdateCheckInfo {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version,
+        tag_name: release.tag_name.clone(),
+        release_name,
+        published_date,
+        notes_preview,
+        has_update,
+        release,
+    })))
+}
+
+pub fn verify_dir_writable(dir: &Path) -> Result<()> {
+    let probe = dir.join(format!(".rr_update_probe_{}", std::process::id()));
+    fs::write(&probe, b"ok").with_context(|| {
+        format!(
+            "Portable folder is not writable ({}): check permissions or run as Administrator",
+            dir.display()
+        )
+    })?;
+    let _ = fs::remove_file(&probe);
+    Ok(())
+}
+
+fn extract_zip_safe(zip_path: &Path, extract_dir: &Path) -> Result<()> {
+    fs::create_dir_all(extract_dir)?;
+    let script = format!(
+        "Add-Type -AssemblyName System.IO.Compression.FileSystem\r\n\
+         $zipPath = {zip}\r\n\
+         $destFull = [System.IO.Path]::GetFullPath({dest})\r\n\
+         if (-not $destFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {{\r\n\
+             $destFull += [System.IO.Path]::DirectorySeparatorChar\r\n\
+         }}\r\n\
+         $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)\r\n\
+         try {{\r\n\
+             foreach ($entry in $zip.Entries) {{\r\n\
+                 if ([string]::IsNullOrEmpty($entry.Name)) {{ continue }}\r\n\
+                 $target = [System.IO.Path]::GetFullPath((Join-Path $destFull $entry.FullName))\r\n\
+                 if (-not $target.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {{\r\n\
+                     throw \"Unsafe zip entry path: $($entry.FullName)\"\r\n\
+                 }}\r\n\
+                 $parent = Split-Path -Parent $target\r\n\
+                 if (-not (Test-Path $parent)) {{ New-Item -ItemType Directory -Force -Path $parent | Out-Null }}\r\n\
+                 [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)\r\n\
+             }}\r\n\
+         }} finally {{\r\n\
+             $zip.Dispose()\r\n\
+         }}\r\n",
+        zip = ps_quote(zip_path),
+        dest = ps_quote(extract_dir),
+    );
+    let (ok, out) = run_ps(&script)?;
+    if !ok {
+        bail!("Failed to extract update ZIP: {out}");
+    }
+    Ok(())
+}
+
+fn locate_extracted_exe(root: &Path) -> Result<(PathBuf, PathBuf)> {
+    let find_in = |dir: &Path| -> Option<PathBuf> {
+        let entries = fs::read_dir(dir).ok()?;
+        let mut fallback: Option<PathBuf> = None;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.eq_ignore_ascii_case("Rust Restore.exe")
+                || name.eq_ignore_ascii_case("rust-restore.exe")
+            {
+                return Some(p);
+            }
+            if name.to_ascii_lowercase().ends_with(".exe") && fallback.is_none() {
+                fallback = Some(p);
+            }
+        }
+        fallback
+    };
+
+    if let Some(exe) = find_in(root) {
+        return Ok((root.to_path_buf(), exe));
+    }
+    for entry in fs::read_dir(root)?.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(exe) = find_in(&p) {
+                return Ok((p, exe));
+            }
+        }
+    }
+    bail!("Extracted update archive does not contain Rust Restore.exe")
+}
+
+fn verify_expected_sha256(
+    file_path: &Path,
+    sums: &HashMap<String, String>,
+    candidate_keys: &[&str],
+    require_entry: bool,
+) -> Result<()> {
+    let expected = candidate_keys
+        .iter()
+        .find_map(|k| sums.get(&k.to_ascii_lowercase()));
+    let Some(expected_hash) = expected else {
+        if require_entry {
+            bail!(
+                "SHA256SUMS.txt does not contain an entry for {}",
+                candidate_keys.first().copied().unwrap_or("asset")
+            );
+        }
+        return Ok(());
+    };
+    let actual_hash = sha256_file(file_path)?;
+    if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+        bail!(
+            "SHA-256 verification failed for {} (expected {}, got {})",
+            file_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            expected_hash,
+            actual_hash
+        );
+    }
+    Ok(())
+}
+
+fn stage_and_spawn_helper(
+    stage_dir: &Path,
+    new_dir: &Path,
+    new_exe: &Path,
+    target_exe: &Path,
+    install_dir: &Path,
+) -> Result<()> {
+    let pid = std::process::id();
+    let backup_exe = stage_dir.join("previous_rust_restore.exe.bak");
+    let helper_script = stage_dir.join("apply_update.ps1");
+
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\r\n\
+         $oldPid = {pid}\r\n\
+         $targetExe = {target_exe}\r\n\
+         $installDir = {install_dir}\r\n\
+         $newDir = {new_dir}\r\n\
+         $newExe = {new_exe}\r\n\
+         $backupExe = {backup_exe}\r\n\
+         $stageDir = {stage_dir}\r\n\
+         $deadline = (Get-Date).AddSeconds(30)\r\n\
+         while ((Get-Date) -lt $deadline) {{\r\n\
+             if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
+             Start-Sleep -Milliseconds 150\r\n\
+         }}\r\n\
+         if (Test-Path $targetExe) {{\r\n\
+             Copy-Item -LiteralPath $targetExe -Destination $backupExe -Force\r\n\
+         }}\r\n\
+         $copied = $false\r\n\
+         for ($i = 0; $i -lt 20; $i++) {{\r\n\
+             try {{\r\n\
+                 Copy-Item -LiteralPath $newExe -Destination $targetExe -Force\r\n\
+                 $copied = $true\r\n\
+                 break\r\n\
+             }} catch {{\r\n\
+                 Start-Sleep -Milliseconds 250\r\n\
+             }}\r\n\
+         }}\r\n\
+         if (-not $copied) {{\r\n\
+             if (Test-Path $backupExe) {{\r\n\
+                 try {{ Copy-Item -LiteralPath $backupExe -Destination $targetExe -Force }} catch {{}}\r\n\
+             }}\r\n\
+             exit 1\r\n\
+         }}\r\n\
+         foreach ($doc in @('README.txt', 'LICENSE', 'SHA256SUMS.txt')) {{\r\n\
+             $srcDoc = Join-Path $newDir $doc\r\n\
+             if (Test-Path $srcDoc) {{\r\n\
+                 try {{ Copy-Item -LiteralPath $srcDoc -Destination (Join-Path $installDir $doc) -Force }} catch {{}}\r\n\
+             }}\r\n\
+         }}\r\n\
+         Start-Process -FilePath $targetExe -WorkingDirectory $installDir\r\n\
+         try {{ Remove-Item -LiteralPath $stageDir -Recurse -Force }} catch {{}}\r\n",
+        target_exe = ps_quote(target_exe),
+        install_dir = ps_quote(install_dir),
+        new_dir = ps_quote(new_dir),
+        new_exe = ps_quote(new_exe),
+        backup_exe = ps_quote(&backup_exe),
+        stage_dir = ps_quote(stage_dir),
+    );
+
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(script.as_bytes());
+    fs::write(&helper_script, &bytes).context("Failed to write self-update helper script")?;
+
+    hidden_cmd("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(&helper_script)
+        .spawn()
+        .context("Failed to launch self-update helper process")?;
+
+    Ok(())
+}
+
+fn apply_update_sync(
+    release: &GitHubRelease,
+    lang: Lang,
+    mut on_progress: impl FnMut(usize, usize, String),
+    mut on_log: impl FnMut(String),
+) -> Result<String> {
+    let target_exe = env::current_exe().context("Cannot locate running executable path")?;
+    let install_dir = target_exe
+        .parent()
+        .context("Cannot resolve portable installation folder")?;
+    verify_dir_writable(install_dir)?;
+
+    let (asset, kind, sums_asset) = select_release_assets(release)?;
+    if !is_allowed_github_url(&asset.browser_download_url) {
+        bail!("Untrusted asset URL: {}", asset.browser_download_url);
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stage_dir = env::temp_dir().join(format!("rr_update_{}_{}", std::process::id(), ts));
+    fs::create_dir_all(&stage_dir)?;
+    let mut cleanup = StagingCleanupGuard::new(stage_dir.clone());
+
+    let mut sums_map: HashMap<String, String> = HashMap::new();
+    let mut has_release_sums = false;
+    if let Some(sums) = sums_asset {
+        if !is_allowed_github_url(&sums.browser_download_url) {
+            bail!("Untrusted SHA256SUMS URL: {}", sums.browser_download_url);
+        }
+        let (st, sum_bytes) = http_get_bytes(&sums.browser_download_url, None, MAX_API_BYTES)?;
+        if st != 200 {
+            bail!("Failed to download SHA256SUMS.txt (HTTP {st})");
+        }
+        sums_map = parse_sha256sums(&String::from_utf8_lossy(&sum_bytes));
+        has_release_sums = !sums_map.is_empty();
+    }
+
+    on_progress(5, 100, tr(lang, K::StatusDownloadingUpdate).into());
+    on_log(fmt_update_applying_log(lang, &release.tag_name));
+
+    let dl_path = stage_dir.join(&asset.name);
+    let expected_size = if asset.size > 0 {
+        Some(asset.size)
+    } else {
+        None
+    };
+    http_download_to_file(
+        &asset.browser_download_url,
+        &dl_path,
+        MAX_ASSET_BYTES,
+        |done, hdr_len| {
+            let total = hdr_len.or(expected_size);
+            let pct = match total {
+                Some(t) if t > 0 => ((done * 75) / t).clamp(5, 80) as usize,
+                _ => 45,
+            };
+            on_progress(pct, 100, tr(lang, K::StatusDownloadingUpdate).into());
+        },
+    )?;
+
+    on_progress(85, 100, tr(lang, K::StatusVerifyingUpdate).into());
+
+    let (new_dir, new_exe) = match kind {
+        PackageKind::PortableZip => {
+            if has_release_sums {
+                verify_expected_sha256(&dl_path, &sums_map, &[&asset.name], false)?;
+            }
+            let extract_dir = stage_dir.join("extracted");
+            extract_zip_safe(&dl_path, &extract_dir)?;
+            let (dir, exe) = locate_extracted_exe(&extract_dir)?;
+
+            // Merge inner SHA256SUMS.txt entries for any files not listed in the release-level file
+            let inner_sums = dir.join("SHA256SUMS.txt");
+            if inner_sums.is_file() {
+                if let Ok(txt) = fs::read_to_string(&inner_sums) {
+                    for (k, v) in parse_sha256sums(&txt) {
+                        sums_map.entry(k).or_insert(v);
+                    }
+                }
+            }
+
+            let exe_name = exe
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Rust Restore.exe".into());
+            verify_expected_sha256(
+                &exe,
+                &sums_map,
+                &[&exe_name, "Rust Restore.exe", "RUST RESTORE.exe"],
+                has_release_sums || !sums_map.is_empty(),
+            )?;
+            (dir, exe)
+        }
+        PackageKind::StandaloneExe => {
+            if has_release_sums {
+                verify_expected_sha256(
+                    &dl_path,
+                    &sums_map,
+                    &[&asset.name, "Rust Restore.exe", "RUST RESTORE.exe"],
+                    true,
+                )?;
+            }
+            (stage_dir.clone(), dl_path)
+        }
+    };
+
+    verify_pe_header(&new_exe)?;
+    on_progress(95, 100, tr(lang, K::StatusVerifyingUpdate).into());
+
+    stage_and_spawn_helper(&stage_dir, &new_dir, &new_exe, &target_exe, install_dir)?;
+    let _ = cleanup.disarm();
+    on_progress(100, 100, tr(lang, K::StatusVerifyingUpdate).into());
+
+    Ok(release.tag_name.clone())
+}
+
+pub fn spawn_check_update_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>) {
+    thread::spawn(move || {
+        let res = check_latest_release().map_err(|e| format!("{e:#}"));
+        let _ = tx.send(WorkerEvent::UpdateCheckFinished(res));
+        post_wakeup(hwnd_raw);
+    });
+}
+
+pub fn spawn_apply_update_worker(
+    hwnd_raw: isize,
+    tx: Sender<WorkerEvent>,
+    release: GitHubRelease,
+    lang: Lang,
+) {
+    thread::spawn(move || {
+        let res = apply_update_sync(
+            &release,
+            lang,
+            |step, total, status| {
+                let _ = tx.send(WorkerEvent::Progress(step, total, status));
+                post_wakeup(hwnd_raw);
+            },
+            |line| {
+                let _ = tx.send(WorkerEvent::Log(line));
+                post_wakeup(hwnd_raw);
+            },
+        );
+        match res {
+            Ok(version) => {
+                let _ = tx.send(WorkerEvent::UpdateReadyToRestart { version });
+            }
+            Err(err) => {
+                let _ = tx.send(WorkerEvent::UpdateFailed(format!("{err:#}")));
+            }
+        }
+        post_wakeup(hwnd_raw);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_parsing_and_comparison_follow_semver_rules() {
+        assert!(is_newer_version("2.1.0", "v2.2.0").unwrap());
+        assert!(is_newer_version("2.2.0", "v2.10.0").unwrap());
+        assert!(is_newer_version("2.2.0-rc.1", "v2.2.0").unwrap());
+        assert!(is_newer_version("2.2.0-rc.1", "v2.2.0-rc.2").unwrap());
+        assert!(!is_newer_version("2.2.0", "v2.2.0").unwrap());
+        assert!(!is_newer_version("2.2.0", "v2.1.9").unwrap());
+        assert!(!is_newer_version("2.2.0", "v2.2.0-rc.1").unwrap());
+        assert!(SemVer::parse("not-a-version").is_none());
+    }
+
+    #[test]
+    fn https_and_github_host_validation_rejects_insecure_or_foreign_urls() {
+        assert!(is_allowed_github_url(
+            "https://api.github.com/repos/Tiendat99/RustRestore/releases/latest"
+        ));
+        assert!(is_allowed_github_url(
+            "https://github.com/Tiendat99/RustRestore/releases/download/v2.2.0/RUST-RESTORE-win64-portable.zip"
+        ));
+        assert!(is_allowed_github_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/foo"
+        ));
+        assert!(!is_allowed_github_url(
+            "http://github.com/Tiendat99/RustRestore"
+        ));
+        assert!(!is_allowed_github_url("https://evilgithub.com/release.zip"));
+        assert!(!is_allowed_github_url("https://example.com/release.zip"));
+    }
+
+    #[test]
+    fn parse_sha256sums_handles_bom_star_and_dot_slash() {
+        let sample = "\u{FEFF}0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Rust Restore.exe\r\n\
+                      FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210FEDCBA9876543210 *./RUST-RESTORE-win64-portable.zip\n\
+                      bad_line_ignored\n";
+        let map = parse_sha256sums(sample);
+        assert_eq!(
+            map.get("rust restore.exe").map(String::as_str),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            map.get("rust-restore-win64-portable.zip")
+                .map(String::as_str),
+            Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+        );
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn sha256_file_matches_standard_nist_vectors() {
+        let base = env::temp_dir().join(format!("rr_sha256_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&base);
+        let empty = base.join("empty.bin");
+        let abc = base.join("abc.bin");
+        fs::write(&empty, b"").unwrap();
+        fs::write(&abc, b"abc").unwrap();
+
+        assert_eq!(
+            sha256_file(&empty).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_file(&abc).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn notes_preview_truncates_cleanly() {
+        let body = "## What's Changed\n\n- Line 1\n- Line 2\n- Line 3\n- Line 4\n- Line 5\n- Line 6\n- Line 7\n- Line 8";
+        let preview = format_notes_preview(Some(body));
+        assert!(preview.contains("What's Changed"));
+        assert!(preview.ends_with("..."));
+        assert!(!preview.contains("Line 8"));
+    }
+
+    #[test]
+    fn select_release_assets_prefers_portable_zip_and_finds_checksums() {
+        let rel = GitHubRelease {
+            tag_name: "v2.2.0".into(),
+            name: None,
+            body: None,
+            html_url: None,
+            published_at: None,
+            prerelease: false,
+            draft: false,
+            assets: vec![
+                GitHubAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    browser_download_url: "https://github.com/a/b/releases/download/v2.2.0/SHA256SUMS.txt".into(),
+                    size: 200,
+                },
+                GitHubAsset {
+                    name: "RUST-RESTORE-win64-portable.zip".into(),
+                    browser_download_url: "https://github.com/a/b/releases/download/v2.2.0/RUST-RESTORE-win64-portable.zip".into(),
+                    size: 500_000,
+                },
+            ],
+        };
+        let (pkg, kind, sums) = select_release_assets(&rel).unwrap();
+        assert_eq!(pkg.name, "RUST-RESTORE-win64-portable.zip");
+        assert_eq!(kind, PackageKind::PortableZip);
+        assert_eq!(sums.unwrap().name, "SHA256SUMS.txt");
+    }
+}
