@@ -27,6 +27,8 @@ A fast, standalone, zero-dependency native Windows GUI tool written in Rust for 
 | **Requirements** | Windows 10 / 11 (x64) — zero runtime dependencies, no installer |
 | **Self-Update** | Click **Check Update** in the toolbar anytime to download & verify new releases (`WinHTTP` + `SHA-256`) |
 
+<img width="1106" height="733" alt="image" src="https://github.com/user-attachments/assets/5361b2df-918c-4d59-82b7-5b6d651f2938" />
+
 ### Quick Start
 
 1. **Download** [`RUST-RESTORE-win64-portable.zip`](https://github.com/Tiendat99/RustRestore/releases/latest/download/RUST-RESTORE-win64-portable.zip).
