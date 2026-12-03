@@ -47,6 +47,27 @@ jobs:
         shell: pwsh
         run: .\scripts\build-portable.ps1 -SkipTests -OutputDir dist\portable
 
+      - name: Verify CLI smoke output (--version & --help)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $PWD 'dist\portable\Rust Restore.exe'
+          foreach ($args in @('--version', '--help')) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $exe
+            $psi.Arguments = $args
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $out = $p.StandardOutput.ReadToEnd() + $p.StandardError.ReadToEnd()
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) {
+              throw "CLI smoke failed for '$args' (exit $($p.ExitCode)): $out"
+            }
+          }
+
       - name: Upload portable build artifact
         uses: actions/upload-artifact@v4
         with:

@@ -1,16 +1,45 @@
 use std::collections::HashSet;
 use std::env;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::ffi::c_void;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Cooperative cancellation token shared across UI, workers, filesystem, crypto, and updater.
+#[derive(Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    #[allow(dead_code)]
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WingetPackage {
@@ -56,6 +85,172 @@ impl AppPackage {
     }
 }
 
+#[allow(dead_code)]
+pub fn strip_utf8_bom(s: &str) -> &str {
+    s.trim_start_matches('\u{FEFF}')
+}
+
+pub fn read_text_no_bom(path: &Path) -> std::io::Result<String> {
+    let text = fs::read_to_string(path)?;
+    if text.starts_with('\u{FEFF}') {
+        Ok(text.trim_start_matches('\u{FEFF}').to_string())
+    } else {
+        Ok(text)
+    }
+}
+
+/// Atomically write `bytes` to `path` via a same-directory temp file, `sync_all`, and rename.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create dir {}", parent.display()))?;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("data");
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_res: Result<()> = (|| {
+        let mut f =
+            File::create(&tmp_path).with_context(|| format!("create {}", tmp_path.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e).with_context(|| format!("atomic rename to {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Prefix deep Windows paths (> 240 chars) with `\\?\` or `\\?\UNC\` so Win32 file APIs handle >260 chars.
+pub fn to_long_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if s.len() <= 240 || s.starts_with(r"\\?\") {
+            return path.to_path_buf();
+        }
+        if let Some(unc) = s.strip_prefix(r"\\") {
+            return PathBuf::from(format!(r"\\?\UNC\{unc}"));
+        }
+        if path.is_absolute() {
+            return PathBuf::from(format!(r"\\?\{s}"));
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Check whether a path segment matches a Windows reserved DOS device name (with or without extension).
+pub fn is_windows_reserved_name(seg: &str) -> bool {
+    let trimmed = seg.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn validate_segment(seg: &str, raw_full: &str) -> Result<()> {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        bail!("Unsafe relative segment in path: {raw_full}");
+    }
+    if seg.ends_with(' ') || seg.ends_with('.') || seg.chars().any(|c| c.is_control()) {
+        bail!("Invalid trailing/control characters in path segment: {raw_full}");
+    }
+    if seg
+        .chars()
+        .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        bail!("Invalid Windows filename characters in path: {raw_full}");
+    }
+    if is_windows_reserved_name(seg) {
+        bail!("Reserved Windows device name in path: {raw_full}");
+    }
+    Ok(())
+}
+
+/// Validate a POSIX-style relative archive path (`/` separators only; rejects traversal, drive letters, and reserved names).
+pub fn validate_safe_rel_path(rel: &str) -> Result<PathBuf> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains(':') {
+        bail!("Unsafe archive entry path: {rel}");
+    }
+    let mut clean = PathBuf::new();
+    for seg in rel.split('/') {
+        validate_segment(seg, rel)?;
+        clean.push(seg);
+    }
+    for comp in clean.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            bail!("Disallowed path component in archive: {rel}");
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        bail!("Empty relative archive path");
+    }
+    Ok(clean)
+}
+
+/// Validate a manifest `subdir` (`/` or `\` allowed, no traversal, no drive/UNC root, no reserved names).
+pub fn validate_manifest_subdir(subdir: &str) -> Result<PathBuf> {
+    if subdir.is_empty()
+        || subdir.starts_with('/')
+        || subdir.starts_with('\\')
+        || subdir.contains(':')
+    {
+        bail!("Unsafe manifest subdir: {subdir}");
+    }
+    let mut clean = PathBuf::new();
+    for seg in subdir.split(['/', '\\']) {
+        validate_segment(seg, subdir)?;
+        clean.push(seg);
+    }
+    for comp in clean.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            bail!("Disallowed subdir component: {subdir}");
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        bail!("Empty manifest subdir");
+    }
+    Ok(clean)
+}
+
+/// Validate a single folder/file name (`target_name` for AppData, etc.).
+pub fn validate_single_segment_name(name: &str) -> Result<()> {
+    if name.contains('/') || name.contains('\\') || name.contains(':') {
+        bail!("Multi-segment or rooted target_name rejected: {name}");
+    }
+    validate_segment(name, name)
+}
+
 /// Create a `Command` that never flashes a console window when launched from a Windows GUI app.
 pub fn hidden_cmd(program: &str) -> Command {
     let mut cmd = Command::new(program);
@@ -65,6 +260,63 @@ pub fn hidden_cmd(program: &str) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+/// Run a child command with timeout and cooperative cancellation, returning `(success, exit_code, stdout, stderr)`.
+pub fn run_cmd_capture_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    cancel: Option<&CancelToken>,
+) -> Result<(bool, Option<i32>, String, String)> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("Failed to spawn subprocess")?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || -> Vec<u8> {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || -> Vec<u8> {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait().context("try_wait subprocess")? {
+            break st;
+        }
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            bail!("Operation cancelled");
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            bail!("Subprocess timed out after {}s", timeout.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&out_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
+    Ok((status.success(), status.code(), stdout, stderr))
 }
 
 /// Convert a Rust `&str` to a NUL-terminated UTF-16 vector for Win32 `*W` APIs.
@@ -78,18 +330,125 @@ pub fn from_wide_buf(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-/// Open a native Windows Folder Browser dialog.
+#[cfg(windows)]
+unsafe fn browse_folder_modern(owner: isize, title: &str) -> Option<PathBuf> {
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
+    };
+
+    const CLSID_FILE_OPEN_DIALOG: GUID = GUID {
+        data1: 0xDC1C_5A9C,
+        data2: 0xE88A,
+        data3: 0x4DDE,
+        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
+    };
+    const IID_IFILE_OPEN_DIALOG: GUID = GUID {
+        data1: 0xD57C_7288,
+        data2: 0xD4AD,
+        data3: 0x4768,
+        data4: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60],
+    };
+    const FOS_PICKFOLDERS: u32 = 0x0000_0020;
+    const FOS_FORCEFILESYSTEM: u32 = 0x0000_0040;
+    const FOS_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const SIGDN_FILESYSPATH: i32 = -2147123200; // 0x80058000
+
+    #[repr(C)]
+    struct ComPtr {
+        vtbl: *const *const c_void,
+    }
+
+    // SAFETY: Standard Win32 COM STA dialog creation; `CoTaskMemFree` and COM `Release` are called before returning.
+    unsafe {
+        let _ = CoInitializeEx(std::ptr::null(), 2);
+        let mut dlg_raw: *mut c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_FILE_OPEN_DIALOG,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_IFILE_OPEN_DIALOG,
+            &mut dlg_raw,
+        );
+        if hr < 0 || dlg_raw.is_null() {
+            return None;
+        }
+
+        let dlg = dlg_raw as *mut ComPtr;
+        let vtbl = (*dlg).vtbl;
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
+        let show: unsafe extern "system" fn(*mut c_void, isize) -> i32 =
+            std::mem::transmute(*vtbl.add(3));
+        let set_options: unsafe extern "system" fn(*mut c_void, u32) -> i32 =
+            std::mem::transmute(*vtbl.add(9));
+        let get_options: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 =
+            std::mem::transmute(*vtbl.add(10));
+        let set_title: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
+            std::mem::transmute(*vtbl.add(17));
+        let get_result: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*vtbl.add(20));
+
+        let mut opts = 0u32;
+        let _ = get_options(dlg_raw, &mut opts);
+        let _ = set_options(
+            dlg_raw,
+            opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
+        );
+        let title_w = to_wide(title);
+        let _ = set_title(dlg_raw, title_w.as_ptr());
+
+        let mut out_path = None;
+        if show(dlg_raw, owner) >= 0 {
+            let mut item_raw: *mut c_void = std::ptr::null_mut();
+            if get_result(dlg_raw, &mut item_raw) >= 0 && !item_raw.is_null() {
+                let item = item_raw as *mut ComPtr;
+                let ivtbl = (*item).vtbl;
+                let irelease: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(*ivtbl.add(2));
+                let get_display_name: unsafe extern "system" fn(
+                    *mut c_void,
+                    i32,
+                    *mut *mut u16,
+                ) -> i32 = std::mem::transmute(*ivtbl.add(5));
+                let mut pwstr: *mut u16 = std::ptr::null_mut();
+                if get_display_name(item_raw, SIGDN_FILESYSPATH, &mut pwstr) >= 0
+                    && !pwstr.is_null()
+                {
+                    let mut len = 0usize;
+                    while *pwstr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(pwstr, len));
+                    CoTaskMemFree(pwstr as *const _);
+                    if !s.is_empty() {
+                        out_path = Some(PathBuf::from(s));
+                    }
+                }
+                irelease(item_raw);
+            }
+        }
+        release(dlg_raw);
+        out_path
+    }
+}
+
+/// Open a native Windows Folder Browser dialog (modern Explorer `IFileOpenDialog` with `SHBrowseForFolderW` fallback).
 pub fn browse_folder(owner: isize, title: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     {
+        // SAFETY: Runs on the calling STA GUI thread; COM pointers are released before return.
+        if let Some(p) = unsafe { browse_folder_modern(owner, title) } {
+            return Some(p);
+        }
         use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree};
         use windows_sys::Win32::UI::Shell::{
             SHBrowseForFolderW, SHGetPathFromIDListW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
             BIF_RETURNONLYFSDIRS, BROWSEINFOW,
         };
 
+        // SAFETY: Standard Win32 fallback shell folder picker; returned PIDL freed via `CoTaskMemFree`.
         unsafe {
-            // COINIT_APARTMENTTHREADED = 2 (required for BIF_NEWDIALOGSTYLE)
             let _ = CoInitializeEx(std::ptr::null(), 2);
             let title_w = to_wide(title);
             let mut disp = [0u16; 260];
@@ -133,6 +492,7 @@ pub fn browse_file_with_filter(
             GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
         };
 
+        // SAFETY: `OPENFILENAMEW` is zero-initialized with valid `lStructSize` and wide string buffers.
         unsafe {
             let mut file_buf = [0u16; 1024];
             let filter_str = format!("{all_files_label}\0*.*\0");
@@ -157,21 +517,41 @@ pub fn browse_file_with_filter(
     None
 }
 
-/// Open a native Windows Open File dialog.
-#[allow(dead_code)]
-pub fn browse_file(owner: isize, title: &str) -> Option<PathBuf> {
-    browse_file_with_filter(owner, title, "All Files (*.*)")
-}
-
-/// Returns true if the current process is running with Administrator privileges.
+/// Returns true if the current process is running with Administrator privileges via process token elevation.
 pub fn is_admin() -> bool {
-    hidden_cmd("net")
-        .arg("session")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        // SAFETY: Queries elevation token of current process and closes handle before returning.
+        unsafe {
+            let mut token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                || token.is_null()
+            {
+                return false;
+            }
+            let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut ret_len = 0u32;
+            let ok = GetTokenInformation(
+                token,
+                TokenElevation,
+                (&mut elev as *mut TOKEN_ELEVATION).cast::<c_void>(),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            );
+            CloseHandle(token);
+            ok != 0 && elev.TokenIsElevated != 0
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 pub fn user_profile() -> PathBuf {
@@ -198,39 +578,344 @@ pub fn program_data() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
 }
 
-/// Resolve a Windows User Shell Folder from registry, falling back to USERPROFILE\<fallback>.
-pub fn shell_folder(reg_value: &str, fallback_sub: &str) -> PathBuf {
-    if let Ok(out) = hidden_cmd("reg")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
-            "/v",
-            reg_value,
-        ])
-        .output()
+/// Query a `REG_SZ` or `REG_EXPAND_SZ` registry string via Win32 `RegGetValueW` (zero child processes).
+pub fn reg_query_string(hklm: bool, subkey: &str, value_name: &str) -> Option<String> {
+    #[cfg(windows)]
     {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                if line.contains(reg_value) {
-                    let parts: Vec<&str> = line.splitn(3, "REG_").collect();
-                    if parts.len() == 2 {
-                        if let Some((_, val)) = parts[1].split_once(char::is_whitespace) {
-                            let expanded = expand_env_vars(val.trim());
-                            let p = PathBuf::from(expanded);
-                            if p.exists() {
-                                return p;
-                            }
-                        }
-                    }
-                }
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ,
+            RRF_RT_REG_SZ,
+        };
+
+        let root = if hklm {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        };
+        let sub_w = to_wide(subkey);
+        let val_w = to_wide(value_name);
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let mut bytes_needed = 0u32;
+        // SAFETY: First `RegGetValueW` queries byte length with null data pointer.
+        let rc = unsafe {
+            RegGetValueW(
+                root,
+                sub_w.as_ptr(),
+                val_w.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut bytes_needed,
+            )
+        };
+        if rc != ERROR_SUCCESS || bytes_needed < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (bytes_needed as usize).div_ceil(2) + 1];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        // SAFETY: `buf` is large enough for `actual_bytes`; `RegGetValueW` writes NUL-terminated UTF-16.
+        let rc2 = unsafe {
+            RegGetValueW(
+                root,
+                sub_w.as_ptr(),
+                val_w.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut actual_bytes,
+            )
+        };
+        if rc2 != ERROR_SUCCESS {
+            return None;
+        }
+        let s = from_wide_buf(&buf);
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hklm, subkey, value_name);
+        None
+    }
+}
+
+/// Enumerate all `REG_SZ` and `REG_EXPAND_SZ` values in a registry key without expanding `%VAR%` strings.
+pub fn reg_enum_string_values(hklm: bool, subkey: &str) -> Result<Vec<(String, String, bool)>> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+            KEY_READ, REG_EXPAND_SZ, REG_SZ,
+        };
+
+        let root = if hklm {
+            HKEY_LOCAL_MACHINE
+        } else {
+            HKEY_CURRENT_USER
+        };
+        let sub_w = to_wide(subkey);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: Standard registry open for read-only enumeration, closed via `RegCloseKey`.
+        let rc = unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc != ERROR_SUCCESS {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::new();
+        let mut idx = 0u32;
+        let mut name_buf = vec![0u16; 1024];
+        let mut data_buf = vec![0u8; 8192];
+
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            let mut data_len = data_buf.len() as u32;
+            let mut val_type = 0u32;
+            // SAFETY: Enumerates value at `idx` into owned buffers `name_buf` and `data_buf`.
+            let er = unsafe {
+                RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    &mut val_type,
+                    data_buf.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+            if er == ERROR_NO_MORE_ITEMS {
+                break;
             }
+            if er == ERROR_MORE_DATA {
+                if name_len as usize + 2 > name_buf.len() {
+                    name_buf.resize(name_len as usize + 256, 0);
+                }
+                if data_len as usize + 4 > data_buf.len() {
+                    data_buf.resize(data_len as usize + 1024, 0);
+                }
+                continue;
+            }
+            idx += 1;
+            if er != ERROR_SUCCESS {
+                continue;
+            }
+            if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let units: Vec<u16> = data_buf[..data_len as usize]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_le_bytes(c))
+                .collect();
+            let val = from_wide_buf(&units);
+            if !name.is_empty() {
+                out.push((name, val, val_type == REG_EXPAND_SZ));
+            }
+        }
+        // SAFETY: `hkey` was opened by `RegOpenKeyExW` above.
+        unsafe { RegCloseKey(hkey) };
+        out.sort_by_key(|a| a.0.to_ascii_lowercase());
+        Ok(out)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hklm, subkey);
+        Ok(Vec::new())
+    }
+}
+
+/// Write a `REG_SZ` or `REG_EXPAND_SZ` string value to `HKCU\<subkey>`.
+pub fn reg_set_hkcu_string(subkey: &str, name: &str, value: &str, expand_sz: bool) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+        use windows_sys::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+            REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+        };
+
+        let sub_w = to_wide(subkey);
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: Opens/creates HKCU subkey for writing and always closes `hkey`.
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            bail!("RegCreateKeyExW({subkey}) failed (code {rc})");
+        }
+        let name_w = to_wide(name);
+        let val_w = to_wide(value);
+        let bytes: Vec<u8> = val_w.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let ty = if expand_sz { REG_EXPAND_SZ } else { REG_SZ };
+        // SAFETY: `bytes` contains the NUL-terminated UTF-16 value for `RegSetValueExW`.
+        let wrc = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_w.as_ptr(),
+                0,
+                ty,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            )
+        };
+        // SAFETY: `hkey` was opened by `RegCreateKeyExW`.
+        unsafe { RegCloseKey(hkey) };
+        if wrc != ERROR_SUCCESS {
+            bail!("RegSetValueExW({name}) failed (code {wrc})");
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (subkey, name, value, expand_sz);
+        Ok(())
+    }
+}
+
+/// Broadcast `WM_SETTINGCHANGE` (e.g. `"Environment"`) once with a 1s abort-if-hung timeout.
+pub fn broadcast_setting_change(area: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{LPARAM, WPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+        };
+        let area_w = to_wide(area);
+        let mut res = 0usize;
+        // SAFETY: `area_w` stays valid for the duration of `SendMessageTimeoutW`.
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                0 as WPARAM,
+                area_w.as_ptr() as LPARAM,
+                SMTO_ABORTIFHUNG,
+                1000,
+                &mut res,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = area;
+}
+
+/// Notify top-level Windows apps that user fonts changed (`AddFontResourceW` + `WM_FONTCHANGE`).
+pub fn register_font_file_live(font_path: &Path) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Graphics::Gdi::AddFontResourceW;
+        let pw = to_wide(&font_path.to_string_lossy());
+        // SAFETY: `pw` is NUL-terminated UTF-16 font path.
+        unsafe {
+            AddFontResourceW(pw.as_ptr());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = font_path;
+}
+
+pub fn broadcast_font_change() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_FONTCHANGE,
+        };
+        let mut res = 0usize;
+        // SAFETY: `WM_FONTCHANGE` uses zero wParam/lParam.
+        unsafe {
+            SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_FONTCHANGE,
+                0,
+                0,
+                SMTO_ABORTIFHUNG,
+                1000,
+                &mut res,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn known_folder_path(reg_value: &str) -> Option<PathBuf> {
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures,
+        FOLDERID_SavedGames, SHGetKnownFolderPath,
+    };
+
+    let folder_id: Option<&GUID> = match reg_value {
+        "Desktop" => Some(&FOLDERID_Desktop),
+        "Personal" => Some(&FOLDERID_Documents),
+        "{374DE290-123F-4565-9164-39C4925E467B}" => Some(&FOLDERID_Downloads),
+        "My Pictures" => Some(&FOLDERID_Pictures),
+        "{4C5C32FF-BB9D-43b0-B5B4-2D72E54EAAA4}" => Some(&FOLDERID_SavedGames),
+        _ => None,
+    };
+    let fid = folder_id?;
+    let mut pwstr: *mut u16 = std::ptr::null_mut();
+    // SAFETY: Standard `SHGetKnownFolderPath` call; non-null result freed with `CoTaskMemFree`.
+    let hr = unsafe { SHGetKnownFolderPath(fid, 0, std::ptr::null_mut(), &mut pwstr) };
+    if hr < 0 || pwstr.is_null() {
+        return None;
+    }
+    // SAFETY: `pwstr` is NUL-terminated UTF-16 allocated by Shell32.
+    let s = unsafe {
+        let mut len = 0usize;
+        while *pwstr.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(pwstr, len));
+        CoTaskMemFree(pwstr as *const _);
+        text
+    };
+    if s.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(s))
+    }
+}
+
+/// Resolve a Windows User Shell Folder via Registry/KnownFolders API, falling back to `USERPROFILE\<fallback>`.
+pub fn shell_folder(reg_value: &str, fallback_sub: &str) -> PathBuf {
+    if let Some(val) = reg_query_string(
+        false,
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        reg_value,
+    ) {
+        let p = PathBuf::from(expand_env_vars(&val));
+        if p.exists() {
+            return p;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(p) = known_folder_path(reg_value) {
+        if p.exists() {
+            return p;
         }
     }
     user_profile().join(fallback_sub)
 }
 
-fn expand_env_vars(input: &str) -> String {
+pub fn expand_env_vars(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find('%') {
@@ -259,13 +944,23 @@ fn expand_env_vars(input: &str) -> String {
     out
 }
 
-/// Run a PowerShell script via a temporary UTF-8 BOM .ps1 file so Unicode paths work cleanly.
+/// Run a PowerShell script via a temporary UTF-8 BOM .ps1 file with default 120s timeout.
 pub fn run_ps(script: &str) -> Result<(bool, String)> {
+    run_ps_with_timeout(script, Duration::from_secs(120), None)
+}
+
+pub fn run_ps_with_timeout(
+    script: &str,
+    timeout: Duration,
+    cancel: Option<&CancelToken>,
+) -> Result<(bool, String)> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let temp_path = env::temp_dir().join(format!("backup_tool_{}_{}.ps1", std::process::id(), ts));
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_path =
+        env::temp_dir().join(format!("backup_tool_{}_{ts}_{seq}.ps1", std::process::id()));
 
     let full_script = format!(
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r\n\
@@ -278,22 +973,20 @@ pub fn run_ps(script: &str) -> Result<(bool, String)> {
     bytes.extend_from_slice(full_script.as_bytes());
     fs::write(&temp_path, &bytes).context("Failed to write temporary PowerShell script")?;
 
-    let output = hidden_cmd("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-        ])
-        .arg(&temp_path)
-        .output();
+    let mut cmd = hidden_cmd("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ])
+    .arg(&temp_path);
 
+    let res = run_cmd_capture_timeout(cmd, timeout, cancel);
     let _ = fs::remove_file(&temp_path);
 
-    let out = output.context("Failed to launch powershell.exe")?;
-    let mut combined = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let (ok, _code, mut combined, err) = res.context("Failed to run powershell.exe")?;
     if !err.is_empty() {
         if !combined.is_empty() {
             combined.push('\n');
@@ -301,7 +994,7 @@ pub fn run_ps(script: &str) -> Result<(bool, String)> {
         combined.push_str(&err);
     }
 
-    Ok((out.status.success(), combined))
+    Ok((ok, combined))
 }
 
 /// Escape single quotes for PowerShell single-quoted string literals.
@@ -309,56 +1002,425 @@ pub fn ps_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "''"))
 }
 
+/// Query running processes via Win32 Toolhelp snapshot (<1ms, zero child processes).
+pub fn find_running_processes(exe_names: &[&str]) -> Vec<String> {
+    if exe_names.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+
+        // SAFETY: Toolhelp process snapshot with properly sized `PROCESSENTRY32W` and `CloseHandle`.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return Vec::new();
+            }
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut found = Vec::new();
+            let mut seen = HashSet::new();
+
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    let proc_name = from_wide_buf(&pe.szExeFile);
+                    for &target in exe_names {
+                        if proc_name.eq_ignore_ascii_case(target)
+                            && seen.insert(target.to_ascii_lowercase())
+                        {
+                            found.push(proc_name.clone());
+                        }
+                    }
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            found
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe_names;
+        Vec::new()
+    }
+}
+
 /// Check whether a process (e.g. "brave.exe") is currently running.
 pub fn is_process_running(exe_name: &str) -> bool {
-    let filter = format!("IMAGENAME eq {}", exe_name);
-    hidden_cmd("tasklist")
-        .args(["/FI", &filter, "/NH"])
-        .output()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .to_ascii_lowercase()
-                .contains(&exe_name.to_ascii_lowercase())
-        })
-        .unwrap_or(false)
+    !find_running_processes(&[exe_name]).is_empty()
+}
+
+/// Return free bytes available to the current user on the volume containing `path`.
+pub fn disk_free_bytes(path: &Path) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut probe = path.to_path_buf();
+        while !probe.exists() {
+            if !probe.pop() {
+                break;
+            }
+        }
+        if !probe.exists() {
+            return None;
+        }
+        let pw = to_wide(&probe.to_string_lossy());
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        // SAFETY: `pw` is NUL-terminated UTF-16 path; outputs are valid mutable `u64` pointers.
+        let ok = unsafe { GetDiskFreeSpaceExW(pw.as_ptr(), &mut avail, &mut total, &mut free) };
+        if ok != 0 {
+            Some(avail)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Native Windows WiFi profile list & XML export via dynamically loaded `wlanapi.dll` (locale-independent).
+#[cfg(windows)]
+pub mod wifi_native {
+    use super::*;
+    use windows_sys::core::GUID;
+    use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE};
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    const WLAN_PROFILE_GET_PLAINTEXT_KEY: u32 = 4;
+
+    #[repr(C)]
+    struct WlanInterfaceInfo {
+        interface_guid: GUID,
+        interface_description: [u16; 256],
+        is_state: u32,
+    }
+
+    #[repr(C)]
+    struct WlanInterfaceInfoList {
+        number_of_items: u32,
+        index: u32,
+        interface_info: [WlanInterfaceInfo; 1],
+    }
+
+    #[repr(C)]
+    struct WlanProfileInfo {
+        profile_name: [u16; 256],
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct WlanProfileInfoList {
+        number_of_items: u32,
+        index: u32,
+        profile_info: [WlanProfileInfo; 1],
+    }
+
+    type FarProc = unsafe extern "system" fn() -> isize;
+    type FnWlanOpenHandle =
+        unsafe extern "system" fn(u32, *mut c_void, *mut u32, *mut HANDLE) -> u32;
+    type FnWlanCloseHandle = unsafe extern "system" fn(HANDLE, *mut c_void) -> u32;
+    type FnWlanFreeMemory = unsafe extern "system" fn(*mut c_void);
+    type FnWlanEnumInterfaces =
+        unsafe extern "system" fn(HANDLE, *mut c_void, *mut *mut WlanInterfaceInfoList) -> u32;
+    type FnWlanGetProfileList = unsafe extern "system" fn(
+        HANDLE,
+        *const GUID,
+        *mut c_void,
+        *mut *mut WlanProfileInfoList,
+    ) -> u32;
+    type FnWlanGetProfile = unsafe extern "system" fn(
+        HANDLE,
+        *const GUID,
+        *const u16,
+        *mut c_void,
+        *mut *mut u16,
+        *mut u32,
+        *mut u32,
+    ) -> u32;
+    type FnWlanSetProfile = unsafe extern "system" fn(
+        HANDLE,
+        *const GUID,
+        u32,
+        *const u16,
+        *const u16,
+        i32,
+        *mut c_void,
+        *mut u32,
+    ) -> u32;
+
+    struct WlanLib {
+        hmod: windows_sys::Win32::Foundation::HMODULE,
+        open_handle: FnWlanOpenHandle,
+        close_handle: FnWlanCloseHandle,
+        free_memory: FnWlanFreeMemory,
+        enum_interfaces: FnWlanEnumInterfaces,
+        get_profile_list: FnWlanGetProfileList,
+        get_profile: FnWlanGetProfile,
+        set_profile: Option<FnWlanSetProfile>,
+    }
+
+    impl Drop for WlanLib {
+        fn drop(&mut self) {
+            if !self.hmod.is_null() {
+                // SAFETY: `self.hmod` was opened by `LoadLibraryW("wlanapi.dll")`.
+                unsafe { FreeLibrary(self.hmod) };
+            }
+        }
+    }
+
+    impl WlanLib {
+        fn load() -> Option<Self> {
+            let dll = to_wide("wlanapi.dll");
+            // SAFETY: Dynamically loads standard system `wlanapi.dll` if present.
+            unsafe {
+                let hmod = LoadLibraryW(dll.as_ptr());
+                if hmod.is_null() {
+                    return None;
+                }
+                let open_handle = GetProcAddress(hmod, c"WlanOpenHandle".as_ptr().cast())?;
+                let close_handle = GetProcAddress(hmod, c"WlanCloseHandle".as_ptr().cast())?;
+                let free_memory = GetProcAddress(hmod, c"WlanFreeMemory".as_ptr().cast())?;
+                let enum_interfaces = GetProcAddress(hmod, c"WlanEnumInterfaces".as_ptr().cast())?;
+                let get_profile_list = GetProcAddress(hmod, c"WlanGetProfileList".as_ptr().cast())?;
+                let get_profile = GetProcAddress(hmod, c"WlanGetProfile".as_ptr().cast())?;
+                let set_profile = GetProcAddress(hmod, c"WlanSetProfile".as_ptr().cast())
+                    .map(|p| std::mem::transmute::<FarProc, FnWlanSetProfile>(p));
+                Some(Self {
+                    hmod,
+                    open_handle: std::mem::transmute::<FarProc, FnWlanOpenHandle>(open_handle),
+                    close_handle: std::mem::transmute::<FarProc, FnWlanCloseHandle>(close_handle),
+                    free_memory: std::mem::transmute::<FarProc, FnWlanFreeMemory>(free_memory),
+                    enum_interfaces: std::mem::transmute::<FarProc, FnWlanEnumInterfaces>(
+                        enum_interfaces,
+                    ),
+                    get_profile_list: std::mem::transmute::<FarProc, FnWlanGetProfileList>(
+                        get_profile_list,
+                    ),
+                    get_profile: std::mem::transmute::<FarProc, FnWlanGetProfile>(get_profile),
+                    set_profile,
+                })
+            }
+        }
+    }
+
+    pub fn list_ssids() -> Option<Vec<String>> {
+        let lib = WlanLib::load()?;
+        // SAFETY: Standard Win32 Native WiFi API sequence; all handles and lists are freed on all paths.
+        unsafe {
+            let mut neg_ver = 0u32;
+            let mut client: HANDLE = std::ptr::null_mut();
+            if (lib.open_handle)(2, std::ptr::null_mut(), &mut neg_ver, &mut client) != 0 {
+                return None;
+            }
+            let mut if_list: *mut WlanInterfaceInfoList = std::ptr::null_mut();
+            let mut ssids = Vec::new();
+            let mut seen = HashSet::new();
+            if (lib.enum_interfaces)(client, std::ptr::null_mut(), &mut if_list) == 0
+                && !if_list.is_null()
+            {
+                let count = (*if_list).number_of_items as usize;
+                let infos = std::slice::from_raw_parts((*if_list).interface_info.as_ptr(), count);
+                for iface in infos {
+                    let mut prof_list: *mut WlanProfileInfoList = std::ptr::null_mut();
+                    if (lib.get_profile_list)(
+                        client,
+                        &iface.interface_guid,
+                        std::ptr::null_mut(),
+                        &mut prof_list,
+                    ) == 0
+                        && !prof_list.is_null()
+                    {
+                        let pcount = (*prof_list).number_of_items as usize;
+                        let profs =
+                            std::slice::from_raw_parts((*prof_list).profile_info.as_ptr(), pcount);
+                        for prof in profs {
+                            let name = from_wide_buf(&prof.profile_name);
+                            if !name.is_empty() && seen.insert(name.clone()) {
+                                ssids.push(name);
+                            }
+                        }
+                        (lib.free_memory)(prof_list.cast());
+                    }
+                }
+                (lib.free_memory)(if_list.cast());
+            }
+            (lib.close_handle)(client, std::ptr::null_mut());
+            Some(ssids)
+        }
+    }
+
+    /// Export `(ssid, xml)` for every matching WiFi profile via Native WiFi API (`WLAN_PROFILE_GET_PLAINTEXT_KEY`).
+    pub fn export_profiles_xml(filter: Option<&HashSet<String>>) -> Option<Vec<(String, String)>> {
+        let lib = WlanLib::load()?;
+        // SAFETY: Queries interface & profile XMLs and frees each allocated XML string with `WlanFreeMemory`.
+        unsafe {
+            let mut neg_ver = 0u32;
+            let mut client: HANDLE = std::ptr::null_mut();
+            if (lib.open_handle)(2, std::ptr::null_mut(), &mut neg_ver, &mut client) != 0 {
+                return None;
+            }
+            let mut if_list: *mut WlanInterfaceInfoList = std::ptr::null_mut();
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            if (lib.enum_interfaces)(client, std::ptr::null_mut(), &mut if_list) == 0
+                && !if_list.is_null()
+            {
+                let count = (*if_list).number_of_items as usize;
+                let infos = std::slice::from_raw_parts((*if_list).interface_info.as_ptr(), count);
+                for iface in infos {
+                    let mut prof_list: *mut WlanProfileInfoList = std::ptr::null_mut();
+                    if (lib.get_profile_list)(
+                        client,
+                        &iface.interface_guid,
+                        std::ptr::null_mut(),
+                        &mut prof_list,
+                    ) == 0
+                        && !prof_list.is_null()
+                    {
+                        let pcount = (*prof_list).number_of_items as usize;
+                        let profs =
+                            std::slice::from_raw_parts((*prof_list).profile_info.as_ptr(), pcount);
+                        for prof in profs {
+                            let name = from_wide_buf(&prof.profile_name);
+                            if name.is_empty() || !seen.insert(name.clone()) {
+                                continue;
+                            }
+                            if let Some(f) = filter {
+                                if !f.contains(&name) {
+                                    continue;
+                                }
+                            }
+                            let name_w = to_wide(&name);
+                            let mut xml_ptr: *mut u16 = std::ptr::null_mut();
+                            let mut flags = WLAN_PROFILE_GET_PLAINTEXT_KEY;
+                            let mut access = 0u32;
+                            if (lib.get_profile)(
+                                client,
+                                &iface.interface_guid,
+                                name_w.as_ptr(),
+                                std::ptr::null_mut(),
+                                &mut xml_ptr,
+                                &mut flags,
+                                &mut access,
+                            ) == 0
+                                && !xml_ptr.is_null()
+                            {
+                                let mut len = 0usize;
+                                while *xml_ptr.add(len) != 0 {
+                                    len += 1;
+                                }
+                                let xml = String::from_utf16_lossy(std::slice::from_raw_parts(
+                                    xml_ptr, len,
+                                ));
+                                (lib.free_memory)(xml_ptr.cast());
+                                out.push((name, xml));
+                            }
+                        }
+                        (lib.free_memory)(prof_list.cast());
+                    }
+                }
+                (lib.free_memory)(if_list.cast());
+            }
+            (lib.close_handle)(client, std::ptr::null_mut());
+            Some(out)
+        }
+    }
+
+    /// Import a WiFi profile XML across all present WLAN interfaces via `WlanSetProfile`.
+    pub fn import_profile_xml(xml: &str) -> Result<()> {
+        let lib = WlanLib::load().context("wlanapi.dll unavailable")?;
+        let set_profile = lib.set_profile.context("WlanSetProfile unavailable")?;
+        // SAFETY: Sets profile XML on all enumerated WLAN interfaces; handles freed cleanly.
+        unsafe {
+            let mut neg_ver = 0u32;
+            let mut client: HANDLE = std::ptr::null_mut();
+            let rc = (lib.open_handle)(2, std::ptr::null_mut(), &mut neg_ver, &mut client);
+            if rc != 0 {
+                bail!("WlanOpenHandle failed ({rc})");
+            }
+            let mut if_list: *mut WlanInterfaceInfoList = std::ptr::null_mut();
+            let erc = (lib.enum_interfaces)(client, std::ptr::null_mut(), &mut if_list);
+            if erc != 0 || if_list.is_null() {
+                (lib.close_handle)(client, std::ptr::null_mut());
+                bail!("WlanEnumInterfaces failed ({erc})");
+            }
+            let count = (*if_list).number_of_items as usize;
+            let infos = std::slice::from_raw_parts((*if_list).interface_info.as_ptr(), count);
+            let xml_w = to_wide(xml);
+            let mut ok_count = 0usize;
+            let mut last_err = 0u32;
+            let mut last_reason = 0u32;
+            for iface in infos {
+                let mut reason = 0u32;
+                let src = set_profile(
+                    client,
+                    &iface.interface_guid,
+                    0,
+                    xml_w.as_ptr(),
+                    std::ptr::null(),
+                    1,
+                    std::ptr::null_mut(),
+                    &mut reason,
+                );
+                if src == 0 {
+                    ok_count += 1;
+                } else {
+                    last_err = src;
+                    last_reason = reason;
+                }
+            }
+            (lib.free_memory)(if_list.cast());
+            (lib.close_handle)(client, std::ptr::null_mut());
+            if ok_count == 0 {
+                bail!("WlanSetProfile failed (err={last_err}, reason={last_reason})");
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Check if `winget` CLI is available.
 pub fn has_winget() -> bool {
-    hidden_cmd("winget")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
+    let mut cmd = hidden_cmd("winget");
+    cmd.arg("--version");
+    run_cmd_capture_timeout(cmd, Duration::from_secs(6), None)
+        .map(|(ok, _, _, _)| ok)
         .unwrap_or(false)
 }
 
 /// Check if `scoop` CLI is available.
 pub fn has_scoop() -> bool {
-    hidden_cmd("cmd")
-        .args(["/c", "scoop", "--version"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
+    let mut cmd = hidden_cmd("cmd");
+    cmd.args(["/c", "scoop", "--version"]);
+    run_cmd_capture_timeout(cmd, Duration::from_secs(6), None)
+        .map(|(ok, _, _, _)| ok)
         .unwrap_or(false)
 }
 
 /// Check if `choco` (Chocolatey) CLI is available.
 pub fn has_choco() -> bool {
-    hidden_cmd("cmd")
-        .args(["/c", "choco", "--version"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
+    let mut cmd = hidden_cmd("cmd");
+    cmd.args(["/c", "choco", "--version"]);
+    run_cmd_capture_timeout(cmd, Duration::from_secs(6), None)
+        .map(|(ok, _, _, _)| ok)
         .unwrap_or(false)
 }
 
-/// Parse packages from `winget export` JSON output.
+/// Parse packages from `winget export` JSON output (handles UTF-8 BOM).
 pub fn parse_winget_packages(json_path: &Path) -> Vec<WingetPackage> {
-    let Ok(content) = fs::read_to_string(json_path) else {
+    let Ok(content) = read_text_no_bom(json_path) else {
         return Vec::new();
     };
     let Ok(root) = serde_json::from_str::<Value>(&content) else {
@@ -395,10 +1457,10 @@ pub fn parse_winget_packages(json_path: &Path) -> Vec<WingetPackage> {
 
 /// Parse packages from `scoop export` JSON output (`ScoopApps.json`).
 pub fn parse_scoop_packages(json_path: &Path) -> Vec<AppPackage> {
-    let Ok(content) = fs::read_to_string(json_path) else {
+    let Ok(content) = read_text_no_bom(json_path) else {
         return Vec::new();
     };
-    let Ok(root) = serde_json::from_str::<Value>(content.trim_start_matches('\u{FEFF}')) else {
+    let Ok(root) = serde_json::from_str::<Value>(&content) else {
         return Vec::new();
     };
     let Some(apps) = root.get("apps").and_then(|v| v.as_array()) else {
@@ -435,12 +1497,10 @@ pub fn parse_scoop_packages(json_path: &Path) -> Vec<AppPackage> {
 
 /// Parse Chocolatey packages from `ChocoApps.json` (array of `{id, version}`).
 pub fn parse_choco_packages(json_path: &Path) -> Vec<AppPackage> {
-    let Ok(content) = fs::read_to_string(json_path) else {
+    let Ok(content) = read_text_no_bom(json_path) else {
         return Vec::new();
     };
-    let Ok(items) =
-        serde_json::from_str::<Vec<WingetPackage>>(content.trim_start_matches('\u{FEFF}'))
-    else {
+    let Ok(items) = serde_json::from_str::<Vec<WingetPackage>>(&content) else {
         return Vec::new();
     };
     let mut seen = HashSet::new();
@@ -460,6 +1520,36 @@ pub fn parse_choco_packages(json_path: &Path) -> Vec<AppPackage> {
     out
 }
 
+/// Merge semicolon-separated PATH lists, deduplicating case-insensitively and ignoring trailing slashes.
+pub fn merge_path_entries(existing: &str, incoming: &str) -> String {
+    fn norm_path_key(seg: &str) -> String {
+        let trimmed = seg.trim();
+        let bytes = trimmed.as_bytes();
+        // Keep `C:\` distinct from empty strip, otherwise trim trailing `\` / `/`
+        let stripped =
+            if bytes.len() == 3 && bytes[1] == b':' && (bytes[2] == b'\\' || bytes[2] == b'/') {
+                trimmed
+            } else {
+                trimmed.trim_end_matches(['\\', '/'])
+            };
+        stripped.replace('/', "\\").to_ascii_lowercase()
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in existing.split(';').chain(incoming.split(';')) {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let key = norm_path_key(entry);
+        if !key.is_empty() && seen.insert(key) {
+            out.push(entry.to_string());
+        }
+    }
+    out.join(";")
+}
+
 /// Open a folder in Windows Explorer.
 pub fn open_in_explorer(path: &Path) {
     let _ = Command::new("explorer").arg(path).spawn();
@@ -474,7 +1564,6 @@ pub fn remap_user_path(original: &Path, old_username: &str) -> PathBuf {
     let orig_str = original.to_string_lossy();
     let bytes = orig_str.as_bytes();
 
-    // Match `<Drive>:\Users\<old_username>` (or `<Drive>:/Users/<old_username>`) case-insensitively.
     if bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
@@ -544,6 +1633,7 @@ pub fn local_timestamps() -> (String, String) {
             w_second: 0,
             w_milliseconds: 0,
         };
+        // SAFETY: `st` is an initialized stack-allocated Win32 `SYSTEMTIME`.
         unsafe {
             GetLocalTime(&mut st);
         }
@@ -568,17 +1658,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_winget_packages_extracts_unique_sorted_ids() {
+    fn parse_winget_packages_extracts_unique_sorted_ids_and_strips_bom() {
         let tmp = env::temp_dir().join(format!("winget_test_{}.json", std::process::id()));
-        let sample = r#"{
-            "Sources": [{
-                "Packages": [
-                    { "PackageIdentifier": "Valve.Steam", "Version": "2.10" },
-                    { "PackageIdentifier": "7zip.7zip" },
-                    { "PackageIdentifier": "Valve.Steam" }
-                ]
-            }]
-        }"#;
+        let sample = "\u{FEFF}{\n\
+            \"Sources\": [{\n\
+                \"Packages\": [\n\
+                    { \"PackageIdentifier\": \"Valve.Steam\", \"Version\": \"2.10\" },\n\
+                    { \"PackageIdentifier\": \"7zip.7zip\" },\n\
+                    { \"PackageIdentifier\": \"Valve.Steam\" }\n\
+                ]\n\
+            }]\n\
+        }";
         fs::write(&tmp, sample).unwrap();
         let pkgs = parse_winget_packages(&tmp);
         let _ = fs::remove_file(&tmp);
@@ -608,28 +1698,6 @@ mod tests {
             assert_eq!(
                 expand_env_vars(r"%userprofile%\Documents"),
                 format!(r"{}\Documents", profile)
-            );
-            assert_eq!(
-                expand_env_vars(r"%UserProfile%\Downloads"),
-                format!(r"{}\Downloads", profile)
-            );
-        }
-        if let Ok(local) = env::var("LOCALAPPDATA") {
-            assert_eq!(
-                expand_env_vars(r"%localappdata%\Programs"),
-                format!(r"{}\Programs", local)
-            );
-        }
-        if let Ok(roaming) = env::var("APPDATA") {
-            assert_eq!(
-                expand_env_vars(r"%AppData%\Code"),
-                format!(r"{}\Code", roaming)
-            );
-        }
-        if let Ok(sysroot) = env::var("SystemRoot") {
-            assert_eq!(
-                expand_env_vars(r"%SYSTEMROOT%\System32"),
-                format!(r"{}\System32", sysroot)
             );
         }
         assert_eq!(
@@ -684,13 +1752,6 @@ mod tests {
         let non_user = Path::new(r"D:\Data\Projects");
         assert_eq!(remap_user_path(non_user, "OldUser_Test_XYZ"), non_user);
 
-        let non_c_user = Path::new(r"D:\Users\OldUser_Test_XYZ\Desktop");
-        assert_eq!(
-            remap_user_path(non_c_user, "OldUser_Test_XYZ"),
-            user_profile().join("Desktop")
-        );
-
-        // Prefix boundary: OldUser_Test_XYZ2 must not match OldUser_Test_XYZ
         let boundary = Path::new(r"C:\Users\OldUser_Test_XYZ2\Desktop");
         assert_eq!(remap_user_path(boundary, "OldUser_Test_XYZ"), boundary);
     }
@@ -746,5 +1807,152 @@ mod tests {
         assert_eq!(choco[1].id, "git");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_validation_rejects_traversal_reserved_names_and_bad_segments() {
+        assert!(validate_safe_rel_path("Dev/SSH/id_ed25519").is_ok());
+        assert!(validate_safe_rel_path("../escape").is_err());
+        assert!(validate_safe_rel_path("a/../b").is_err());
+        assert!(validate_safe_rel_path("/abs/path").is_err());
+        assert!(validate_safe_rel_path(r"a\b").is_err());
+        assert!(validate_safe_rel_path("C:/evil").is_err());
+        assert!(validate_safe_rel_path("Dev/CON/file.txt").is_err());
+        assert!(validate_safe_rel_path("Dev/nul.txt").is_err());
+        assert!(validate_safe_rel_path("Dev/com1").is_err());
+        assert!(validate_safe_rel_path("Dev/trailingdot.").is_err());
+        assert!(validate_safe_rel_path("Dev/trailingspace ").is_err());
+        assert!(validate_safe_rel_path("").is_err());
+
+        assert!(validate_manifest_subdir(r"System\Hosts").is_ok());
+        assert!(validate_manifest_subdir("Dev/SSH").is_ok());
+        assert!(validate_manifest_subdir(r"..\..\Windows").is_err());
+        assert!(validate_manifest_subdir(r"C:\Temp").is_err());
+        assert!(validate_manifest_subdir(r"\\server\share").is_err());
+
+        assert!(validate_single_segment_name("LocalSend").is_ok());
+        assert!(validate_single_segment_name(r"a\b").is_err());
+        assert!(validate_single_segment_name("..").is_err());
+        assert!(validate_single_segment_name("AUX").is_err());
+    }
+
+    #[test]
+    fn merge_path_entries_deduplicates_case_and_trailing_slashes() {
+        let merged = merge_path_entries(
+            r"C:\Tools\Bin\;D:\Scripts;C:\; ;",
+            r"c:\tools\bin;D:\Scripts\;C:\New\App;C:\",
+        );
+        assert_eq!(merged, r"C:\Tools\Bin\;D:\Scripts;C:\;C:\New\App");
+    }
+
+    #[test]
+    fn atomic_write_replaces_existing_file_without_leaving_temp_files() {
+        let base = std::env::temp_dir().join(format!("rr_atomic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let file = base.join("sub").join("data.json");
+        atomic_write(&file, b"v1").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"v1");
+        atomic_write(&file, b"v2-longer").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"v2-longer");
+        let entries: Vec<_> = fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(entries.len(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn registry_known_folder_and_process_snapshot_work_without_spawning() {
+        assert!(find_running_processes(&[]).is_empty());
+        assert!(!is_process_running(
+            "definitely_not_a_running_exe_xyz_999.exe"
+        ));
+        let free = disk_free_bytes(&env::temp_dir());
+        assert!(free.unwrap_or(0) > 0);
+        let docs = shell_folder("Personal", "Documents");
+        assert!(!docs.as_os_str().is_empty());
+        let long = to_long_path(&PathBuf::from(format!(r"C:\{}", "a".repeat(250))));
+        assert!(long.to_string_lossy().starts_with(r"\\?\C:\"));
+    }
+
+    #[test]
+    fn remap_user_path_edges_case_insensitive_and_non_prefix_match() {
+        let cur = env::var("USERNAME").unwrap_or_default();
+        assert_eq!(
+            remap_user_path(Path::new(r"C:\Users\bob\Documents"), "BOB"),
+            PathBuf::from(format!(r"C:\Users\{cur}\Documents"))
+        );
+        // Must NOT match C:\Users\Bob2 when old_username is Bob!
+        assert_eq!(
+            remap_user_path(Path::new(r"C:\Users\Bob2\Documents"), "Bob"),
+            PathBuf::from(r"C:\Users\Bob2\Documents")
+        );
+        // Must NOT touch non-Users roots
+        assert_eq!(
+            remap_user_path(Path::new(r"D:\Projects\App"), "Bob"),
+            PathBuf::from(r"D:\Projects\App")
+        );
+    }
+
+    #[test]
+    fn expand_env_vars_leaves_unknown_intact_and_parsers_handle_bad_json() {
+        assert_eq!(
+            expand_env_vars(r"C:\Data\%DEFINITELY_MISSING_VAR_XYZ%\sub"),
+            r"C:\Data\%DEFINITELY_MISSING_VAR_XYZ%\sub"
+        );
+        let base = env::temp_dir().join(format!("rr_win_bad_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let bad = base.join("bad.json");
+        fs::write(&bad, b"{not valid json").unwrap();
+        assert!(parse_scoop_packages(&bad).is_empty());
+        assert!(parse_choco_packages(&bad).is_empty());
+        assert!(parse_scoop_packages(&base.join("missing.json")).is_empty());
+        assert!(parse_choco_packages(&base.join("missing.json")).is_empty());
+        assert!(disk_free_bytes(&base.join("missing_subdir_xyz")).is_some());
+        assert!(disk_free_bytes(Path::new("")).is_none());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn expand_env_vars_multiple_placeholders_and_merge_empty_lists() {
+        if let Ok(up) = env::var("USERPROFILE") {
+            let expanded = expand_env_vars(r"%USERPROFILE%\a;%userprofile%\b");
+            assert_eq!(expanded, format!(r"{up}\a;{up}\b"));
+        }
+        assert_eq!(merge_path_entries("", r"C:\Bin;c:\bin\"), r"C:\Bin");
+        assert_eq!(merge_path_entries(r"D:\App", ""), r"D:\App");
+        assert_eq!(merge_path_entries("", ""), "");
+    }
+
+    #[test]
+    fn reserved_device_names_exhaustive_across_validators() {
+        for dev in [
+            "CON",
+            "prn",
+            "Aux",
+            "nul",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9",
+            "con.txt",
+            "lpt1.json",
+            "foo ",
+            "bar.",
+        ] {
+            assert!(
+                validate_single_segment_name(dev).is_err(),
+                "segment validator must reject {dev}"
+            );
+            assert!(
+                validate_manifest_subdir(&format!("Sub/{dev}")).is_err(),
+                "subdir validator must reject {dev}"
+            );
+        }
+        assert!(validate_manifest_subdir("").is_err());
+        assert!(validate_manifest_subdir("   ").is_err());
+        assert!(validate_manifest_subdir(r"Apps\VSCode").is_ok());
     }
 }

@@ -334,6 +334,41 @@ function Test-LiveWindow {
     }
 }
 
+function Test-CliSmoke {
+    param(
+        [Parameter(Mandatory)][string]$ExePath,
+        [Parameter(Mandatory)][string]$ExpectedVersionPrefix
+    )
+
+    Write-Host "Running CLI smoke verification: $ExePath" -ForegroundColor Cyan
+    $cases = @(
+        @{ Args = "--version"; ExpectedExit = 0; Token = $ExpectedVersionPrefix },
+        @{ Args = "--help"; ExpectedExit = 0; Token = "--verify" },
+        @{ Args = "--password secret"; ExpectedExit = 2; Token = "disallowed" }
+    )
+    foreach ($c in $cases) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $ExePath
+        $psi.Arguments = $c.Args
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        $stderr = $proc.StandardError.ReadToEnd()
+        $proc.WaitForExit()
+        $combined = $stdout + $stderr
+        if ($proc.ExitCode -ne $c.ExpectedExit) {
+            throw "CLI smoke test '$($c.Args)' expected exit $($c.ExpectedExit), got $($proc.ExitCode): $combined"
+        }
+        if (-not $combined.Contains($c.Token)) {
+            throw "CLI smoke test '$($c.Args)' output missing token '$($c.Token)': $combined"
+        }
+    }
+    Write-Host "CLI smoke checks passed (--version, --help, plaintext --password rejection)" -ForegroundColor Green
+}
+
 function Get-DefaultPortableReadmeText {
     return @"
 Rust Restore - Portable Windows C: Backup & Restore Tool
@@ -343,49 +378,56 @@ Rust Restore - Portable Windows C: Backup & Restore Tool
    - Double-click "Rust Restore.exe" to launch the Windows GUI (no installation needed).
    - Right-click -> "Run as administrator" only if restoring C:\Windows\System32\drivers\etc\hosts,
      HKLM registry keys (HKLM_Run.reg), or %ProgramData%\Windhawk.
-   - Top Bar: choose your Backup Folder ("Browse..." / "Open"), click "Check Update" to manually
-     check GitHub Releases & self-update (verified via SHA-256), toggle "Theme: Dark" / "Theme: Light",
-     or switch among 8 UI languages (saved to rust-restore-ui.json).
+   - Top Bar: choose or drag-and-drop your Backup Folder ("Browse..." / "Open" / "Recent"),
+     click "Check Update" for manual SHA-256-verified GitHub updates, toggle Dark/Light theme,
+     switch among 8 UI languages (rust-restore-ui.json), or open "Help" (F1) for shortcuts.
 
 2. TAB 1 - BACKUP (Save from C:)
    - Live-probes 32 built-in Windows C: targets across 9 categories:
-     * Apps (Installed Apps CSV/TXT + WingetApps.json + Microsoft Store list)
+     * Apps (Installed Apps CSV/TXT + Winget/Scoop/Chocolatey JSON + Microsoft Store list)
      * User Folders (Desktop, Documents, Downloads, Pictures)
      * Browsers (Brave, Chrome, Edge, Coc Coc, Firefox bookmarks/extensions/settings)
      * Gaming (Steam config/userdata/library list & game saves)
      * System (Env vars + PATH, hosts file, Explorer/Theme/Startup registry, fonts, scheduled tasks, sys ref)
-     * Network (WiFi profiles & passwords, adapter/IP/DNS reference)
+     * Network (WiFi profiles via native wlanapi/netsh & keys, adapter/IP/DNS reference)
      * Dev (.ssh, .gitconfig, VS Code, Cursor, .gemini, Windows Terminal, PowerShell)
      * AppData & Licenses (Windhawk, UniGetUI, LocalSend, Sticky Notes, activation info)
-   - Toolbar actions: "Recommended", "All", "None", "Rescan C:", and "Expand / Collapse All"
-     (expands or collapses all expandable items in the list at once).
-   - Click '>' or double-click any item to drill down up to 5 tree levels, or right-click a row
-     to back up only that single item or open its source folder on C:.
-   - Use "Pick AppData Folders..." and "Custom Paths..." to add extra folders or files.
-   - Click "Start Backup" to save a timestamped Backup_YYYY-MM-DD_HHMMSS snapshot (or update
-     Backup_Latest when Incremental Sync mode is selected) with backup_manifest.json.
+   - Toolbar & Search: use the live Search box (Ctrl+F), "Recommended", "All", "None", "Rescan C:",
+     "Expand / Collapse All", and "Preview..." (Dry Run) to preview estimated file counts & disk space.
+   - Tri-state checkboxes [-] show partially selected branches; click '>' or double-click any row
+     to drill down up to 5 tree levels (including AppData and Custom Paths subtrees), or right-click
+     for single-item backup or opening its folder on C:.
+   - Use "+ AppData..." and "+ Custom Paths..." (resizable searchable modals) to include extra paths.
+   - Log Toolbar: Copy Log, Clear (Ctrl+L), or Save Log...; Cancel active jobs safely anytime.
 
 3. TAB 2 - RESTORE (Apply to C:)
-   - Pick any discovered Backup_* or Backup_Latest snapshot from the dropdown (or click "Refresh").
-   - Use "Restorable", "All", "None", "Expand / Collapse All", or "Pick Winget Apps...".
-   - Right-click any item to restore only that item, edit custom restore paths, delete an item from
-     the snapshot, or open backup/target folders.
-   - Close running browsers or Steam before restoring their profiles, then click "Restore Selected".
+   - Pick any discovered Backup_* or Backup_Latest snapshot from the dropdown, click "Refresh" (F5),
+     search items (Ctrl+F), run "Verify" integrity checks, or "Compare..." two snapshots side by side.
+   - Use "Restorable", "All", "None", "Expand / Collapse All", or "Reinstall Apps..." (Winget / Scoop / Chocolatey).
+   - Close running browsers or Steam before restoring profiles; critical overwrites create safety backups
+     under %LOCALAPPDATA%\RustRestore\PreRestoreBackup\ (retaining up to 15).
 
 4. TAB 3 - ADVANCED (Sync, Security & Auto)
-   - Backup Mode: Timestamped Snapshot or Incremental Sync (Backup_Latest - skips unchanged files).
-   - Password-Protected Encryption: Compress (MSZIP) & AES-256-GCM encrypt backups into
-     snapshot.rrbak, or encrypt / unlock & decrypt / delete existing snapshots.
-   - Scheduled Auto-Backup: Register a Windows Task Scheduler job (Daily, Weekly, At Windows Logon)
-     with Keep Last snapshot retention (All, 3, 5, 10), "Run Now", and AutoBackup.log.
-   - Package Managers & Logs: Check Winget, Scoop, and Chocolatey availability.
+   - Backup Mode: Timestamped Snapshot or Incremental Sync (Backup_Latest + optional Mirror Sync pruning).
+   - Encryption: MSZIP compress + AES-256-GCM (PBKDF2 600k iterations) encrypt snapshots into
+     snapshot.rrbak, unlock/decrypt, or delete snapshots.
+   - Scheduled Auto-Backup: Task Scheduler integration (Daily, Weekly, At Logon) with DPAPI-protected
+     optional password, Keep Last retention (All, 3, 5, 10), "Run Now", and AutoBackup.log.
+
+5. COMMAND-LINE AUTOMATION & SHORTCUTS
+   - Keyboard Shortcuts: Ctrl+F (Search), F5 (Refresh/Scan), Ctrl+1/2/3 (Tabs), Ctrl+L (Clear Log),
+     F1 (Shortcuts & Help), Esc (Cancel active job / Close modals).
+   - CLI Flags: --help, --version, --list-snapshots [--root <dir>] [--json],
+     --verify <snap_dir> [--password-env VAR | --password-stdin], --dry-run, --backup,
+     --restore <snap_dir> [--items ... | --all], --auto-backup [--config <path>].
+     (Plaintext --password / -p flags are blocked for process-list security.)
 
 SECURITY & PRIVACY NOTES:
 - Chromium Browser Passwords: Brave, Chrome, Edge, and Coc Coc encrypt saved passwords with
   Windows DPAPI tied to the original Windows installation. Export passwords to CSV or enable
   browser Sync before wiping C:.
-- WiFi Profiles: Exporting WiFi profiles uses "netsh ... key=clear", storing plaintext WiFi keys
-  in Network\WiFi. Keep snapshots on trusted or AES-256 encrypted storage.
+- WiFi Profiles: Exported wireless keys (via native wlanapi / netsh key=clear) may contain plaintext
+  passphrases in Network\WiFi. Store backups on trusted or AES-256-GCM encrypted media.
 "@
 }
 
@@ -468,6 +510,7 @@ try {
     if ($VerifyLive) {
         Test-VersionInfo -ExePath $StagedExe -ExpectedVersionPrefix $ExpectedVersion
         Test-StandardWindowsImports -ExePath $StagedExe
+        Test-CliSmoke -ExePath $StagedExe -ExpectedVersionPrefix $ExpectedVersion
         Test-LiveWindow -ExePath $StagedExe
     }
 } finally {

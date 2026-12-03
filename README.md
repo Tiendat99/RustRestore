@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](#download-portable-zip)
 
-A fast, standalone, zero-dependency native Windows GUI tool written in Rust for backing up and restoring `C:` drive user data, developer environments, browser profiles, system configuration, and Winget app lists across Windows reinstalls.
+A fast, standalone, zero-dependency native Windows GUI & CLI tool written in Rust for backing up and restoring `C:` drive user data, developer environments, browser profiles, system configuration, and installed app lists (Winget / Scoop / Chocolatey) across Windows reinstalls.
 
 [Download ZIP](#download-portable-zip) · [Quick Start](#quick-start) · [Key Features](#key-features) · [How to Use](#how-to-use) · [Build from Source](#building-from-source) · [Contributing](#contributing)
 
@@ -53,58 +53,89 @@ Verify your downloaded ZIP against [`SHA256SUMS.txt`](https://github.com/Tiendat
 ## Key Features
 
 - **32 Built-in Windows `C:` Targets** across 9 categories:
-  - **Apps**: Installed Apps (`InstalledApps.csv`, `InstalledApps.txt`, `WingetApps.json`, plus Winget/Scoop/Chocolatey sub-item filters) and Microsoft Store / Appx packages (`StoreApps.csv`, reference only).
+  - **Apps**: Installed Apps (`InstalledApps.csv`, `InstalledApps.txt`, `WingetApps.json`, `ScoopApps.json`, `ChocoApps.json`, plus Winget/Scoop/Chocolatey sub-item filters) and Microsoft Store / Appx packages (`StoreApps.csv`, reference only).
   - **User Folders**: Desktop, Documents, Downloads, and Pictures (resolved from Windows User Shell Folders with `%USERPROFILE%` fallback).
   - **Browsers**: Brave, Google Chrome, Microsoft Edge, Coc Coc (`Bookmarks`, `Bookmarks.bak`, `Preferences`, `Secure Preferences`, `Extensions`, `Local Extension Settings`, `Sync Extension Settings`, `Shortcuts`, `Favicons`, `Web Data` across `Default` and `Profile *`), and Firefox profiles.
   - **Gaming**: Steam (`config`, `userdata`, `libraryfolders.vdf`, `InstalledSteamGames.txt`) and Game Saves (`Saved Games`, `Documents\My Games`, Black Myth: Wukong).
   - **System**: Environment variables & `PATH` (JSON/TXT export + safe deduplicated User `PATH` merge on restore), `hosts` file, Windows Setup Registry (`HKCU\...\Run`, `HKLM\...\Run`, `Explorer\Advanced`, `Themes\Personalize`, `Control Panel\Desktop`), custom user fonts + `HKCU_Fonts.reg`, custom scheduled task XMLs (reference/manual import), and Drivers/Services/Power Plan/SystemInfo reference.
-  - **Network**: WiFi profile XMLs & keys (`netsh wlan export profile ... key=clear` / `netsh wlan add profile` on restore) and IP/adapter/DNS reference.
+  - **Network**: WiFi profile XMLs & keys (locale-independent native `wlanapi.dll` `WlanGetProfile` / `WlanSetProfile` with `netsh` `key=clear` / `netsh wlan add profile` fallback) and IP/adapter/DNS reference.
   - **Dev**: `.ssh`, `.gitconfig` / `.gitignore_global`, VS Code & Cursor settings/keybindings/snippets/profiles + extension list & CLI reinstall, `.gemini`, and Windows Terminal / PowerShell (`PS5` & `PS7`) profiles.
   - **AppData**: Windhawk (`%ProgramData%\Windhawk`), UniGetUI, LocalSend, and Windows Sticky Notes.
   - **Licenses**: Windows/Office activation status (`slmgr.vbs` / `ospp.vbs`, reference only).
-- **Multi-Level Tree View & Expand / Collapse All**:
-  - Click **Expand / Collapse All** on either the Backup or Restore tab to expand or collapse all expandable items in the list at once.
-  - Click `▸` / double-click any row (or use `Left` / `Right` arrow keys) to drill down up to 5 tree levels (`MAX_SUBTREE_DEPTH`) with smart homogeneous folder/file-type stopping, and right-click any row for quick single-item backup/restore, folder navigation, custom path editing, or snapshot entry deletion.
+- **Multi-Level Tree View, Search & Tri-State Checkboxes**:
+  - Instant live **Search / Filter** (`Ctrl+F`) across Backup targets, Restore items, and resizable picker modals.
+  - **Tri-state checkboxes (`[-]`)** indicate partially checked branches at a glance.
+  - Click **Expand / Collapse All** on either the Backup or Restore tab to expand or collapse all expandable items at once.
+  - Click `▸` / double-click any row (or use `Left` / `Right` arrow keys) to drill down up to 5 tree levels (`MAX_SUBTREE_DEPTH`)—including per-folder AppData and Custom Path subtrees—or right-click any row for single-item backup/restore, folder navigation, custom path editing, or snapshot entry deletion.
+- **Preview (Dry Run), Verify, Compare & Drag-and-Drop Power Tools**:
+  - **Preview...** (Dry Run) estimates file count, payload size, and destination free disk space before writing anything.
+  - **Verify** validates manifest integrity and authenticates full encrypted `.rrbak` AES-256-GCM streams.
+  - **Compare...** diffs items, sizes, and encryption state between any two snapshots.
+  - Drag and drop a backup root folder directly onto the window (`WM_DROPFILES`), pick recent folders from the **Recent** MRU menu, or use the `Consolas` activity log toolbar (**Copy Log**, **Clear**, **Save Log...**).
+  - Keyboard shortcuts: `Ctrl+F` (Search), `F5` (Refresh / Rescan), `Ctrl+1/2/3` (Switch Tabs), `Ctrl+L` (Clear Log), `F1` (Shortcuts & Help), `Esc` (Cancel active job / Close modals).
 - **Interactive AppData Picker**: Scans `%APPDATA%` (`Roaming`) and `%LOCALAPPDATA%` (`Local`), skips Windows system folders, and excludes transient caches (`Cache`, `Code Cache`, `GPUCache`, `Crashpad`, `Service Worker`, etc.).
 - **Custom `C:\` Paths Picker**: Add any extra folders or files via native Windows dialogs; paths under `C:\Users\<old_user>\` automatically remap to the current `%USERPROFILE%` when restoring to a new username.
-- **Winget Bulk Reinstall Picker**: Reads `WingetApps.json` from a snapshot and lets you selectively reinstall applications with `winget install --id <id> --exact`.
-- **Incremental Sync & AES-256-GCM Snapshot Protection**:
-  - Switch between **Timestamped Snapshot** (`Backup_YYYY-MM-DD_HHMMSS`) and **Incremental Sync** (`Backup_Latest`, skipping unchanged files).
-  - Optionally compress (`MSZIP`) and password-protect snapshots into authenticated encrypted `snapshot.rrbak` archives (`PBKDF2-HMAC-SHA256` + `AES-256-GCM` via Windows CNG), and encrypt, unlock/decrypt, or delete existing snapshots from the **Advanced** tab.
-- **Scheduled Auto-Backup (`--auto-backup`)**: Register a Windows Task Scheduler job (`Daily`, `Weekly`, or `At Windows Logon`) with `Keep Last` snapshot retention pruning (`All`, `3`, `5`, `10`), `Run Now`, and `AutoBackup.log`.
+- **Package Manager Bulk Reinstall Picker (Winget / Scoop / Chocolatey)**: Reads `WingetApps.json`, `ScoopApps.json`, and `ChocoApps.json` from a snapshot and lets you selectively reinstall applications with `winget install --id <id> --exact`, `scoop install <id>`, or `choco install <id> -y`.
+- **Incremental Sync, Mirror Pruning & AES-256-GCM Snapshot Protection**:
+  - Switch between **Timestamped Snapshot** (`Backup_YYYY-MM-DD_HHMMSS`) and **Incremental Sync** (`Backup_Latest`, skipping unchanged files, with optional **Mirror Sync** pruning of deleted files).
+  - Optionally compress (`MSZIP`) and password-protect snapshots into authenticated encrypted `snapshot.rrbak` archives (`PBKDF2-HMAC-SHA256` 600,000 iterations + `AES-256-GCM` via Windows CNG), and encrypt, unlock/decrypt, verify, or delete snapshots from the GUI or CLI.
+- **Full Command-Line Automation & Scheduled Auto-Backup (`src/cli.rs`, `--auto-backup`)**:
+  - Scriptable CLI commands (`--help`, `--version`, `--list-snapshots [--json]`, `--verify`, `--dry-run`, `--backup`, `--restore`, `--auto-backup`) with parent-console attachment and `--password-env` / `--password-stdin` secret handling (blocking plaintext `--password` flags).
+  - Register Windows Task Scheduler jobs (`Daily`, `Weekly`, or `At Windows Logon`) with DPAPI-protected optional encryption password, `Keep Last` snapshot retention (`All`, `3`, `5`, `10`), `Run Now`, and `AutoBackup.log`.
 - **8 UI Languages & Dark/Light Themes**: Auto-detects Windows UI language or switches live between English, Vietnamese, Simplified Chinese, Japanese, Korean, Spanish, French, and German (saved in `rust-restore-ui.json`), with high-contrast Dark and Light themes.
 - **DPAPI Browser Password Notice**: Chromium browsers encrypt `Login Data` using Windows DPAPI tied to the original Windows installation and user SID. `Rust Restore` explicitly surfaces a reminder to export passwords to CSV or enable browser Sync before wiping `C:`.
 - **Flexible Nested & Direct Snapshot Discovery**: Automatically detects the backup root next to the executable, in `Backup Data` / `Backups` / `Backup` subfolders, parent directories, or `E:\Backup`, and discovers both direct `Backup_*` folders and nested snapshot trees containing `backup_manifest.json` (with UTF-8 BOM tolerance and newest-first sorting).
-- **Manual-Only GitHub Self-Update (`Check Update`)**: Click **Check Update** in the top toolbar to check `Tiendat99/RustRestore` Releases on GitHub via Windows `WinHTTP` (zero background or startup network requests). When a newer version is available and confirmed by the user, `Rust Restore` downloads the portable package, verifies its SHA-256 hash via Windows CNG (`BCrypt`) against `SHA256SUMS.txt`, safely updates `Rust Restore.exe` in place, and restarts automatically.
-- **Zero External Runtime Dependencies**: Built purely on the Windows Win32 API (`windows-sys`), Common Controls v6 (`ComCtl32`), and Per-Monitor V2 DPI awareness (`SetProcessDpiAwarenessContext`), with a procedurally rendered multi-resolution icon (`16`, `32`, `48`, `256` px), embedded COFF `.rsrc` manifest, and `VS_VERSION_INFO` metadata—linking only against standard Windows system DLLs.
+- **Manual-Only GitHub Self-Update (`Check Update`)**: Click **Check Update** in the top toolbar to check `Tiendat99/RustRestore` Releases on GitHub via Windows `WinHTTP` (zero background or startup network requests). When a newer version is available and confirmed by the user, `Rust Restore` validates the post-redirect URL against GitHub hosts (`WINHTTP_OPTION_URL`), downloads the portable package, enforces fail-closed SHA-256 verification against `SHA256SUMS.txt` (both ZIP and extracted EXE) via Windows CNG (`BCrypt`), safely replaces `Rust Restore.exe` in place (writing diagnostics to `%TEMP%\rr_update.log` on failure), and restarts automatically.
+- **Zero External Runtime Dependencies**: Built purely on the Windows Win32 API (`windows-sys`), Common Controls v6 (`ComCtl32`), Per-Monitor V2 DPI awareness (`SetProcessDpiAwarenessContext`), and `<longPathAware>true</longPathAware>`, with a procedurally rendered multi-resolution icon (`16`, `32`, `48`, `256` px), embedded COFF `.rsrc` manifest, and `VS_VERSION_INFO` metadata—linking only against standard Windows system DLLs.
 
 ---
 
 ## How to Use
 
-Use the top toolbar to choose the **Backup Folder** (`Browse...` / `Open`), check your current privilege level (`Administrator` or `Standard`), click **Check Update** to manually check and apply GitHub portable updates, toggle **Theme: Dark / Light**, or switch between the 8 supported UI languages.
+Use the 2-row top header to pick or drag-and-drop the **Backup Folder** (`Browse...` / `Open` / `Recent` MRU menu), check your current privilege level (`Administrator` or `Standard`), click **Check Update** to manually check and apply GitHub portable updates, toggle **Theme: Dark / Light**, switch between the 8 supported UI languages, or click **? Help** (`F1`) to view shortcuts.
 
 ### 1. Backup Tab (`1. Backup (Save from C:)`)
 
-1. Set or browse to your destination **Backup Folder**.
-2. Review the live-probed targets on `C:` (or use **Recommended**, **All**, **None**, **Rescan C:**, and **Expand / Collapse All**).
-3. Expand individual branches (`▸` / double-click) to check or uncheck specific sub-items, or right-click a row to run **Back Up Only This Item Now...**.
-4. Optionally open **Pick AppData Folders...** or **Custom Paths...** to include additional folders or files.
+1. Set, browse, or drag-and-drop your destination **Backup Folder**.
+2. Filter targets with the live **Search** box (`Ctrl+F`) or use **Recommended**, **All**, **None**, **Rescan C:**, and **Expand / Collapse All**.
+3. Expand individual branches (`▸` / double-click) to check or uncheck specific sub-items (shown via tri-state `[-]` checkboxes), or right-click a row to run **Back Up Only This Item Now...**.
+4. Optionally open **+ AppData...** or **+ Custom Paths...** to include additional folders or files, then preview estimates with **Preview...** (Dry Run) before committing.
 5. Click **Start Backup** to create a timestamped `Backup_YYYY-MM-DD_HHMMSS` snapshot (or update `Backup_Latest` in Incremental Sync mode) containing `backup_manifest.json` and `Backup_Summary.txt`.
 
 ### 2. Restore Tab (`2. Restore (Apply to C:)`)
 
-1. Select a discovered snapshot from the **Snapshot** dropdown (or click **Refresh**). Encrypted snapshots prompt for their password when unlocked or restored.
-2. Choose items to restore (**Restorable**, **All**, **None**, **Expand / Collapse All**) and optionally pick apps via **Pick Winget Apps...**.
-3. Right-click any item for per-item actions (**Restore Only This Item Now...**, **Edit Custom Restore Path...**, **Delete Item from Snapshot...**, **Open Backup Subfolder**, **Open Target Location on C:**).
-4. Close running browsers (`brave.exe`, `chrome.exe`, `msedge.exe`, `browser.exe`, `firefox.exe`) or `steam.exe` before restoring their data.
-5. Click **Restore Selected** to apply selected files, settings, and Winget packages to `C:`.
+1. Select a discovered snapshot from the **Snapshot** dropdown (or click **Refresh** / press `F5`).
+2. Run **Verify** to validate manifest & encrypted archive integrity, or **Compare...** to diff against another snapshot.
+3. Search (`Ctrl+F`) or choose items to restore (**Restorable**, **All**, **None**, **Expand / Collapse All**, **Reinstall Apps...** for Winget / Scoop / Chocolatey). Encrypted snapshots use selective filtered decryption when restoring a subset of items.
+4. Close running browsers (`brave.exe`, `chrome.exe`, `msedge.exe`, `browser.exe`, `firefox.exe`) or `steam.exe` before restoring their data. Critical overwrites (`hosts`, Env Vars, Registry, `.ssh`, browsers) automatically save pre-restore backups under `%LOCALAPPDATA%\RustRestore\PreRestoreBackup\` (retaining up to 15).
+5. Click **Restore Selected** to apply selected files, settings, and selected packages to `C:`.
 
 ### 3. Advanced Tab (`3. Advanced (Sync, Security & Auto)`)
 
-1. **Backup Mode & Protection**: Choose Timestamped Snapshot or Incremental Sync (`Backup_Latest`), enable **Password-protect backups (Compressed & AES-256-GCM)**, or use **Encrypt Selected Snapshot...**, **Unlock / Decrypt Snapshot...**, and **Delete Selected Snapshot...**.
-2. **Scheduled Auto-Backup**: Configure Windows Task Scheduler (`Daily`, `Weekly`, or `At Windows Logon`), run time, auto mode, and retention (**Keep Last** `All` / `3` / `5` / `10`), then click **Save & Enable**, **Run Now**, or **Disable**.
+1. **Backup Mode & Protection**: Choose Timestamped Snapshot or Incremental Sync (`Backup_Latest`, with optional **Mirror Sync** pruning), enable **Password-protect backups (Compressed & AES-256-GCM)**, or use **Encrypt Selected Snapshot...**, **Unlock / Decrypt Snapshot...**, and **Delete Selected Snapshot...**.
+2. **Scheduled Auto-Backup**: Configure Windows Task Scheduler (`Daily`, `Weekly`, or `At Windows Logon`), run time, auto mode, retention (**Keep Last** `All` / `3` / `5` / `10`), and optional DPAPI-protected encryption password, then click **Save & Enable**, **Run Now**, or **Disable**.
 3. **Package Managers & Logs**: Inspect live availability of `winget`, `scoop`, and `choco`, or open `AutoBackup.log`.
+
+### 4. Command-Line Automation (CLI)
+
+Pass flags on the command line for headless scripting (plaintext `--password` / `-p` flags are intentionally disallowed—use `--password-env <VAR>` or `--password-stdin`):
+
+- **Commands**: `--help` (`-h`), `--version` (`-V`), `--list-snapshots [--root <DIR>] [--json]`, `--verify <DIR>`, `--dry-run`, `--backup`, `--restore <DIR>`, `--auto-backup [--config <PATH>]`.
+- **Common Options**: `--root <DIR>`, `--items <id1,id2,...>`, `--all`, `--incremental`, `--full`, `--mirror`, `--appdata`, `--custom <PATH>`, `--keep <N>`, `--old-user <NAME>`, `--json`, `--lang <en|vi|zh|ja|ko|es|fr|de>`, `--password-env <VAR>`, `--password-stdin`.
+
+```powershell
+# List discovered snapshots as table or JSON
+.\'Rust Restore.exe' --list-snapshots --root E:\Backup --json
+
+# Dry-run preview and encrypted incremental mirror backup (keep last 5 full snapshots)
+$env:RR_PW = "YourStrongPassphrase"
+.\'Rust Restore.exe' --dry-run --root E:\Backup --incremental --appdata
+.\'Rust Restore.exe' --backup --root E:\Backup --items ssh,git,vscode --incremental --mirror --keep 5 --password-env RR_PW
+
+# Verify encrypted archive integrity or restore items (with old-user path remapping)
+.\'Rust Restore.exe' --verify E:\Backup\Backup_Latest --password-env RR_PW
+.\'Rust Restore.exe' --restore E:\Backup\Backup_Latest --items ssh,git --old-user OldName --password-env RR_PW
+```
 
 > **Administrator Privileges Note**: `Rust Restore.exe` runs with `asInvoker` privileges by default. Standard user permissions are sufficient for most user folders, browsers, and dev tools. Right-click `Rust Restore.exe` and choose **Run as administrator** when restoring `C:\Windows\System32\drivers\etc\hosts`, `HKLM` registry entries (`HKLM_Run.reg`), or `%ProgramData%\Windhawk`.
 
@@ -114,26 +145,28 @@ Use the top toolbar to choose the **Backup Folder** (`Browse...` / `Open`), chec
 
 ```text
 rust-restore/
-├── build.rs                      # Procedural RGBA/PNG icon, Win32 manifest, COFF .rsrc & VS_VERSION_INFO
+├── build.rs                      # Procedural icon, Win32 Per-Monitor V2 + longPathAware manifest, COFF .rsrc & VS_VERSION_INFO
 ├── Cargo.toml                    # Crate metadata, windows-sys features, compact release profile
 ├── rust-toolchain.toml           # Pinned stable-x86_64-pc-windows-gnu toolchain
 ├── rustfmt.toml                  # Rust 2021 formatting configuration
 ├── scripts/
-│   └── build-portable.ps1        # Local fmt/clippy/test/release build, PE/DLL & live window verifier
+│   └── build-portable.ps1        # Local fmt/clippy/test/release build, PE/DLL, CLI smoke & live window verifier
 └── src/
-    ├── main.rs                   # Windows GUI entry point, --auto-backup CLI & startup dialog
-    ├── gui.rs                    # Main window (RustRestoreMainWindow), 3-tab UI, DPI layout & routing
-    ├── i18n.rs                   # 8-language localization, Windows locale detection & rust-restore-ui.json
-    ├── theme.rs                  # Dark/Light Win32 themes, DWM dark titlebar & custom-drawn controls
-    ├── crypto.rs                 # MSZIP compression + PBKDF2-HMAC-SHA256 / AES-256-GCM snapshot crypto
-    ├── schedule.rs               # Windows Task Scheduler automation, retention & AutoBackup.log
-    ├── updater.rs                # Manual GitHub Releases self-updater (WinHTTP + SHA-256 + swap)
-    ├── discovery.rs              # Backup root resolution, nested/direct snapshot discovery & editing
-    ├── modal.rs                  # Reusable Win32 checklist modal & password/text prompt dialogs
-    ├── runner.rs                 # Background backup/restore/crypto worker threads & event dispatch
-    ├── items.rs                  # 32 built-in target specs, probing, multi-level trees & strategies
-    ├── fs_ops.rs                 # Reparse-point-safe probing, full/delta copy & homogeneity trace
-    └── win.rs                    # Win32 dialogs, UTF-16 helpers, hidden PowerShell & Winget parser
+    ├── main.rs                   # Entrypoint (#![deny(unsafe_op_in_unsafe_fn)]), safe console attach, CLI/GUI dispatch
+    ├── cli.rs                    # Headless CLI parser/runner (--list-snapshots, --verify, --dry-run, --backup, --restore)
+    ├── cng.rs                    # Shared CNG AlgGuard, nt_ok, SHA-256, DPAPI, Base64 & SecretString zeroization
+    ├── crypto.rs                 # MSZIP compression + PBKDF2 (600k) / AES-256-GCM crypto + selective decrypt
+    ├── discovery.rs              # Backup root resolution, bounded snapshot discovery, comparison & retention
+    ├── e2e_tests.rs              # End-to-end integration test suite (#[cfg(test)])
+    ├── fs_ops.rs                 # Reparse-point-safe probing, full/incremental/mirror copy & long-path helpers
+    ├── i18n/                     # 8-language localization (mod.rs, prefs.rs, keys.rs, translations.rs, items.rs, formatters.rs)
+    ├── runner.rs                 # Parallel backup/restore/verify/dry-run/crypto background workers & transactions
+    ├── schedule.rs               # Windows Task Scheduler automation, DPAPI secrets, retention & AutoBackup.log
+    ├── targets/                  # 32 built-in targets & dynamic trees (mod.rs, catalog.rs, tree.rs, browsers.rs, dev.rs, packages.rs, system.rs, common.rs, tests.rs)
+    ├── theme.rs                  # Dark/Light Win32 themes, DWM dark titlebar, 3-state checkboxes & owner-draw helpers
+    ├── ui/                       # Modular Win32 GUI (mod.rs, state.rs, layout.rs, tree.rs, actions.rs, modal.rs, win32.rs)
+    ├── updater.rs                # Manual GitHub Releases self-updater (WinHTTP + fail-closed SHA-256 + swap log)
+    └── win.rs                    # Native Win32 token/known-folder/registry/WiFi/process helpers & parser utils
 ```
 
 ## Building from Source
@@ -152,7 +185,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The release binary is output to `target\x86_64-pc-windows-gnu\release\rust-restore.exe` and the generated multi-resolution icon is written to `assets\app.ico`.
+The release binary is output to `target\x86_64-pc-windows-gnu\release\rust-restore.exe` (with the procedurally rendered multi-resolution icon, Per-Monitor V2 + long-path manifest, and `VS_VERSION_INFO` metadata compiled directly into its embedded `.rsrc` section by `build.rs`).
 
 ### Automated Portable Build & Verification Script
 
@@ -160,7 +193,7 @@ The release binary is output to `target\x86_64-pc-windows-gnu\release\rust-resto
 # Run checks, build release exe, verify VersionInfo + DLL imports, and stage into ..\Rust Restore
 .\scripts\build-portable.ps1
 
-# Also generate SHA256SUMS.txt, launch the staged executable, verify RustRestoreMainWindow, and close via WM_CLOSE
+# Also generate SHA256SUMS.txt, run CLI smoke checks, launch the staged executable, verify RustRestoreMainWindow, and close via WM_CLOSE
 .\scripts\build-portable.ps1 -WriteChecksums -VerifyLive
 
 # Fast release staging into a custom directory without re-running fmt/clippy/tests (pass -Offline in air-gapped environments)

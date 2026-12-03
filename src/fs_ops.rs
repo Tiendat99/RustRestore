@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::i18n::{fmt_badge_files, fmt_trace_ext_one_type, tr, Lang, K};
 use crate::theme::CellTone;
+use crate::win::{to_long_path, CancelToken};
 
 pub const CACHE_DIR_EXCLUDES: &[&str] = &[
     "cache",
@@ -33,12 +34,40 @@ pub enum CopyMode {
     Incremental,
 }
 
+#[derive(Clone)]
+pub struct CopyOptions<'a> {
+    pub exclude_dirs: &'a [&'a str],
+    pub exclude_exts: &'a [&'a str],
+    pub exclude_rel_paths: &'a HashSet<String>,
+    pub rel_prefix: &'a str,
+    pub mode: CopyMode,
+    pub mirror: bool,
+    pub cancel: Option<&'a CancelToken>,
+}
+
+impl Default for CopyOptions<'_> {
+    fn default() -> Self {
+        static EMPTY_SET: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+        Self {
+            exclude_dirs: &[],
+            exclude_exts: &[],
+            exclude_rel_paths: EMPTY_SET.get_or_init(HashSet::new),
+            rel_prefix: "",
+            mode: CopyMode::Full,
+            mirror: false,
+            cancel: None,
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct CopyStats {
     pub files: usize,
     pub bytes: u64,
     pub skipped: usize,
     pub unchanged: usize,
+    pub pruned: usize,
+    pub cancelled: bool,
     pub errors: Vec<String>,
 }
 
@@ -48,6 +77,8 @@ impl CopyStats {
         self.bytes += other.bytes;
         self.skipped += other.skipped;
         self.unchanged += other.unchanged;
+        self.pruned += other.pruned;
+        self.cancelled |= other.cancelled;
         self.errors.extend(other.errors);
     }
 }
@@ -188,7 +219,8 @@ fn probe_dir_inner(
 
 /// Check whether `dst` already matches `src` by size and modified timestamp (2s tolerance).
 fn is_file_unchanged(src_meta: &fs::Metadata, dst: &Path) -> bool {
-    let Ok(dst_meta) = fs::symlink_metadata(dst) else {
+    let long_dst = to_long_path(dst);
+    let Ok(dst_meta) = fs::symlink_metadata(&long_dst) else {
         return false;
     };
     if is_reparse_point(&dst_meta) || !dst_meta.is_file() || src_meta.len() != dst_meta.len() {
@@ -208,23 +240,51 @@ fn copy_single_file(
     src: &Path,
     dst: &Path,
     src_meta: &fs::Metadata,
-    mode: CopyMode,
+    opts: &CopyOptions<'_>,
     stats: &mut CopyStats,
+    on_progress: &mut dyn FnMut(&CopyStats),
 ) {
-    if mode == CopyMode::Incremental && is_file_unchanged(src_meta, dst) {
+    if opts.cancel.is_some_and(CancelToken::is_cancelled) {
+        stats.cancelled = true;
+        return;
+    }
+    if opts.mode == CopyMode::Incremental && is_file_unchanged(src_meta, dst) {
         stats.unchanged += 1;
         return;
     }
-    if let Some(parent) = dst.parent() {
+    let long_src = to_long_path(src);
+    let long_dst = to_long_path(dst);
+    if let Some(parent) = long_dst.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
             stats.errors.push(format!("{}: {}", parent.display(), e));
             return;
         }
     }
-    match fs::copy(src, dst) {
+    let mut res = fs::copy(&long_src, &long_dst);
+    if let Err(ref e) = res {
+        if e.kind() == std::io::ErrorKind::PermissionDenied && long_dst.exists() {
+            if let Ok(m) = fs::metadata(&long_dst) {
+                let mut perms = m.permissions();
+                if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    if fs::set_permissions(&long_dst, perms).is_ok() {
+                        res = fs::copy(&long_src, &long_dst);
+                    }
+                }
+            }
+        }
+    }
+    match res {
         Ok(bytes) => {
+            if let Ok(mtime) = src_meta.modified() {
+                if let Ok(f) = fs::File::options().write(true).open(&long_dst) {
+                    let _ = f.set_modified(mtime);
+                }
+            }
             stats.files += 1;
             stats.bytes += bytes;
+            on_progress(stats);
         }
         Err(e) => stats
             .errors
@@ -433,10 +493,20 @@ pub fn copy_path_with_mode(
     mode: CopyMode,
 ) -> CopyStats {
     let empty = HashSet::new();
-    copy_path_with_exclusions(src, dst, exclude_dirs, exclude_exts, &empty, "", mode)
+    let opts = CopyOptions {
+        exclude_dirs,
+        exclude_exts,
+        exclude_rel_paths: &empty,
+        rel_prefix: "",
+        mode,
+        mirror: false,
+        cancel: None,
+    };
+    copy_path_with_options(src, dst, &opts, &mut |_| {})
 }
 
 /// Copy a file or directory tree, skipping any normalized relative path in `exclude_rel_paths`.
+#[cfg(test)]
 pub fn copy_path_with_exclusions(
     src: &Path,
     dst: &Path,
@@ -446,14 +516,38 @@ pub fn copy_path_with_exclusions(
     rel_prefix: &str,
     mode: CopyMode,
 ) -> CopyStats {
+    let opts = CopyOptions {
+        exclude_dirs,
+        exclude_exts,
+        exclude_rel_paths,
+        rel_prefix,
+        mode,
+        mirror: false,
+        cancel: None,
+    };
+    copy_path_with_options(src, dst, &opts, &mut |_| {})
+}
+
+/// Full-featured copy supporting cancellation, live progress callbacks, long paths, mtime preservation, and mirror pruning.
+pub fn copy_path_with_options(
+    src: &Path,
+    dst: &Path,
+    opts: &CopyOptions<'_>,
+    on_progress: &mut dyn FnMut(&CopyStats),
+) -> CopyStats {
     let mut stats = CopyStats::default();
-    let norm_prefix = normalize_rel_key(rel_prefix);
-    if !norm_prefix.is_empty() && exclude_rel_paths.contains(&norm_prefix) {
+    if opts.cancel.is_some_and(CancelToken::is_cancelled) {
+        stats.cancelled = true;
+        return stats;
+    }
+    let norm_prefix = normalize_rel_key(opts.rel_prefix);
+    if !norm_prefix.is_empty() && opts.exclude_rel_paths.contains(&norm_prefix) {
         stats.skipped += 1;
         return stats;
     }
 
-    let meta = match fs::symlink_metadata(src) {
+    let long_src = to_long_path(src);
+    let meta = match fs::symlink_metadata(&long_src) {
         Ok(m) => m,
         Err(e) => {
             stats.errors.push(format!("{}: {}", src.display(), e));
@@ -467,24 +561,16 @@ pub fn copy_path_with_exclusions(
     }
 
     if meta.is_file() {
-        copy_single_file(src, dst, &meta, mode, &mut stats);
+        copy_single_file(src, dst, &meta, opts, &mut stats, on_progress);
         return stats;
     }
 
-    copy_dir_inner(
-        src,
-        dst,
-        exclude_dirs,
-        exclude_exts,
-        exclude_rel_paths,
-        &norm_prefix,
-        mode,
-        &mut stats,
-    );
+    copy_dir_inner(src, dst, opts, &norm_prefix, &mut stats, on_progress);
     stats
 }
 
 /// Copy only selected top-level entries inside `src_dir` into `dst_dir`.
+#[allow(dead_code)]
 pub fn copy_selected_entries(
     src_dir: &Path,
     dst_dir: &Path,
@@ -518,17 +604,45 @@ pub fn copy_selected_entries_with_exclusions(
     rel_prefix: &str,
     mode: CopyMode,
 ) -> CopyStats {
+    let opts = CopyOptions {
+        exclude_dirs,
+        exclude_exts,
+        exclude_rel_paths,
+        rel_prefix,
+        mode,
+        mirror: false,
+        cancel: None,
+    };
+    copy_selected_entries_with_options(src_dir, dst_dir, selected_names, &opts, &mut |_| {})
+}
+
+pub fn copy_selected_entries_with_options(
+    src_dir: &Path,
+    dst_dir: &Path,
+    selected_names: &HashSet<String>,
+    opts: &CopyOptions<'_>,
+    on_progress: &mut dyn FnMut(&CopyStats),
+) -> CopyStats {
     let mut stats = CopyStats::default();
-    let entries = match fs::read_dir(src_dir) {
+    if opts.cancel.is_some_and(CancelToken::is_cancelled) {
+        stats.cancelled = true;
+        return stats;
+    }
+    let long_src = to_long_path(src_dir);
+    let entries = match fs::read_dir(&long_src) {
         Ok(e) => e,
         Err(e) => {
             stats.errors.push(format!("{}: {}", src_dir.display(), e));
             return stats;
         }
     };
-    let norm_prefix = normalize_rel_key(rel_prefix);
+    let norm_prefix = normalize_rel_key(opts.rel_prefix);
 
     for entry in entries.flatten() {
+        if opts.cancel.is_some_and(CancelToken::is_cancelled) {
+            stats.cancelled = true;
+            break;
+        }
         let name = entry.file_name().to_string_lossy().to_string();
         if !selected_names.contains(&name) {
             continue;
@@ -540,36 +654,35 @@ pub fn copy_selected_entries_with_exclusions(
         } else {
             format!("{norm_prefix}/{}", name.to_ascii_lowercase())
         };
-        stats.merge(copy_path_with_exclusions(
-            &sp,
-            &dp,
-            exclude_dirs,
-            exclude_exts,
-            exclude_rel_paths,
-            &child_rel,
-            mode,
-        ));
+        let sub_opts = CopyOptions {
+            rel_prefix: &child_rel,
+            ..*opts
+        };
+        stats.merge(copy_path_with_options(&sp, &dp, &sub_opts, on_progress));
     }
     stats
 }
 
-#[allow(clippy::too_many_arguments)]
 fn copy_dir_inner(
     src: &Path,
     dst: &Path,
-    exclude_dirs: &[&str],
-    exclude_exts: &[&str],
-    exclude_rel_paths: &HashSet<String>,
+    opts: &CopyOptions<'_>,
     cur_rel: &str,
-    mode: CopyMode,
     stats: &mut CopyStats,
+    on_progress: &mut dyn FnMut(&CopyStats),
 ) {
-    if let Err(e) = fs::create_dir_all(dst) {
+    if opts.cancel.is_some_and(CancelToken::is_cancelled) {
+        stats.cancelled = true;
+        return;
+    }
+    let long_src = to_long_path(src);
+    let long_dst = to_long_path(dst);
+    if let Err(e) = fs::create_dir_all(&long_dst) {
         stats.errors.push(format!("{}: {}", dst.display(), e));
         return;
     }
 
-    let entries = match fs::read_dir(src) {
+    let entries = match fs::read_dir(&long_src) {
         Ok(e) => e,
         Err(e) => {
             stats.errors.push(format!("{}: {}", src.display(), e));
@@ -577,7 +690,18 @@ fn copy_dir_inner(
         }
     };
 
+    let track_mirror = opts.mirror && opts.mode == CopyMode::Incremental;
+    let mut expected_lower = if track_mirror {
+        Some(HashSet::<String>::new())
+    } else {
+        None
+    };
+
     for entry in entries {
+        if opts.cancel.is_some_and(CancelToken::is_cancelled) {
+            stats.cancelled = true;
+            return;
+        }
         let entry = match entry {
             Ok(e) => e,
             Err(e) => {
@@ -589,17 +713,18 @@ fn copy_dir_inner(
         let sp = entry.path();
         let dp = dst.join(entry.file_name());
         let name = entry.file_name().to_string_lossy().to_string();
+        let lower_name = name.to_ascii_lowercase();
         let child_rel = if cur_rel.is_empty() {
-            name.to_ascii_lowercase()
+            lower_name.clone()
         } else {
-            format!("{cur_rel}/{}", name.to_ascii_lowercase())
+            format!("{cur_rel}/{lower_name}")
         };
-        if exclude_rel_paths.contains(&child_rel) {
+        if opts.exclude_rel_paths.contains(&child_rel) {
             stats.skipped += 1;
             continue;
         }
 
-        let meta = match fs::symlink_metadata(&sp) {
+        let meta = match fs::symlink_metadata(to_long_path(&sp)) {
             Ok(m) => m,
             Err(e) => {
                 stats.errors.push(format!("{}: {}", sp.display(), e));
@@ -613,28 +738,55 @@ fn copy_dir_inner(
         }
 
         if meta.is_dir() {
-            if matches_ignore(&name, exclude_dirs) {
+            if matches_ignore(&name, opts.exclude_dirs) {
                 stats.skipped += 1;
                 continue;
             }
-            copy_dir_inner(
-                &sp,
-                &dp,
-                exclude_dirs,
-                exclude_exts,
-                exclude_rel_paths,
-                &child_rel,
-                mode,
-                stats,
-            );
+            if let Some(ref mut exp) = expected_lower {
+                exp.insert(lower_name);
+            }
+            copy_dir_inner(&sp, &dp, opts, &child_rel, stats, on_progress);
         } else if meta.is_file() {
             if let Some(ext) = sp.extension().and_then(|e| e.to_str()) {
-                if matches_ignore(ext, exclude_exts) {
+                if matches_ignore(ext, opts.exclude_exts) {
                     stats.skipped += 1;
                     continue;
                 }
             }
-            copy_single_file(&sp, &dp, &meta, mode, stats);
+            if let Some(ref mut exp) = expected_lower {
+                exp.insert(lower_name);
+            }
+            copy_single_file(&sp, &dp, &meta, opts, stats, on_progress);
+        }
+    }
+
+    if let (Some(exp), false) = (expected_lower, stats.cancelled) {
+        if let Ok(dst_entries) = fs::read_dir(&long_dst) {
+            for ent in dst_entries.flatten() {
+                if opts.cancel.is_some_and(CancelToken::is_cancelled) {
+                    stats.cancelled = true;
+                    break;
+                }
+                let dname = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if exp.contains(&dname) {
+                    continue;
+                }
+                let dp = ent.path();
+                let Ok(meta) = fs::symlink_metadata(&dp) else {
+                    continue;
+                };
+                if is_reparse_point(&meta) {
+                    continue;
+                }
+                let ok = if meta.is_dir() {
+                    fs::remove_dir_all(&dp).is_ok()
+                } else {
+                    fs::remove_file(&dp).is_ok()
+                };
+                if ok {
+                    stats.pruned += 1;
+                }
+            }
         }
     }
 }
@@ -657,6 +809,29 @@ pub fn dir_size(path: &Path) -> u64 {
         }
     }
     total
+}
+
+/// Recursive directory size and file count (skipping reparse points).
+pub fn dir_size_and_count(path: &Path) -> (u64, usize) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (0, 0);
+    };
+    if is_reparse_point(&meta) {
+        return (0, 0);
+    }
+    if meta.is_file() {
+        return (meta.len(), 1);
+    }
+    let mut total_bytes = 0u64;
+    let mut total_files = 0usize;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let (b, f) = dir_size_and_count(&entry.path());
+            total_bytes += b;
+            total_files += f;
+        }
+    }
+    (total_bytes, total_files)
 }
 
 #[cfg(test)]
@@ -884,6 +1059,200 @@ mod tests {
         assert!(dst.join("README.md").is_file());
         assert!(!dst.join("old").join("junk").exists());
         assert_eq!(stats.files, 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mirror_pruning_and_cancel_token_behave_safely() {
+        let base = std::env::temp_dir().join(format!("fs_ops_mirror_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(src.join("keep")).unwrap();
+        fs::write(src.join("keep").join("doc.txt"), b"hello").unwrap();
+        fs::write(src.join("gone.txt"), b"remove me later").unwrap();
+
+        let empty = HashSet::new();
+        let inc_mirror = CopyOptions {
+            exclude_rel_paths: &empty,
+            mode: CopyMode::Incremental,
+            mirror: true,
+            ..Default::default()
+        };
+        let s1 = copy_path_with_options(&src, &dst, &inc_mirror, &mut |_| {});
+        assert_eq!(s1.files, 2);
+        assert!(dst.join("gone.txt").is_file());
+
+        fs::remove_file(src.join("gone.txt")).unwrap();
+        fs::create_dir_all(dst.join("orphan_dir")).unwrap();
+        fs::write(dst.join("orphan_dir").join("old.bin"), b"x").unwrap();
+
+        let s2 = copy_path_with_options(&src, &dst, &inc_mirror, &mut |_| {});
+        assert_eq!(s2.unchanged, 1);
+        assert_eq!(s2.pruned, 2);
+        assert!(!dst.join("gone.txt").exists());
+        assert!(!dst.join("orphan_dir").exists());
+
+        // Pre-cancelled token stops before copying and MUST NOT prune dst!
+        let tok = CancelToken::new();
+        tok.cancel();
+        let canc_opts = CopyOptions {
+            exclude_rel_paths: &empty,
+            mode: CopyMode::Incremental,
+            mirror: true,
+            cancel: Some(&tok),
+            ..Default::default()
+        };
+        let s3 = copy_path_with_options(&src, &dst, &canc_opts, &mut |_| {});
+        assert!(s3.cancelled);
+        assert!(dst.join("keep").join("doc.txt").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_ntfs_junction_is_skipped_by_copy_size_and_probe() {
+        let base = std::env::temp_dir().join(format!("rr_fs_junc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let secret_target = base.join("outside_target");
+        let dst = base.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&secret_target).unwrap();
+        fs::write(src.join("normal.txt"), b"12345").unwrap();
+        fs::write(secret_target.join("secret.bin"), vec![0xABu8; 4096]).unwrap();
+
+        let junc = src.join("loop_link");
+        let mk = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.to_string_lossy(),
+                &secret_target.to_string_lossy(),
+            ])
+            .output()
+            .expect("spawn mklink");
+        if mk.status.success() {
+            let stats = copy_path(&src, &dst, &[], &[]);
+            assert_eq!(stats.files, 1);
+            assert_eq!(stats.bytes, 5);
+            assert!(!dst.join("loop_link").exists());
+
+            assert_eq!(dir_size(&src), 5);
+            let (tot_bytes, tot_files) = dir_size_and_count(&src);
+            assert_eq!((tot_bytes, tot_files), (5, 1));
+
+            let pr = probe_path(&src, &[], 100);
+            assert_eq!(pr.files, 1);
+            assert_eq!(pr.bytes, 5);
+
+            // Unlink junction first before recursive remove
+            let _ = fs::remove_dir(&junc);
+        } else {
+            // Restricted environments may deny FSCTL_SET_REPARSE_POINT; validate against Windows' built-in NTFS junction
+            let os_junc = crate::win::appdata_local().join("Application Data");
+            assert!(
+                fs::symlink_metadata(&os_junc).is_ok_and(|m| is_reparse_point(&m)),
+                "expected built-in Application Data NTFS reparse point when mklink /J is denied"
+            );
+            assert_eq!(dir_size(&os_junc), 0);
+            let pr = probe_path(&os_junc, &[], 100);
+            assert!(!pr.exists && pr.files == 0);
+            let stats = copy_path(&os_junc, &dst.join("os_junc"), &[], &[]);
+            assert_eq!(stats.files, 0);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incremental_updates_modified_file_and_skips_unmodified() {
+        let base = std::env::temp_dir().join(format!("rr_fs_mod_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        let f = src.join("data.txt");
+        fs::write(&f, b"v1").unwrap();
+
+        let s1 = copy_path_with_mode(&src, &dst, &[], &[], CopyMode::Incremental);
+        assert_eq!(s1.files, 1);
+        assert_eq!(s1.unchanged, 0);
+
+        // Overwrite with different length so incremental copy detects modification reliably
+        fs::write(&f, b"v2-longer-content").unwrap();
+        let s2 = copy_path_with_mode(&src, &dst, &[], &[], CopyMode::Incremental);
+        assert_eq!(s2.files, 1);
+        assert_eq!(
+            fs::read(dst.join("data.txt")).unwrap(),
+            b"v2-longer-content"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn long_path_round_trip_over_250_chars_succeeds() {
+        let base = std::env::temp_dir().join(format!("rr_fs_long_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let deep = base
+            .join("segment_0123456789_alpha_beta_gamma_delta")
+            .join("segment_0123456789_alpha_beta_gamma_delta")
+            .join("segment_0123456789_alpha_beta_gamma_delta")
+            .join("segment_0123456789_alpha_beta_gamma_delta")
+            .join("segment_0123456789_alpha_beta_gamma_delta")
+            .join("segment_0123456789_alpha_beta_gamma_delta");
+        let long_deep = to_long_path(&deep);
+        fs::create_dir_all(&long_deep).unwrap();
+        let src_file = long_deep.join("payload_long_filename_test.txt");
+        assert!(src_file.to_string_lossy().len() > 260);
+        fs::write(&src_file, b"long-path-bytes").unwrap();
+
+        let dst = base.join("dst");
+        let stats = copy_path(
+            &base.join("segment_0123456789_alpha_beta_gamma_delta"),
+            &dst,
+            &[],
+            &[],
+        );
+        assert_eq!(stats.files, 1);
+        assert_eq!(stats.bytes, 15);
+        assert!(stats.errors.is_empty());
+
+        let _ = fs::remove_dir_all(to_long_path(&base));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dir_size_and_count_empty_and_selected_entries_exclusion() {
+        let base = std::env::temp_dir().join(format!("rr_fs_sel_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::create_dir_all(src.join("Picked").join("skip")).unwrap();
+        fs::write(src.join("Picked").join("keep.txt"), b"abc").unwrap();
+        fs::write(src.join("Picked").join("skip").join("no.bin"), b"123456").unwrap();
+        fs::write(src.join("Unpicked.txt"), b"zzz").unwrap();
+
+        let empty_dir = base.join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert_eq!(dir_size_and_count(&empty_dir), (0, 0));
+
+        let picked = HashSet::from(["Picked".to_string()]);
+        let excl = HashSet::from([normalize_rel_key("Picked/skip")]);
+        let opts = CopyOptions {
+            exclude_rel_paths: &excl,
+            ..Default::default()
+        };
+        let stats = copy_selected_entries_with_options(&src, &dst, &picked, &opts, &mut |_| {});
+        assert_eq!(stats.files, 1);
+        assert!(dst.join("Picked").join("keep.txt").is_file());
+        assert!(!dst.join("Picked").join("skip").exists());
+        assert!(!dst.join("Unpicked.txt").exists());
+
+        assert_eq!(normalize_rel_key(r"\A\B/c\"), "a/b/c");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
 
         let _ = fs::remove_dir_all(&base);
     }

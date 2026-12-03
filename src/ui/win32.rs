@@ -1,0 +1,757 @@
+//! Shared Win32 control, ListView, DPI/monitor, clipboard, and hover helpers.
+
+use std::ffi::c_void;
+use std::path::PathBuf;
+
+use windows_sys::Win32::Foundation::{
+    BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateFontW, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect, MonitorFromWindow,
+    ReleaseDC, ScreenToClient, SelectObject, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FF_MODERN, HFONT, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
+use windows_sys::Win32::UI::Controls::{
+    EM_SETMARGINS, LVCFMT_LEFT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVHITTESTINFO,
+    LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW,
+    LVM_GETITEMSTATE, LVM_GETITEMTEXTW, LVM_GETNEXTITEM, LVM_HITTEST, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
+    LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    TCIF_TEXT, TCITEMW, TCM_SETITEMW,
+};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, GetPropW, GetWindowTextLengthW,
+    GetWindowTextW, LoadImageW, MessageBoxW, MoveWindow, RemovePropW, SendMessageW, SetPropW,
+    SetWindowLongPtrW, SetWindowTextW, CB_ADDSTRING, CB_RESETCONTENT, CB_SETCURSEL, EC_LEFTMARGIN,
+    EC_RIGHTMARGIN, GWLP_WNDPROC, HICON, HMENU, IDYES, IMAGE_ICON, MB_ICONQUESTION, MB_OK,
+    MB_YESNO, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETFONT, WM_SETREDRAW, WNDPROC, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_VISIBLE,
+};
+
+use crate::win::{from_wide_buf, to_wide};
+
+pub use crate::theme::sc;
+
+pub const EM_SETCUEBANNER: u32 = 0x1501;
+pub const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+pub const EM_SETLIMITTEXT: u32 = 0x00C5;
+pub const DM_GETDEFID: u32 = 0x0400;
+pub const DC_HASDEFID: LRESULT = 0x534B;
+pub const WM_DPICHANGED_MSG: u32 = 0x02E0;
+const CF_UNICODETEXT_FMT: u32 = 13;
+
+pub fn clamp_rect_to_work_area(desired_w: i32, desired_h: i32, work: RECT) -> (i32, i32) {
+    let work_w = (work.right - work.left).max(480);
+    let work_h = (work.bottom - work.top).max(360);
+    let w = desired_w.min((work_w - 24).max(320));
+    let h = desired_h.min((work_h - 24).max(240));
+    (w.max(320), h.max(240))
+}
+
+pub unsafe fn monitor_work_area(hwnd: HWND) -> RECT {
+    // SAFETY: `MONITORINFO` `cbSize` is initialized before calling `GetMonitorInfoW`; falls back to primary screen size.
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            return mi.rcWork;
+        }
+    }
+    RECT {
+        left: 0,
+        top: 0,
+        right: 1280,
+        bottom: 720,
+    }
+}
+
+pub unsafe fn load_app_icon(hinst: HINSTANCE, size: i32) -> HICON {
+    let id = std::ptr::without_provenance::<u16>(1);
+    // SAFETY: Resource ID `1` is embedded as `IDI_ICON` via `build.rs`.
+    unsafe { LoadImageW(hinst, id, IMAGE_ICON, size, size, 0) as HICON }
+}
+
+pub unsafe fn set_enabled(h: HWND, en: bool) {
+    // SAFETY: `h` is a live child/dialog HWND owned by this thread.
+    unsafe {
+        EnableWindow(h, i32::from(en));
+    }
+}
+
+pub unsafe fn add_combo_items(cb: HWND, items: &[&str], selected: usize) {
+    // SAFETY: `cb` is a valid ComboBox control handle; strings are NUL-terminated UTF-16.
+    unsafe {
+        SendMessageW(cb, CB_RESETCONTENT, 0, 0);
+        for item in items {
+            let w = to_wide(item);
+            SendMessageW(cb, CB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+        }
+        SendMessageW(cb, CB_SETCURSEL, selected as WPARAM, 0);
+    }
+}
+
+pub unsafe fn create_tab_page(parent: HWND, hinst: HINSTANCE, visible: bool) -> HWND {
+    let cls = to_wide("RustRestoreTabPage");
+    let vis = if visible { WS_VISIBLE } else { 0 };
+    // SAFETY: `"RustRestoreTabPage"` is registered before creating tab pages.
+    unsafe {
+        CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            cls.as_ptr(),
+            std::ptr::null(),
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | vis,
+            0,
+            0,
+            100,
+            100,
+            parent,
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        )
+    }
+}
+
+pub unsafe fn measure_text_width(hwnd: HWND, font: HFONT, text: &str) -> i32 {
+    // SAFETY: Acquires client DC for `hwnd`, restores previous font, and always calls `ReleaseDC`.
+    unsafe {
+        let hdc = GetDC(hwnd);
+        if hdc.is_null() {
+            return 0;
+        }
+        let old = if !font.is_null() {
+            SelectObject(hdc, font)
+        } else {
+            std::ptr::null_mut()
+        };
+        let clean = text.replace("&&", "&");
+        let wide: Vec<u16> = clean.encode_utf16().collect();
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        if !wide.is_empty() {
+            GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut sz);
+        }
+        if !old.is_null() {
+            SelectObject(hdc, old);
+        }
+        ReleaseDC(hwnd, hdc);
+        sz.cx
+    }
+}
+
+pub unsafe fn make_font(name: &str, pt: i32, weight: u32, dpi: u32) -> HFONT {
+    let h = -((pt * dpi as i32) / 72);
+    let name_w = to_wide(name);
+    let pitch_family = if name.eq_ignore_ascii_case("Consolas") {
+        DEFAULT_PITCH | FF_MODERN
+    } else {
+        DEFAULT_PITCH | FF_DONTCARE
+    };
+    // SAFETY: Valid NUL-terminated font family name; caller destroys returned `HFONT` via `DeleteObject`.
+    unsafe {
+        CreateFontW(
+            h,
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32,
+            pitch_family as u32,
+            name_w.as_ptr(),
+        )
+    }
+}
+
+pub unsafe fn create_ctrl(
+    parent: HWND,
+    hinst: HINSTANCE,
+    class: &str,
+    text: &str,
+    style: u32,
+    id: i32,
+    font: HFONT,
+) -> HWND {
+    let cls_w = to_wide(class);
+    let txt_w = to_wide(text);
+    // SAFETY: Creates a child Win32 control inside live window `parent` and assigns `font`.
+    unsafe {
+        let h = CreateWindowExW(
+            0,
+            cls_w.as_ptr(),
+            txt_w.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | style,
+            0,
+            0,
+            10,
+            10,
+            parent,
+            id as isize as HMENU,
+            hinst,
+            std::ptr::null(),
+        );
+        if !font.is_null() && !h.is_null() {
+            SendMessageW(h, WM_SETFONT, font as WPARAM, 0);
+        }
+        h
+    }
+}
+
+pub unsafe fn get_window_text(hwnd: HWND) -> String {
+    // SAFETY: Queries exact character count via `GetWindowTextLengthW` and reads UTF-16 into `buf`.
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        from_wide_buf(&buf)
+    }
+}
+
+pub unsafe fn set_window_text(hwnd: HWND, text: &str) {
+    let w = to_wide(text);
+    // SAFETY: `w` is NUL-terminated UTF-16 and valid for `SetWindowTextW`.
+    unsafe {
+        SetWindowTextW(hwnd, w.as_ptr());
+    }
+}
+
+pub unsafe fn set_cue_banner(edit: HWND, cue: &str) {
+    let w = to_wide(cue);
+    // SAFETY: `EM_SETCUEBANNER` (`wParam = 1` keeps banner until typed) expects NUL-terminated UTF-16 `lParam`.
+    unsafe {
+        SendMessageW(edit, EM_SETCUEBANNER, 1, w.as_ptr() as LPARAM);
+    }
+}
+
+pub unsafe fn set_edit_margins(ed: HWND, dpi: u32) {
+    let px = sc(6, dpi) as usize;
+    // SAFETY: Sends `EM_SETMARGINS` to a valid `EDIT` control handle.
+    unsafe {
+        SendMessageW(
+            ed,
+            EM_SETMARGINS,
+            (EC_LEFTMARGIN | EC_RIGHTMARGIN) as WPARAM,
+            ((px << 16) | px) as LPARAM,
+        );
+    }
+}
+
+pub unsafe fn place_row(items: &[(HWND, i32)], mut x: i32, y: i32, h: i32, gap: i32) {
+    // SAFETY: Repositions child handles owned by this UI thread.
+    unsafe {
+        for &(ctl, w) in items {
+            MoveWindow(ctl, x, y, w, h, 1);
+            x += w + gap;
+        }
+    }
+}
+
+pub unsafe fn show_msg(hwnd: HWND, title: &str, text: &str, flags: u32) {
+    let t = to_wide(title);
+    let m = to_wide(text);
+    // SAFETY: Both `m` and `t` are NUL-terminated UTF-16 buffers valid across `MessageBoxW`.
+    unsafe {
+        MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | flags);
+    }
+}
+
+pub unsafe fn ask_yes_no(hwnd: HWND, title: &str, text: &str) -> bool {
+    let t = to_wide(title);
+    let m = to_wide(text);
+    // SAFETY: Both `m` and `t` are NUL-terminated UTF-16 buffers valid across `MessageBoxW`.
+    unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
+}
+
+pub unsafe fn init_listview_columns(lv: HWND, cols: &[(&str, i32)], dpi: u32) {
+    let ex = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
+    // SAFETY: `lv` is a valid `SysListView32` control handle; column strings are valid for the send call.
+    unsafe {
+        SendMessageW(lv, LVM_SETEXTENDEDLISTVIEWSTYLE, ex as WPARAM, ex as LPARAM);
+        for (idx, (title, w)) in cols.iter().enumerate() {
+            let title_w = to_wide(title);
+            let col = LVCOLUMNW {
+                mask: LVCF_FMT | LVCF_WIDTH | LVCF_TEXT,
+                fmt: LVCFMT_LEFT,
+                cx: sc(*w, dpi),
+                pszText: title_w.as_ptr() as *mut u16,
+                cchTextMax: 0,
+                iSubItem: idx as i32,
+                iImage: 0,
+                iOrder: 0,
+                cxMin: 0,
+                cxDefault: 0,
+                cxIdeal: 0,
+            };
+            SendMessageW(
+                lv,
+                LVM_INSERTCOLUMNW,
+                idx as WPARAM,
+                &col as *const _ as LPARAM,
+            );
+        }
+    }
+}
+
+pub unsafe fn lv_add_row(lv: HWND, row: usize, cols: &[&str], checked: bool) {
+    let c0 = to_wide(cols[0]);
+    let item = LVITEMW {
+        mask: LVIF_TEXT,
+        iItem: row as i32,
+        iSubItem: 0,
+        state: 0,
+        stateMask: 0,
+        pszText: c0.as_ptr() as *mut u16,
+        cchTextMax: 0,
+        iImage: 0,
+        lParam: 0,
+        iIndent: 0,
+        iGroupId: 0,
+        cColumns: 0,
+        puColumns: std::ptr::null_mut(),
+        piColFmt: std::ptr::null_mut(),
+        iGroup: 0,
+    };
+    // SAFETY: `lv` is a live `SysListView32` handle; text buffers outlive synchronous `SendMessageW`.
+    unsafe {
+        let actual = SendMessageW(lv, LVM_INSERTITEMW, 0, &item as *const _ as LPARAM);
+        if actual < 0 {
+            return;
+        }
+        let idx = actual as usize;
+
+        for (sub, text) in cols.iter().enumerate().skip(1) {
+            let tw = to_wide(text);
+            let sub_item = LVITEMW {
+                mask: LVIF_TEXT,
+                iItem: idx as i32,
+                iSubItem: sub as i32,
+                state: 0,
+                stateMask: 0,
+                pszText: tw.as_ptr() as *mut u16,
+                cchTextMax: 0,
+                iImage: 0,
+                lParam: 0,
+                iIndent: 0,
+                iGroupId: 0,
+                cColumns: 0,
+                puColumns: std::ptr::null_mut(),
+                piColFmt: std::ptr::null_mut(),
+                iGroup: 0,
+            };
+            SendMessageW(
+                lv,
+                LVM_SETITEMTEXTW,
+                idx as WPARAM,
+                &sub_item as *const _ as LPARAM,
+            );
+        }
+
+        lv_set_checked(lv, idx, checked);
+    }
+}
+
+/// Set ListView state image index directly (`1` = unchecked, `2` = checked, `3` = partial `[-]`).
+pub unsafe fn lv_set_check_state(lv: HWND, row: usize, state_1_based: u32) {
+    let state_val = (state_1_based & 0xF) << 12;
+    let item = LVITEMW {
+        mask: LVIF_STATE,
+        iItem: row as i32,
+        iSubItem: 0,
+        state: state_val,
+        stateMask: LVIS_STATEIMAGEMASK,
+        pszText: std::ptr::null_mut(),
+        cchTextMax: 0,
+        iImage: 0,
+        lParam: 0,
+        iIndent: 0,
+        iGroupId: 0,
+        cColumns: 0,
+        puColumns: std::ptr::null_mut(),
+        piColFmt: std::ptr::null_mut(),
+        iGroup: 0,
+    };
+    // SAFETY: `lv` is a live `SysListView32` handle with state imagelist attached.
+    unsafe {
+        SendMessageW(
+            lv,
+            LVM_SETITEMSTATE,
+            row as WPARAM,
+            &item as *const _ as LPARAM,
+        );
+    }
+}
+
+pub unsafe fn lv_set_checked(lv: HWND, row: usize, checked: bool) {
+    // SAFETY: Delegates to `lv_set_check_state` with valid state image index 1 or 2.
+    unsafe {
+        lv_set_check_state(lv, row, if checked { 2 } else { 1 });
+    }
+}
+
+pub unsafe fn lv_is_checked(lv: HWND, row: usize) -> bool {
+    // SAFETY: Queries `LVIS_STATEIMAGEMASK` bits for `row` in live `lv`.
+    let st = unsafe {
+        SendMessageW(
+            lv,
+            LVM_GETITEMSTATE,
+            row as WPARAM,
+            LVIS_STATEIMAGEMASK as LPARAM,
+        ) as u32
+    };
+    ((st >> 12) & 0xF) == 2
+}
+
+pub unsafe fn lv_selected_row(lv: HWND) -> Option<usize> {
+    // SAFETY: Queries focused/selected item index on live `lv`.
+    let idx = unsafe { SendMessageW(lv, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM) };
+    if idx >= 0 {
+        Some(idx as usize)
+    } else {
+        None
+    }
+}
+
+pub unsafe fn lv_hit_row(lv: HWND, screen_pt: POINT) -> Option<usize> {
+    // SAFETY: Converts `screen_pt` into client coordinates of live `lv` and hit-tests row index.
+    unsafe {
+        let mut pt = screen_pt;
+        ScreenToClient(lv, &mut pt);
+        let mut hti: LVHITTESTINFO = std::mem::zeroed();
+        hti.pt = pt;
+        let idx = SendMessageW(lv, LVM_HITTEST, 0, &mut hti as *mut _ as LPARAM);
+        if idx >= 0 {
+            Some(idx as usize)
+        } else {
+            lv_selected_row(lv)
+        }
+    }
+}
+
+pub unsafe fn lv_set_cell_text(lv: HWND, row: usize, sub: i32, text: &str) {
+    let tw = to_wide(text);
+    let item = LVITEMW {
+        mask: LVIF_TEXT,
+        iItem: row as i32,
+        iSubItem: sub,
+        state: 0,
+        stateMask: 0,
+        pszText: tw.as_ptr() as *mut u16,
+        cchTextMax: 0,
+        iImage: 0,
+        lParam: 0,
+        iIndent: 0,
+        iGroupId: 0,
+        cColumns: 0,
+        puColumns: std::ptr::null_mut(),
+        piColFmt: std::ptr::null_mut(),
+        iGroup: 0,
+    };
+    // SAFETY: `tw` lives through the synchronous `SendMessageW`.
+    unsafe {
+        SendMessageW(
+            lv,
+            LVM_SETITEMTEXTW,
+            row as WPARAM,
+            &item as *const _ as LPARAM,
+        );
+    }
+}
+
+pub unsafe fn lv_select_row(lv: HWND, row: usize) {
+    let item = LVITEMW {
+        mask: LVIF_STATE,
+        iItem: row as i32,
+        iSubItem: 0,
+        state: LVIS_SELECTED | LVIS_FOCUSED,
+        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+        pszText: std::ptr::null_mut(),
+        cchTextMax: 0,
+        iImage: 0,
+        lParam: 0,
+        iIndent: 0,
+        iGroupId: 0,
+        cColumns: 0,
+        puColumns: std::ptr::null_mut(),
+        piColFmt: std::ptr::null_mut(),
+        iGroup: 0,
+    };
+    // SAFETY: `lv` is a live `SysListView32` handle.
+    unsafe {
+        SendMessageW(
+            lv,
+            LVM_SETITEMSTATE,
+            row as WPARAM,
+            &item as *const _ as LPARAM,
+        );
+    }
+}
+
+pub unsafe fn lv_get_cell_text(lv: HWND, row: i32, sub_item: i32) -> String {
+    let mut buf = [0u16; 260];
+    let item = LVITEMW {
+        mask: LVIF_TEXT,
+        iItem: row,
+        iSubItem: sub_item,
+        state: 0,
+        stateMask: 0,
+        pszText: buf.as_mut_ptr(),
+        cchTextMax: buf.len() as i32,
+        iImage: 0,
+        lParam: 0,
+        iIndent: 0,
+        iGroupId: 0,
+        cColumns: 0,
+        puColumns: std::ptr::null_mut(),
+        piColFmt: std::ptr::null_mut(),
+        iGroup: 0,
+    };
+    // SAFETY: `buf` matches `cchTextMax` for synchronous `LVM_GETITEMTEXTW`.
+    unsafe {
+        SendMessageW(
+            lv,
+            LVM_GETITEMTEXTW,
+            row as WPARAM,
+            &item as *const _ as LPARAM,
+        );
+    }
+    from_wide_buf(&buf)
+}
+
+pub unsafe fn lv_set_column_titles(lv: HWND, titles: &[&str]) {
+    // SAFETY: Updates column headers for `titles` on live `lv`.
+    unsafe {
+        for (idx, title) in titles.iter().enumerate() {
+            let tw = to_wide(title);
+            let col = LVCOLUMNW {
+                mask: LVCF_TEXT,
+                fmt: 0,
+                cx: 0,
+                pszText: tw.as_ptr() as *mut u16,
+                cchTextMax: 0,
+                iSubItem: idx as i32,
+                iImage: 0,
+                iOrder: 0,
+                cxMin: 0,
+                cxDefault: 0,
+                cxIdeal: 0,
+            };
+            SendMessageW(
+                lv,
+                LVM_SETCOLUMNW,
+                idx as WPARAM,
+                &col as *const _ as LPARAM,
+            );
+        }
+    }
+}
+
+pub unsafe fn tab_set_titles(tab: HWND, titles: &[&str]) {
+    // SAFETY: Updates tab labels on live `SysTabControl32` `tab`.
+    unsafe {
+        for (idx, title) in titles.iter().enumerate() {
+            let lw = to_wide(title);
+            let mut tci: TCITEMW = std::mem::zeroed();
+            tci.mask = TCIF_TEXT;
+            tci.pszText = lw.as_ptr() as *mut u16;
+            SendMessageW(tab, TCM_SETITEMW, idx as WPARAM, &tci as *const _ as LPARAM);
+        }
+    }
+}
+
+pub unsafe fn with_listview_redraw_paused(lv: HWND, f: impl FnOnce()) {
+    // SAFETY: Pairs `WM_SETREDRAW(0)` and `WM_SETREDRAW(1)` cleanly around batch item updates.
+    unsafe {
+        SendMessageW(lv, WM_SETREDRAW, 0, 0);
+        f();
+        SendMessageW(lv, WM_SETREDRAW, 1, 0);
+        InvalidateRect(lv, std::ptr::null(), 1);
+    }
+}
+
+/// Copy plain UTF-8 text as UTF-16 (`CF_UNICODETEXT`) onto the Windows clipboard.
+pub unsafe fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    let wide = to_wide(text);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    // SAFETY: Allocates moveable `GlobalAlloc` block, writes UTF-16 slice while locked, transfers ownership to clipboard on success.
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        GlobalUnlock(hmem);
+        let ok = !SetClipboardData(CF_UNICODETEXT_FMT, hmem).is_null();
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Show native Save File dialog (used for Save Log...).
+pub unsafe fn save_text_file_dialog(
+    owner: HWND,
+    title: &str,
+    default_name: &str,
+) -> Option<PathBuf> {
+    let title_w = to_wide(title);
+    let mut filter_w: Vec<u16> = "Log Files (*.log;*.txt)\0*.log;*.txt\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut file_buf = vec![0u16; 1024];
+    for (i, ch) in default_name.encode_utf16().take(1020).enumerate() {
+        file_buf[i] = ch;
+    }
+    let def_ext = to_wide("log");
+
+    // SAFETY: Standard Win32 `OPENFILENAMEW` modal dialog owned by `owner`.
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter_w.as_mut_ptr();
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrTitle = title_w.as_ptr();
+        ofn.lpstrDefExt = def_ext.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if GetSaveFileNameW(&mut ofn) != 0 {
+            let p = from_wide_buf(&file_buf);
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
+pub unsafe fn enable_drag_drop(hwnd: HWND, enable: bool) {
+    // SAFETY: Registers/unregisters shell `WM_DROPFILES` acceptance on live top-level window `hwnd`.
+    unsafe {
+        DragAcceptFiles(hwnd, BOOL::from(enable));
+    }
+}
+
+pub unsafe fn extract_drop_first_dir(hdrop: HDROP) -> Option<PathBuf> {
+    let mut buf = [0u16; 1024];
+    // SAFETY: Queries path 0 from shell `HDROP` and frees `hdrop` cleanly via `DragFinish`.
+    let path = unsafe {
+        let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
+        let out = if count > 0 && DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) > 0 {
+            Some(PathBuf::from(from_wide_buf(&buf)))
+        } else {
+            None
+        };
+        DragFinish(hdrop);
+        out
+    }?;
+    if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent().map(|p| p.to_path_buf())
+    }
+}
+
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+const PROP_ORIG_PROC: &str = "RR_OrigBtnProc";
+const PROP_BTN_HOT: &str = "RR_BtnHot";
+
+/// Attach smooth `WM_MOUSEMOVE` / `WM_MOUSELEAVE` hover state tracking to an owner-drawn button.
+pub unsafe fn attach_hover_button(btn: HWND) {
+    if btn.is_null() {
+        return;
+    }
+    let prop_orig = to_wide(PROP_ORIG_PROC);
+    // SAFETY: Avoids double-subclassing; original WNDPROC is stored in window property and removed on `WM_NCDESTROY`.
+    unsafe {
+        if !GetPropW(btn, prop_orig.as_ptr()).is_null() {
+            return;
+        }
+        let orig = SetWindowLongPtrW(
+            btn,
+            GWLP_WNDPROC,
+            hover_btn_subclass_proc as *const () as usize as isize,
+        );
+        SetPropW(btn, prop_orig.as_ptr(), orig as *mut c_void);
+    }
+}
+
+pub unsafe fn is_hwnd_hovered(btn: HWND) -> bool {
+    let prop_hot = to_wide(PROP_BTN_HOT);
+    // SAFETY: Reads boolean-encoded HANDLE stored by `hover_btn_subclass_proc`.
+    unsafe { !GetPropW(btn, prop_hot.as_ptr()).is_null() }
+}
+
+unsafe extern "system" fn hover_btn_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let prop_orig = to_wide(PROP_ORIG_PROC);
+    let prop_hot = to_wide(PROP_BTN_HOT);
+    // SAFETY: Restores state on `WM_NCDESTROY` and forwards to stored original `WNDPROC`.
+    unsafe {
+        let orig_ptr = GetPropW(hwnd, prop_orig.as_ptr()) as isize;
+        let orig: WNDPROC = std::mem::transmute(orig_ptr);
+
+        match msg {
+            WM_MOUSEMOVE => {
+                if GetPropW(hwnd, prop_hot.as_ptr()).is_null() {
+                    SetPropW(hwnd, prop_hot.as_ptr(), std::ptr::dangling_mut::<c_void>());
+                    let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                    tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    TrackMouseEvent(&mut tme);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            WM_MOUSELEAVE_MSG => {
+                if !GetPropW(hwnd, prop_hot.as_ptr()).is_null() {
+                    SetPropW(hwnd, prop_hot.as_ptr(), std::ptr::null_mut());
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            WM_NCDESTROY => {
+                RemovePropW(hwnd, prop_hot.as_ptr());
+                RemovePropW(hwnd, prop_orig.as_ptr());
+            }
+            _ => {}
+        }
+
+        if orig.is_some() {
+            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+        } else {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+    }
+}

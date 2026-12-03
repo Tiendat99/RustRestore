@@ -12,7 +12,7 @@ A clear and concise description of the bug.
 ## Steps to Reproduce
 
 1. Launch `Rust Restore.exe` (specify Standard User vs. Administrator).
-2. Select tab (`Backup` or `Restore`) and items:
+2. Select tab (`Backup`, `Restore`, `Advanced`) or `CLI` command, and items:
 3. Click action button and observe:
 
 ## Expected Behavior
@@ -25,7 +25,7 @@ What happened instead (include error dialog text or status message if applicable
 
 ## Environment
 
-- **RUST RESTORE Version**: (e.g., `2.2.0`, from File Properties -> Details)
+- **RUST RESTORE Version**: (e.g., `3.0.0`, from File Properties -> Details or `--version`)
 - **Windows Version / Build**: (e.g., `Windows 11 24H2`)
 - **Privilege Level**: [ ] Standard User  [ ] Run as Administrator
 - **Snapshot Location / Layout** (if Restore issue): (e.g., `E:\Backup\Backup_YYYY-MM-DD_HHMMSS`)

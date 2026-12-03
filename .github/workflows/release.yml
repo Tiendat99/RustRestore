@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Git tag to build and publish (e.g., v2.2.0)"
+        description: "Git tag to build and publish (e.g., v3.0.0)"
         required: true
         type: string
 
@@ -62,6 +62,23 @@ jobs:
             $path = Join-Path 'dist\portable' $file
             if (-not (Test-Path $path)) {
               throw "Missing required portable release file: $path"
+            }
+          }
+
+          $exe = Join-Path $PWD 'dist\portable\Rust Restore.exe'
+          foreach ($args in @('--version', '--help')) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $exe
+            $psi.Arguments = $args
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.CreateNoWindow = $true
+            $p = [System.Diagnostics.Process]::Start($psi)
+            $out = $p.StandardOutput.ReadToEnd() + $p.StandardError.ReadToEnd()
+            $p.WaitForExit()
+            if ($p.ExitCode -ne 0) {
+              throw "CLI smoke failed for '$args' (exit $($p.ExitCode)): $out"
             }
           }
 

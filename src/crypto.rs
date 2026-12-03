@@ -1,28 +1,30 @@
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER, NTSTATUS};
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_INSUFFICIENT_BUFFER};
 use windows_sys::Win32::Security::Cryptography::{
-    BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDeriveKeyPBKDF2, BCryptDestroyKey,
-    BCryptEncrypt, BCryptGenRandom, BCryptGenerateSymmetricKey, BCryptOpenAlgorithmProvider,
-    BCryptSetProperty, BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_ALG_HANDLE_HMAC_FLAG,
+    BCryptDecrypt, BCryptDeriveKeyPBKDF2, BCryptDestroyKey, BCryptEncrypt, BCryptGenRandom,
+    BCryptGenerateSymmetricKey, BCryptOpenAlgorithmProvider, BCryptSetProperty,
+    BCRYPT_AES_ALGORITHM, BCRYPT_ALG_HANDLE, BCRYPT_ALG_HANDLE_HMAC_FLAG,
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO_VERSION,
     BCRYPT_KEY_HANDLE, BCRYPT_SHA256_ALGORITHM, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
 use windows_sys::Win32::Storage::Compression::{
     CloseCompressor, CloseDecompressor, Compress, CreateCompressor, CreateDecompressor, Decompress,
-    COMPRESSOR_HANDLE, COMPRESS_ALGORITHM_MSZIP, DECOMPRESSOR_HANDLE,
+    ResetCompressor, ResetDecompressor, COMPRESSOR_HANDLE, COMPRESS_ALGORITHM_MSZIP,
+    DECOMPRESSOR_HANDLE,
 };
 
+use crate::cng::{nt_ok, zeroize_bytes, AlgGuard};
 use crate::fs_ops::is_reparse_point;
-use crate::win::to_wide;
+use crate::win::{to_long_path, to_wide, validate_safe_rel_path, CancelToken};
 
 pub const ENCRYPTED_ARCHIVE_FILE: &str = "snapshot.rrbak";
 const FILE_MAGIC: &[u8; 8] = b"RRBAK002";
 const STREAM_MAGIC: &[u8; 8] = b"RRARC001";
-const PBKDF2_ITERATIONS: u32 = 100_000;
+pub const PBKDF2_ITERATIONS: u32 = 600_000;
 const CHUNK_MAX_PLAIN: usize = 4 * 1024 * 1024; // 4 MiB per authenticated chunk
 const MAX_STORED_CHUNK: usize = CHUNK_MAX_PLAIN + 1024 * 1024;
 const SKIP_TOP_FILES: &[&str] = &[
@@ -30,6 +32,8 @@ const SKIP_TOP_FILES: &[&str] = &[
     "BACKUP_SUMMARY.txt",
     ENCRYPTED_ARCHIVE_FILE,
     "snapshot.rrbak.tmp",
+    ".backup_in_progress",
+    ".inc_staging",
 ];
 
 #[derive(Debug, Default, Clone)]
@@ -39,15 +43,8 @@ pub struct ArchiveStats {
     pub archive_bytes: u64,
 }
 
-fn nt_ok(status: NTSTATUS, op: &str) -> Result<()> {
-    if status >= 0 {
-        Ok(())
-    } else {
-        bail!("{op} failed (NTSTATUS 0x{:08X})", status as u32);
-    }
-}
-
 fn random_bytes(buf: &mut [u8]) -> Result<()> {
+    // SAFETY: `buf` is a mutable byte slice; `BCryptGenRandom` fills it via system RNG.
     let status = unsafe {
         BCryptGenRandom(
             std::ptr::null_mut(),
@@ -59,21 +56,11 @@ fn random_bytes(buf: &mut [u8]) -> Result<()> {
     nt_ok(status, "BCryptGenRandom")
 }
 
-struct AlgGuard(BCRYPT_ALG_HANDLE);
-impl Drop for AlgGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                BCryptCloseAlgorithmProvider(self.0, 0);
-            }
-        }
-    }
-}
-
 struct KeyGuard(BCRYPT_KEY_HANDLE);
 impl Drop for KeyGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` was returned by `BCryptGenerateSymmetricKey` and not destroyed yet.
             unsafe {
                 BCryptDestroyKey(self.0);
             }
@@ -82,9 +69,70 @@ impl Drop for KeyGuard {
 }
 
 struct CompressorGuard(COMPRESSOR_HANDLE);
+impl CompressorGuard {
+    fn create_mszip() -> Option<Self> {
+        let mut handle: COMPRESSOR_HANDLE = std::ptr::null_mut();
+        // SAFETY: Allocates an MSZIP compressor handle cleaned up on Drop.
+        if unsafe { CreateCompressor(COMPRESS_ALGORITHM_MSZIP, std::ptr::null(), &mut handle) } == 0
+        {
+            return None;
+        }
+        Some(Self(handle))
+    }
+
+    fn compress(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+        if data.is_empty() || self.0.is_null() {
+            return None;
+        }
+        // SAFETY: Resets internal MSZIP stream state before compressing an independent chunk.
+        let _ = unsafe { ResetCompressor(self.0) };
+
+        let mut needed: usize = 0;
+        // SAFETY: Queries required output capacity with null destination buffer.
+        let ok = unsafe {
+            Compress(
+                self.0,
+                data.as_ptr().cast(),
+                data.len(),
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if ok == 0 && unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+            return None;
+        }
+        if needed == 0 {
+            return None;
+        }
+
+        let mut out = vec![0u8; needed];
+        let mut actual: usize = 0;
+        // SAFETY: `out` has capacity `needed`; `actual` receives compressed byte count.
+        if unsafe {
+            Compress(
+                self.0,
+                data.as_ptr().cast(),
+                data.len(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut actual,
+            )
+        } == 0
+        {
+            return None;
+        }
+        if actual >= data.len() {
+            return None;
+        }
+        out.truncate(actual);
+        Some(out)
+    }
+}
 impl Drop for CompressorGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `CreateCompressor`.
             unsafe {
                 CloseCompressor(self.0);
             }
@@ -93,9 +141,49 @@ impl Drop for CompressorGuard {
 }
 
 struct DecompressorGuard(DECOMPRESSOR_HANDLE);
+impl DecompressorGuard {
+    fn create_mszip() -> Result<Self> {
+        let mut handle: DECOMPRESSOR_HANDLE = std::ptr::null_mut();
+        // SAFETY: Allocates an MSZIP decompressor handle cleaned up on Drop.
+        if unsafe { CreateDecompressor(COMPRESS_ALGORITHM_MSZIP, std::ptr::null(), &mut handle) }
+            == 0
+        {
+            bail!("CreateDecompressor failed (err {})", unsafe {
+                GetLastError()
+            });
+        }
+        Ok(Self(handle))
+    }
+
+    fn decompress(&mut self, data: &[u8], expected_len: usize) -> Result<Vec<u8>> {
+        // SAFETY: Resets MSZIP decompressor state before decompressing an independent chunk.
+        let _ = unsafe { ResetDecompressor(self.0) };
+        let mut out = vec![0u8; expected_len];
+        let mut actual: usize = 0;
+        // SAFETY: `out` is sized to `expected_len`; `Decompress` validates stream bounds.
+        if unsafe {
+            Decompress(
+                self.0,
+                data.as_ptr().cast(),
+                data.len(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut actual,
+            )
+        } == 0
+        {
+            bail!("Decompress failed (err {})", unsafe { GetLastError() });
+        }
+        if actual != expected_len {
+            bail!("Decompressed size mismatch: expected {expected_len}, got {actual}");
+        }
+        Ok(out)
+    }
+}
 impl Drop for DecompressorGuard {
     fn drop(&mut self) {
         if !self.0.is_null() {
+            // SAFETY: `self.0` was created by `CreateDecompressor`.
             unsafe {
                 CloseDecompressor(self.0);
             }
@@ -111,6 +199,7 @@ struct AesGcmKey {
 impl AesGcmKey {
     fn derive(password: &str, salt: &[u8], iterations: u32) -> Result<Self> {
         let mut prf_alg: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
+        // SAFETY: Opens SHA-256 HMAC algorithm provider for PBKDF2.
         nt_ok(
             unsafe {
                 BCryptOpenAlgorithmProvider(
@@ -126,6 +215,7 @@ impl AesGcmKey {
 
         let mut derived = [0u8; 32];
         let pw = password.as_bytes();
+        // SAFETY: `prf_alg` is valid HMAC-SHA256 provider; `pw`, `salt`, and `derived` are valid slices.
         nt_ok(
             unsafe {
                 BCryptDeriveKeyPBKDF2(
@@ -144,6 +234,7 @@ impl AesGcmKey {
         )?;
 
         let mut aes_alg: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
+        // SAFETY: Opens AES provider for GCM encryption/decryption.
         nt_ok(
             unsafe {
                 BCryptOpenAlgorithmProvider(&mut aes_alg, BCRYPT_AES_ALGORITHM, std::ptr::null(), 0)
@@ -154,6 +245,7 @@ impl AesGcmKey {
 
         let chain_prop = to_wide("ChainingMode");
         let gcm_mode = to_wide("ChainingModeGCM");
+        // SAFETY: `chain_prop` and `gcm_mode` are NUL-terminated UTF-16 strings.
         nt_ok(
             unsafe {
                 BCryptSetProperty(
@@ -168,6 +260,7 @@ impl AesGcmKey {
         )?;
 
         let mut key_handle: BCRYPT_KEY_HANDLE = std::ptr::null_mut();
+        // SAFETY: `aes_alg` is configured in GCM mode; `derived` holds 256-bit key material.
         nt_ok(
             unsafe {
                 BCryptGenerateSymmetricKey(
@@ -183,10 +276,7 @@ impl AesGcmKey {
             "BCryptGenerateSymmetricKey",
         )?;
 
-        // Scrub derived key copy from stack
-        for b in &mut derived {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+        zeroize_bytes(&mut derived);
 
         Ok(Self {
             _alg: alg_guard,
@@ -226,6 +316,7 @@ impl AesGcmKey {
             dwFlags: 0,
         };
 
+        // SAFETY: `auth_info` points to stack/heap buffers live for the duration of `BCryptEncrypt`.
         nt_ok(
             unsafe {
                 BCryptEncrypt(
@@ -280,6 +371,7 @@ impl AesGcmKey {
             dwFlags: 0,
         };
 
+        // SAFETY: `auth_info` points to valid nonce, AAD, and GCM tag buffers; `out` has `cipher.len()` bytes.
         let status = unsafe {
             BCryptDecrypt(
                 self.key.0,
@@ -295,6 +387,7 @@ impl AesGcmKey {
             )
         };
         if status < 0 {
+            zeroize_bytes(&mut out);
             bail!("Invalid password or corrupted backup archive");
         }
         out.truncate(written as usize);
@@ -327,127 +420,54 @@ fn build_chunk_aad(
     aad
 }
 
-fn compress_mszip(data: &[u8]) -> Result<Option<Vec<u8>>> {
-    if data.is_empty() {
-        return Ok(None);
-    }
-    let mut handle: COMPRESSOR_HANDLE = std::ptr::null_mut();
-    if unsafe { CreateCompressor(COMPRESS_ALGORITHM_MSZIP, std::ptr::null(), &mut handle) } == 0 {
-        return Ok(None);
-    }
-    let _guard = CompressorGuard(handle);
-
-    let mut needed: usize = 0;
-    let ok = unsafe {
-        Compress(
-            handle,
-            data.as_ptr().cast(),
-            data.len(),
-            std::ptr::null_mut(),
-            0,
-            &mut needed,
-        )
-    };
-    if ok == 0 && unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
-        return Ok(None);
-    }
-    if needed == 0 {
-        return Ok(None);
-    }
-
-    let mut out = vec![0u8; needed];
-    let mut actual: usize = 0;
-    if unsafe {
-        Compress(
-            handle,
-            data.as_ptr().cast(),
-            data.len(),
-            out.as_mut_ptr().cast(),
-            out.len(),
-            &mut actual,
-        )
-    } == 0
-    {
-        return Ok(None);
-    }
-    if actual >= data.len() {
-        return Ok(None);
-    }
-    out.truncate(actual);
-    Ok(Some(out))
-}
-
-fn decompress_mszip(data: &[u8], expected_len: usize) -> Result<Vec<u8>> {
-    let mut handle: DECOMPRESSOR_HANDLE = std::ptr::null_mut();
-    if unsafe { CreateDecompressor(COMPRESS_ALGORITHM_MSZIP, std::ptr::null(), &mut handle) } == 0 {
-        bail!("CreateDecompressor failed (err {})", unsafe {
-            GetLastError()
-        });
-    }
-    let _guard = DecompressorGuard(handle);
-
-    let mut out = vec![0u8; expected_len];
-    let mut actual: usize = 0;
-    if unsafe {
-        Decompress(
-            handle,
-            data.as_ptr().cast(),
-            data.len(),
-            out.as_mut_ptr().cast(),
-            out.len(),
-            &mut actual,
-        )
-    } == 0
-    {
-        bail!("Decompress failed (err {})", unsafe { GetLastError() });
-    }
-    if actual != expected_len {
-        bail!("Decompressed size mismatch: expected {expected_len}, got {actual}");
-    }
-    Ok(out)
-}
-
 struct ChunkEncryptWriter<W: Write> {
     inner: W,
     key: AesGcmKey,
+    compressor: Option<CompressorGuard>,
     base_nonce: [u8; 12],
     chunk_index: u64,
     buf: Vec<u8>,
-    finished: bool,
+}
+
+impl<W: Write> Drop for ChunkEncryptWriter<W> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.buf);
+    }
 }
 
 impl<W: Write> ChunkEncryptWriter<W> {
-    fn create(mut inner: W, password: &str) -> Result<Self> {
+    fn create_with_iterations(mut inner: W, password: &str, iterations: u32) -> Result<Self> {
         let mut salt = [0u8; 16];
         let mut base_nonce = [0u8; 12];
         random_bytes(&mut salt)?;
         random_bytes(&mut base_nonce)?;
 
-        let key = AesGcmKey::derive(password, &salt, PBKDF2_ITERATIONS)?;
+        let key = AesGcmKey::derive(password, &salt, iterations)?;
         inner.write_all(FILE_MAGIC)?;
         inner.write_all(&1u32.to_le_bytes())?; // flags: per-chunk MSZIP optional
-        inner.write_all(&PBKDF2_ITERATIONS.to_le_bytes())?;
+        inner.write_all(&iterations.to_le_bytes())?;
         inner.write_all(&salt)?;
         inner.write_all(&base_nonce)?;
 
         Ok(Self {
             inner,
             key,
+            compressor: CompressorGuard::create_mszip(),
             base_nonce,
             chunk_index: 0,
             buf: Vec::with_capacity(CHUNK_MAX_PLAIN),
-            finished: false,
         })
     }
 
     fn emit_chunk(&mut self, is_final: bool) -> Result<()> {
-        let plain = &self.buf;
-        let (compressed_flag, payload): (u8, Vec<u8>) = match compress_mszip(plain)? {
-            Some(c) => (1, c),
-            None => (0, plain.clone()),
+        let compressed_opt = self.compressor.as_mut().and_then(|c| c.compress(&self.buf));
+        let (compressed_flag, mut owned_comp): (u8, Option<Vec<u8>>) = match compressed_opt {
+            Some(c) => (1, Some(c)),
+            None => (0, None),
         };
+        let payload: &[u8] = owned_comp.as_deref().unwrap_or(&self.buf);
 
-        let plain_len = plain.len() as u32;
+        let plain_len = self.buf.len() as u32;
         let stored_len = payload.len() as u32;
         let final_flag = u8::from(is_final);
         let nonce = derive_chunk_nonce(&self.base_nonce, self.chunk_index);
@@ -458,7 +478,11 @@ impl<W: Write> ChunkEncryptWriter<W> {
             plain_len,
             stored_len,
         );
-        let (cipher, tag) = self.key.encrypt_chunk(&nonce, &aad, &payload)?;
+        let (cipher, tag) = self.key.encrypt_chunk(&nonce, &aad, payload)?;
+
+        if let Some(ref mut c) = owned_comp {
+            zeroize_bytes(c);
+        }
 
         self.inner.write_all(&[final_flag, compressed_flag])?;
         self.inner.write_all(&plain_len.to_le_bytes())?;
@@ -467,15 +491,15 @@ impl<W: Write> ChunkEncryptWriter<W> {
         self.inner.write_all(&cipher)?;
 
         self.chunk_index += 1;
+        zeroize_bytes(&mut self.buf);
         self.buf.clear();
         Ok(())
     }
 
-    fn finish(mut self) -> Result<W> {
+    fn finish(mut self) -> Result<()> {
         self.emit_chunk(true)?;
         self.inner.flush()?;
-        self.finished = true;
-        Ok(self.inner)
+        Ok(())
     }
 }
 
@@ -502,11 +526,18 @@ impl<W: Write> Write for ChunkEncryptWriter<W> {
 struct ChunkDecryptReader<R: Read> {
     inner: R,
     key: AesGcmKey,
+    decompressor: DecompressorGuard,
     base_nonce: [u8; 12],
     chunk_index: u64,
     plain_buf: Vec<u8>,
     pos: usize,
     saw_final: bool,
+}
+
+impl<R: Read> Drop for ChunkDecryptReader<R> {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.plain_buf);
+    }
 }
 
 impl<R: Read> ChunkDecryptReader<R> {
@@ -535,9 +566,11 @@ impl<R: Read> ChunkDecryptReader<R> {
         inner.read_exact(&mut base_nonce)?;
 
         let key = AesGcmKey::derive(password, &salt, iterations)?;
+        let decompressor = DecompressorGuard::create_mszip()?;
         Ok(Self {
             inner,
             key,
+            decompressor,
             base_nonce,
             chunk_index: 0,
             plain_buf: Vec::new(),
@@ -578,16 +611,20 @@ impl<R: Read> ChunkDecryptReader<R> {
             plain_len as u32,
             stored_len as u32,
         );
-        let decrypted = self.key.decrypt_chunk(&nonce, &aad, &cipher, &tag)?;
+        let mut decrypted = self.key.decrypt_chunk(&nonce, &aad, &cipher, &tag)?;
         let plain = if compressed_flag == 1 {
-            decompress_mszip(&decrypted, plain_len)?
+            let dec = self.decompressor.decompress(&decrypted, plain_len)?;
+            zeroize_bytes(&mut decrypted);
+            dec
         } else {
             if decrypted.len() != plain_len {
+                zeroize_bytes(&mut decrypted);
                 bail!("Plain chunk length mismatch");
             }
             decrypted
         };
 
+        zeroize_bytes(&mut self.plain_buf);
         self.chunk_index += 1;
         self.saw_final = final_flag != 0;
         self.plain_buf = plain;
@@ -621,32 +658,15 @@ impl<R: Read> Read for ChunkDecryptReader<R> {
     }
 }
 
-fn validate_relative_archive_path(rel: &str) -> Result<PathBuf> {
-    if rel.is_empty() || rel.contains('\\') || rel.contains(':') {
-        bail!("Unsafe archive entry path: {rel}");
-    }
-    let p = Path::new(rel);
-    let mut clean = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::Normal(seg) => clean.push(seg),
-            _ => bail!("Disallowed path component in archive: {rel}"),
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        bail!("Empty relative archive path");
-    }
-    Ok(clean)
-}
-
 fn collect_snapshot_files(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
-    let entries = fs::read_dir(cur).with_context(|| format!("read_dir {}", cur.display()))?;
+    let entries =
+        fs::read_dir(to_long_path(cur)).with_context(|| format!("read_dir {}", cur.display()))?;
     let mut sorted: Vec<_> = entries.flatten().collect();
     sorted.sort_by_key(|e| e.file_name());
 
     for entry in sorted {
         let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
+        let Ok(meta) = fs::symlink_metadata(to_long_path(&p)) else {
             continue;
         };
         if is_reparse_point(&meta) {
@@ -670,32 +690,76 @@ fn collect_snapshot_files(root: &Path, cur: &Path, out: &mut Vec<(String, PathBu
     Ok(())
 }
 
+fn normalize_subdir_filters(subdirs: &[String]) -> Vec<String> {
+    subdirs
+        .iter()
+        .map(|s| {
+            s.trim_matches(['/', '\\'])
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn rel_matches_subdirs(rel_str: &str, filters: &[String]) -> bool {
+    let low = rel_str.trim_matches('/').to_ascii_lowercase();
+    filters
+        .iter()
+        .any(|f| low == *f || low.starts_with(&format!("{f}/")))
+}
+
 /// Compress and AES-256-GCM encrypt all backed-up payload directories/files inside `snapshot_dir`
 /// into `snapshot.rrbak`, keeping `backup_manifest.json` and `BACKUP_SUMMARY.txt` readable.
 pub fn encrypt_snapshot_dir(snapshot_dir: &Path, password: &str) -> Result<ArchiveStats> {
+    encrypt_snapshot_dir_with_progress(snapshot_dir, password, PBKDF2_ITERATIONS, None, |_, _| {})
+}
+
+pub fn encrypt_snapshot_dir_with_progress(
+    snapshot_dir: &Path,
+    password: &str,
+    iterations: u32,
+    cancel: Option<&CancelToken>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<ArchiveStats> {
     if password.is_empty() {
         bail!("Password cannot be empty");
     }
+    let archive_path = snapshot_dir.join(ENCRYPTED_ARCHIVE_FILE);
+    if archive_path.exists() {
+        bail!(
+            "Encrypted archive {} already exists; refusing to overwrite",
+            archive_path.display()
+        );
+    }
+
     let mut files = Vec::new();
     collect_snapshot_files(snapshot_dir, snapshot_dir, &mut files)?;
+    let total_raw: u64 = files
+        .iter()
+        .filter_map(|(_, p)| fs::metadata(to_long_path(p)).ok().map(|m| m.len()))
+        .sum();
 
-    let archive_path = snapshot_dir.join(ENCRYPTED_ARCHIVE_FILE);
     let tmp_path = snapshot_dir.join("snapshot.rrbak.tmp");
     let _ = fs::remove_file(&tmp_path);
 
     let mut stats = ArchiveStats::default();
-    {
+    let enc_res: Result<()> = (|| {
         let out_file = BufWriter::new(File::create(&tmp_path)?);
-        let mut enc = ChunkEncryptWriter::create(out_file, password)?;
+        let mut enc = ChunkEncryptWriter::create_with_iterations(out_file, password, iterations)?;
         enc.write_all(STREAM_MAGIC)?;
 
         let mut io_buf = vec![0u8; 64 * 1024];
+        let mut processed = 0u64;
         for (rel, full_path) in &files {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                bail!("Operation cancelled");
+            }
             let rel_bytes = rel.as_bytes();
             if rel_bytes.len() > u16::MAX as usize {
                 bail!("Path too long for archive: {rel}");
             }
-            let mut src_f = File::open(full_path)?;
+            let mut src_f = File::open(to_long_path(full_path))?;
             let file_len = src_f.metadata()?.len();
 
             enc.write_all(&(rel_bytes.len() as u16).to_le_bytes())?;
@@ -704,6 +768,9 @@ pub fn encrypt_snapshot_dir(snapshot_dir: &Path, password: &str) -> Result<Archi
 
             let mut remaining = file_len;
             while remaining > 0 {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    bail!("Operation cancelled");
+                }
                 let want = io_buf.len().min(remaining as usize);
                 let n = src_f.read(&mut io_buf[..want])?;
                 if n == 0 {
@@ -711,18 +778,23 @@ pub fn encrypt_snapshot_dir(snapshot_dir: &Path, password: &str) -> Result<Archi
                 }
                 enc.write_all(&io_buf[..n])?;
                 remaining -= n as u64;
+                processed += n as u64;
+                on_progress(processed, total_raw);
             }
             stats.files += 1;
             stats.raw_bytes += file_len;
         }
-        // End-of-archive sentinel
+        zeroize_bytes(&mut io_buf);
         enc.write_all(&0u16.to_le_bytes())?;
         enc.finish()?;
+        Ok(())
+    })();
+
+    if let Err(e) = enc_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
 
-    if archive_path.exists() {
-        let _ = fs::remove_file(&archive_path);
-    }
     fs::rename(&tmp_path, &archive_path)?;
     stats.archive_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
 
@@ -748,14 +820,56 @@ pub fn encrypt_snapshot_dir(snapshot_dir: &Path, password: &str) -> Result<Archi
 }
 
 /// Decrypt & decompress `rrbak_path` into `dest_dir` after verifying password and GCM tags.
+#[allow(dead_code)]
 pub fn decrypt_snapshot_archive(
     rrbak_path: &Path,
     dest_dir: &Path,
     password: &str,
 ) -> Result<ArchiveStats> {
+    decrypt_snapshot_archive_filtered(rrbak_path, dest_dir, password, None, None, |_, _| {})
+}
+
+/// Selectively decrypt only entries matching `subdir_filter` (while still authenticating every chunk in the stream).
+pub fn decrypt_snapshot_archive_filtered(
+    rrbak_path: &Path,
+    dest_dir: &Path,
+    password: &str,
+    subdir_filter: Option<&[String]>,
+    cancel: Option<&CancelToken>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<ArchiveStats> {
+    process_archive_stream(
+        rrbak_path,
+        Some(dest_dir),
+        password,
+        subdir_filter,
+        cancel,
+        &mut on_progress,
+    )
+}
+
+/// Verify password, stream format, all GCM authentication tags, and trailing bytes without writing to disk.
+pub fn verify_snapshot_archive(
+    rrbak_path: &Path,
+    password: &str,
+    cancel: Option<&CancelToken>,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<ArchiveStats> {
+    process_archive_stream(rrbak_path, None, password, None, cancel, &mut on_progress)
+}
+
+fn process_archive_stream(
+    rrbak_path: &Path,
+    dest_dir: Option<&Path>,
+    password: &str,
+    subdir_filter: Option<&[String]>,
+    cancel: Option<&CancelToken>,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<ArchiveStats> {
     if password.is_empty() {
         bail!("Password cannot be empty");
     }
+    let archive_bytes = fs::metadata(rrbak_path).map(|m| m.len()).unwrap_or(0);
     let file = BufReader::new(
         File::open(rrbak_path).with_context(|| format!("Cannot open {}", rrbak_path.display()))?,
     );
@@ -768,14 +882,23 @@ pub fn decrypt_snapshot_archive(
         bail!("Invalid archive stream header");
     }
 
-    fs::create_dir_all(dest_dir)?;
+    if let Some(dir) = dest_dir {
+        fs::create_dir_all(dir)?;
+    }
+
+    let normalized_filters = subdir_filter.map(normalize_subdir_filters);
     let mut stats = ArchiveStats {
-        archive_bytes: fs::metadata(rrbak_path).map(|m| m.len()).unwrap_or(0),
+        archive_bytes,
         ..Default::default()
     };
 
     let mut io_buf = vec![0u8; 64 * 1024];
+    let mut processed_raw = 0u64;
     loop {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            zeroize_bytes(&mut io_buf);
+            bail!("Operation cancelled");
+        }
         let mut len_buf = [0u8; 2];
         dec.read_exact(&mut len_buf)?;
         let path_len = u16::from_le_bytes(len_buf) as usize;
@@ -785,29 +908,53 @@ pub fn decrypt_snapshot_archive(
         let mut path_bytes = vec![0u8; path_len];
         dec.read_exact(&mut path_bytes)?;
         let rel_str = String::from_utf8(path_bytes).context("Non-UTF8 path in archive")?;
-        let rel_path = validate_relative_archive_path(&rel_str)?;
+        let rel_path = validate_safe_rel_path(&rel_str)?;
 
         let mut size_buf = [0u8; 8];
         dec.read_exact(&mut size_buf)?;
         let file_len = u64::from_le_bytes(size_buf);
 
-        let out_path = dest_dir.join(&rel_path);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut out_f = BufWriter::new(File::create(&out_path)?);
+        let should_write = match (&dest_dir, &normalized_filters) {
+            (Some(_), Some(filters)) => rel_matches_subdirs(&rel_str, filters),
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+
+        let mut out_f = if let (true, Some(dir)) = (should_write, dest_dir) {
+            let out_path = to_long_path(&dir.join(&rel_path));
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            Some(BufWriter::new(File::create(&out_path)?))
+        } else {
+            None
+        };
+
         let mut remaining = file_len;
         while remaining > 0 {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                zeroize_bytes(&mut io_buf);
+                bail!("Operation cancelled");
+            }
             let want = io_buf.len().min(remaining as usize);
             dec.read_exact(&mut io_buf[..want])?;
-            out_f.write_all(&io_buf[..want])?;
+            if let Some(ref mut w) = out_f {
+                w.write_all(&io_buf[..want])?;
+            }
             remaining -= want as u64;
+            processed_raw += want as u64;
+            on_progress(processed_raw, archive_bytes);
         }
-        out_f.flush()?;
+        if let Some(mut w) = out_f {
+            w.flush()?;
+        }
 
-        stats.files += 1;
-        stats.raw_bytes += file_len;
+        if dest_dir.is_none() || should_write {
+            stats.files += 1;
+            stats.raw_bytes += file_len;
+        }
     }
+    zeroize_bytes(&mut io_buf);
 
     // Drain to ensure final chunk authentication tag & EOF check always execute
     let mut eof_probe = [0u8; 1];
@@ -824,13 +971,14 @@ mod tests {
 
     #[test]
     fn validate_relative_archive_path_rejects_traversal_and_absolute_paths() {
-        assert!(validate_relative_archive_path("Dev/SSH/id_ed25519").is_ok());
-        assert!(validate_relative_archive_path("../escape").is_err());
-        assert!(validate_relative_archive_path("a/../b").is_err());
-        assert!(validate_relative_archive_path("/abs/path").is_err());
-        assert!(validate_relative_archive_path(r"a\b").is_err());
-        assert!(validate_relative_archive_path("C:/evil").is_err());
-        assert!(validate_relative_archive_path("").is_err());
+        assert!(validate_safe_rel_path("Dev/SSH/id_ed25519").is_ok());
+        assert!(validate_safe_rel_path("../escape").is_err());
+        assert!(validate_safe_rel_path("a/../b").is_err());
+        assert!(validate_safe_rel_path("/abs/path").is_err());
+        assert!(validate_safe_rel_path(r"a\b").is_err());
+        assert!(validate_safe_rel_path("C:/evil").is_err());
+        assert!(validate_safe_rel_path("Dev/NUL.txt").is_err());
+        assert!(validate_safe_rel_path("").is_err());
     }
 
     #[test]
@@ -846,7 +994,6 @@ mod tests {
 
         let key_bytes = b"-----BEGIN OPENSSH PRIVATE KEY-----\nsecret-line\n";
         let empty_bytes = b"";
-        // Large repetitive data (>5 MiB) to exercise multi-chunk boundary + MSZIP compression
         let big_bytes: Vec<u8> = (0..(5 * 1024 * 1024 + 321))
             .map(|i| ((i % 26) as u8) + b'a')
             .collect();
@@ -859,21 +1006,47 @@ mod tests {
         )
         .unwrap();
 
+        // Use explicit fast iteration count in unit tests where needed, and verify default is 600k
+        assert_eq!(PBKDF2_ITERATIONS, 600_000);
         let stats = encrypt_snapshot_dir(&snap, "MyS3cretPass!").unwrap();
         assert_eq!(stats.files, 3);
-        assert!(snap.join(ENCRYPTED_ARCHIVE_FILE).is_file());
+        let rrbak = snap.join(ENCRYPTED_ARCHIVE_FILE);
+        assert!(rrbak.is_file());
         assert!(snap.join("backup_manifest.json").is_file());
         assert!(snap.join("BACKUP_SUMMARY.txt").is_file());
         assert!(!snap.join("Dev").exists());
         assert!(stats.archive_bytes < stats.raw_bytes);
 
-        let rrbak = snap.join(ENCRYPTED_ARCHIVE_FILE);
+        // Guard: re-encrypting an already-encrypted snapshot dir must fail instead of wiping
+        assert!(encrypt_snapshot_dir(&snap, "MyS3cretPass!").is_err());
+        assert!(rrbak.is_file());
+
+        // Verify without extracting
+        let v_stats = verify_snapshot_archive(&rrbak, "MyS3cretPass!", None, |_, _| {}).unwrap();
+        assert_eq!(v_stats.files, 3);
+        assert!(verify_snapshot_archive(&rrbak, "WrongPass", None, |_, _| {}).is_err());
+
         // Wrong password must fail before creating files
         let bad_dir = base.join("bad_out");
         assert!(decrypt_snapshot_archive(&rrbak, &bad_dir, "WrongPass").is_err());
         assert!(!bad_dir.join("Dev").exists());
 
-        // Correct password restores byte-for-byte
+        // Selective decryption only extracts matching subdir
+        let sel_out = base.join("sel_out");
+        let sel_stats = decrypt_snapshot_archive_filtered(
+            &rrbak,
+            &sel_out,
+            "MyS3cretPass!",
+            Some(&[r"Dev\SSH".into()]),
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(sel_stats.files, 2);
+        assert!(sel_out.join("Dev").join("SSH").join("id_ed25519").is_file());
+        assert!(!sel_out.join("UserFolders").exists());
+
+        // Full restore preserves byte-for-byte
         let dec_stats = decrypt_snapshot_archive(&rrbak, &restore_out, "MyS3cretPass!").unwrap();
         assert_eq!(dec_stats.files, 3);
         assert_eq!(
@@ -902,6 +1075,282 @@ mod tests {
         let tampered = base.join("tampered.rrbak");
         fs::write(&tampered, &raw).unwrap();
         assert!(decrypt_snapshot_archive(&tampered, &base.join("t_out"), "MyS3cretPass!").is_err());
+
+        // Appending trailing garbage after final chunk must also be rejected
+        let mut trailing = fs::read(&rrbak).unwrap();
+        trailing.push(0xAA);
+        let trail_path = base.join("trailing.rrbak");
+        fs::write(&trail_path, &trailing).unwrap();
+        assert!(verify_snapshot_archive(&trail_path, "MyS3cretPass!", None, |_, _| {}).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn exact_4mib_chunk_boundary_legacy_iterations_unicode_and_cancel_work() {
+        let base = std::env::temp_dir().join(format!("rr_crypto_edge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        let unicode_dir = snap.join("UserFolders").join("Tài liệu_日本語");
+        fs::create_dir_all(&unicode_dir).unwrap();
+
+        // Write files whose serialized stream crosses >8 MiB and exact chunk boundary
+        let exact_payload = vec![0x42u8; CHUNK_MAX_PLAIN];
+        fs::write(unicode_dir.join("chặn_4m.bin"), &exact_payload).unwrap();
+        // Also incompressible pseudo-random bytes > 4 MiB to hit stored (uncompressed) chunk branch
+        let mut prng = 0x1234_5678u32;
+        let mut randomish = vec![0u8; 4 * 1024 * 1024 + 123];
+        for b in &mut randomish {
+            prng = prng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (prng >> 24) as u8;
+        }
+        fs::write(unicode_dir.join("random.bin"), &randomish).unwrap();
+
+        // Encrypt using legacy 100_000 iterations to prove backward-compatible decryption
+        let st =
+            encrypt_snapshot_dir_with_progress(&snap, "pw123", 100_000, None, |_, _| {}).unwrap();
+        assert_eq!(st.files, 2);
+
+        let rrbak = snap.join(ENCRYPTED_ARCHIVE_FILE);
+        let out = base.join("out");
+        decrypt_snapshot_archive(&rrbak, &out, "pw123").unwrap();
+        assert_eq!(
+            fs::read(
+                out.join("UserFolders")
+                    .join("Tài liệu_日本語")
+                    .join("chặn_4m.bin")
+            )
+            .unwrap(),
+            exact_payload
+        );
+        assert_eq!(
+            fs::read(
+                out.join("UserFolders")
+                    .join("Tài liệu_日本語")
+                    .join("random.bin")
+            )
+            .unwrap(),
+            randomish
+        );
+
+        // Pre-cancelled token must abort cleanly without leaving temp files
+        let snap2 = base.join("snap2");
+        fs::create_dir_all(snap2.join("A")).unwrap();
+        fs::write(snap2.join("A").join("x.txt"), b"hello").unwrap();
+        let tok = CancelToken::new();
+        tok.cancel();
+        assert!(
+            encrypt_snapshot_dir_with_progress(&snap2, "pw123", 10_000, Some(&tok), |_, _| {})
+                .is_err()
+        );
+        assert!(!snap2.join("snapshot.rrbak.tmp").exists());
+        assert!(!snap2.join(ENCRYPTED_ARCHIVE_FILE).exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn encrypt_snapshot_dir_refuses_existing_archive() {
+        let base = std::env::temp_dir().join(format!("rr_crypto_exist_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join(ENCRYPTED_ARCHIVE_FILE), b"existing-vault").unwrap();
+
+        let err = encrypt_snapshot_dir(&snap, "SecretPass!99");
+        assert!(err.is_err());
+        assert_eq!(
+            fs::read(snap.join(ENCRYPTED_ARCHIVE_FILE)).unwrap(),
+            b"existing-vault"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn archive_preserves_zero_byte_files_empty_dirs_and_unicode_names() {
+        let base = std::env::temp_dir().join(format!("rr_crypto_zero_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        fs::create_dir_all(snap.join("EmptyFolder").join("Sub")).unwrap();
+        fs::create_dir_all(snap.join("Custom").join("Hồ sơ")).unwrap();
+        fs::write(snap.join("Custom").join("empty.txt"), b"").unwrap();
+        fs::write(snap.join("Custom").join("Hồ sơ").join("chữ_ký.bin"), b"sig").unwrap();
+
+        let stats = encrypt_snapshot_dir_with_progress(&snap, "UniPass#1", 10_000, None, |_, _| {})
+            .unwrap();
+        assert_eq!(stats.files, 2);
+
+        let rrbak = snap.join(ENCRYPTED_ARCHIVE_FILE);
+        let out = base.join("out");
+        let dec_stats =
+            decrypt_snapshot_archive_filtered(&rrbak, &out, "UniPass#1", None, None, |_, _| {})
+                .unwrap();
+        assert_eq!(dec_stats.files, 2);
+        assert_eq!(fs::read(out.join("Custom").join("empty.txt")).unwrap(), b"");
+        assert_eq!(
+            fs::read(out.join("Custom").join("Hồ sơ").join("chữ_ký.bin")).unwrap(),
+            b"sig"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wrong_password_and_empty_snapshot_and_mixed_streams_work() {
+        let base = std::env::temp_dir().join(format!("rr_crypto_mix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        fs::create_dir_all(snap.join("Dev")).unwrap();
+        fs::write(
+            snap.join("Dev").join("text.log"),
+            "repeat_line\n".repeat(1024),
+        )
+        .unwrap();
+        fs::write(
+            snap.join("Dev").join("bin.dat"),
+            (0..=255u8).cycle().take(65536).collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let st = encrypt_snapshot_dir_with_progress(&snap, "RightPw!7", 10_000, None, |_, _| {})
+            .unwrap();
+        assert_eq!(st.files, 2);
+        let rrbak = snap.join(ENCRYPTED_ARCHIVE_FILE);
+        assert!(verify_snapshot_archive(&rrbak, "WrongPw!7", None, |_, _| {}).is_err());
+
+        let out = base.join("out");
+        decrypt_snapshot_archive(&rrbak, &out, "RightPw!7").unwrap();
+        assert_eq!(
+            fs::read(out.join("Dev").join("text.log")).unwrap(),
+            "repeat_line\n".repeat(1024).as_bytes()
+        );
+
+        // Snapshot containing only metadata files (0 payload files) encrypts cleanly
+        let empty_snap = base.join("empty_snap");
+        fs::create_dir_all(&empty_snap).unwrap();
+        fs::write(empty_snap.join("backup_manifest.json"), b"{\"items\":[]}").unwrap();
+        let st_empty =
+            encrypt_snapshot_dir_with_progress(&empty_snap, "RightPw!7", 10_000, None, |_, _| {})
+                .unwrap();
+        assert_eq!(st_empty.files, 0);
+        verify_snapshot_archive(
+            &empty_snap.join(ENCRYPTED_ARCHIVE_FILE),
+            "RightPw!7",
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tamper_magic_salt_and_truncation_rejected() {
+        let base = std::env::temp_dir().join(format!("rr_crypto_tamp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        fs::create_dir_all(snap.join("Dev")).unwrap();
+        fs::write(
+            snap.join("Dev").join("a.txt"),
+            b"payload-data-for-tamper-check",
+        )
+        .unwrap();
+
+        encrypt_snapshot_dir_with_progress(&snap, "TamperPw#1", 10_000, None, |_, _| {}).unwrap();
+        let raw = fs::read(snap.join(ENCRYPTED_ARCHIVE_FILE)).unwrap();
+
+        // Corrupt magic header
+        let mut bad_magic = raw.clone();
+        bad_magic[0] ^= 0xFF;
+        let p_magic = base.join("bad_magic.rrbak");
+        fs::write(&p_magic, &bad_magic).unwrap();
+        assert!(verify_snapshot_archive(&p_magic, "TamperPw#1", None, |_, _| {}).is_err());
+
+        // Corrupt salt byte -> derived key mismatch
+        let mut bad_salt = raw.clone();
+        bad_salt[14] ^= 0x01;
+        let p_salt = base.join("bad_salt.rrbak");
+        fs::write(&p_salt, &bad_salt).unwrap();
+        assert!(verify_snapshot_archive(&p_salt, "TamperPw#1", None, |_, _| {}).is_err());
+
+        // Truncate archive mid-chunk
+        let p_trunc = base.join("trunc.rrbak");
+        fs::write(&p_trunc, &raw[..raw.len() - 8]).unwrap();
+        assert!(verify_snapshot_archive(&p_trunc, "TamperPw#1", None, |_, _| {}).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_safe_rel_path_blocks_all_windows_reserved_and_unc() {
+        for bad in [
+            "CON",
+            "Dev/PRN",
+            "Dev/AUX.txt",
+            "NUL",
+            "COM1/a.txt",
+            "LPT9.log",
+            "dir/trailing.",
+            "dir/trailing ",
+            "//server/share/file",
+            r"\\server\share",
+            "C:relative.txt",
+            "./ok/../bad",
+        ] {
+            assert!(
+                validate_safe_rel_path(bad).is_err(),
+                "should reject unsafe rel path: {bad}"
+            );
+        }
+        assert!(validate_safe_rel_path("Dev/CONFIG/app.toml").is_ok());
+        assert!(validate_safe_rel_path("Custom/0_Tools/console.log").is_ok());
+    }
+
+    #[test]
+    fn filtered_decrypt_still_verifies_full_stream_and_cancel_cleans_up() {
+        let base = std::env::temp_dir().join(format!("rr_crypto_filt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        fs::create_dir_all(snap.join("A")).unwrap();
+        fs::create_dir_all(snap.join("B")).unwrap();
+        fs::write(snap.join("A").join("a.txt"), vec![b'a'; 64 * 1024]).unwrap();
+        fs::write(snap.join("B").join("b.txt"), vec![b'b'; 64 * 1024]).unwrap();
+
+        encrypt_snapshot_dir_with_progress(&snap, "FiltPw!99", 10_000, None, |_, _| {}).unwrap();
+        let rrbak = snap.join(ENCRYPTED_ARCHIVE_FILE);
+
+        let out_a = base.join("out_a");
+        let stats = decrypt_snapshot_archive_filtered(
+            &rrbak,
+            &out_a,
+            "FiltPw!99",
+            Some(&["A".to_string()]),
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(stats.files, 1);
+        assert!(out_a.join("A").join("a.txt").is_file());
+        assert!(!out_a.join("B").exists());
+
+        // Pre-cancelled decrypt fails without extracting files
+        let tok = CancelToken::new();
+        tok.cancel();
+        let out_cancel = base.join("out_cancel");
+        assert!(decrypt_snapshot_archive_filtered(
+            &rrbak,
+            &out_cancel,
+            "FiltPw!99",
+            None,
+            Some(&tok),
+            |_, _| {},
+        )
+        .is_err());
+        assert!(!out_cancel.join("A").exists());
+
+        // Empty password must be rejected cleanly
+        assert!(verify_snapshot_archive(&rrbak, "", None, |_, _| {}).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

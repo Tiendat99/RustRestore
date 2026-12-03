@@ -11,7 +11,7 @@ Describe what data, workflow, or pain point is not currently covered.
 
 ## Proposed Solution
 
-Describe how you would like RUST RESTORE to handle this (e.g., new built-in item in `src/items.rs`, picker option, or restore behavior).
+Describe how you would like RUST RESTORE to handle this (e.g., new built-in item in `src/targets/`, picker option, CLI flag, or restore behavior).
 
 ## Windows Paths / Registry / Commands Involved
 

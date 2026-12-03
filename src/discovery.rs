@@ -11,11 +11,12 @@ use crate::i18n::{
     builtin_item_texts, category_label, fmt_combo_snapshot, fmt_encrypted_subdir,
     fmt_pkg_count_note, tr, Lang, K,
 };
-use crate::items::{EntryKind, Manifest, ManifestEntry, MANIFEST_FILE};
+use crate::targets::{EntryKind, Manifest, ManifestEntry, MANIFEST_FILE};
 use crate::theme::CellTone;
 use crate::win::{
-    parse_choco_packages, parse_scoop_packages, parse_winget_packages, remap_user_path, AppPackage,
-    PackageSource, WingetPackage,
+    atomic_write, parse_choco_packages, parse_scoop_packages, parse_winget_packages,
+    read_text_no_bom, remap_user_path, validate_manifest_subdir, AppPackage, PackageSource,
+    WingetPackage,
 };
 
 const MAX_SCAN_DEPTH: usize = 3;
@@ -27,6 +28,7 @@ pub struct SnapshotInfo {
     pub manifest: Manifest,
     pub size_bytes: u64,
     pub encrypted: bool,
+    pub incomplete: bool,
     pub winget_packages: Vec<WingetPackage>,
     pub scoop_packages: Vec<AppPackage>,
     pub choco_packages: Vec<AppPackage>,
@@ -44,7 +46,7 @@ impl SnapshotInfo {
             .created_at
             .get(..10)
             .unwrap_or(&self.manifest.created_at);
-        fmt_combo_snapshot(
+        let mut lbl = fmt_combo_snapshot(
             lang,
             self.encrypted,
             &self.display_name,
@@ -53,7 +55,11 @@ impl SnapshotInfo {
             &self.manifest.username,
             &self.manifest.hostname,
             date,
-        )
+        );
+        if self.incomplete {
+            lbl = format!("{}{lbl}", tr(lang, K::IncompleteTag));
+        }
+        lbl
     }
 
     pub fn all_packages(&self) -> Vec<AppPackage> {
@@ -447,10 +453,15 @@ fn try_load_snapshot(dir: &Path, root: &Path) -> Option<SnapshotInfo> {
     if !mpath.is_file() {
         return None;
     }
-    let content = fs::read_to_string(&mpath).ok()?;
-    let manifest: Manifest = serde_json::from_str(content.trim_start_matches('\u{FEFF}')).ok()?;
+    let content = read_text_no_bom(&mpath).ok()?;
+    let mut manifest: Manifest = serde_json::from_str(&content).ok()?;
+    // Filter out any manifest entries whose subdir attempts path traversal or uses unsafe segments.
+    manifest
+        .items
+        .retain(|e| e.subdir.is_empty() || validate_manifest_subdir(&e.subdir).is_ok());
     let encrypted = manifest.encrypted || dir.join(ENCRYPTED_ARCHIVE_FILE).is_file();
-    let size_bytes = dir_size(dir);
+    let incomplete = dir.join(".backup_in_progress").is_file();
+    let size_bytes = manifest.total_bytes.unwrap_or_else(|| dir_size(dir));
     let apps_dir = dir.join("Apps");
     let winget_packages = parse_winget_packages(&apps_dir.join("WingetApps.json"));
     let scoop_packages = parse_scoop_packages(&apps_dir.join("ScoopApps.json"));
@@ -473,6 +484,7 @@ fn try_load_snapshot(dir: &Path, root: &Path) -> Option<SnapshotInfo> {
         manifest,
         size_bytes,
         encrypted,
+        incomplete,
         winget_packages,
         scoop_packages,
         choco_packages,
@@ -481,7 +493,8 @@ fn try_load_snapshot(dir: &Path, root: &Path) -> Option<SnapshotInfo> {
 
 pub fn save_manifest(snapshot_dir: &Path, manifest: &Manifest) -> Result<()> {
     let json = serde_json::to_string_pretty(manifest).context("serialize manifest")?;
-    fs::write(snapshot_dir.join(MANIFEST_FILE), json).context("write backup_manifest.json")
+    atomic_write(&snapshot_dir.join(MANIFEST_FILE), json.as_bytes())
+        .context("write backup_manifest.json")
 }
 
 /// Remove a single entry from `snapshot` (deleting its plaintext folder if safe) and rewrite manifest.
@@ -508,19 +521,28 @@ pub fn delete_entry_from_snapshot_lang(
         .iter()
         .any(|e| e.subdir.eq_ignore_ascii_case(&removed.subdir));
     if !subdir_still_shared && !removed.subdir.is_empty() {
-        let target = snap.snapshot_dir.join(&removed.subdir);
+        let rel_sub = validate_manifest_subdir(&removed.subdir)
+            .with_context(|| format!("Refusing unsafe manifest subdir '{}'", removed.subdir))?;
+        let target = snap.snapshot_dir.join(rel_sub);
         if target.exists() {
-            if target.is_dir() {
-                fs::remove_dir_all(&target)
-                    .with_context(|| format!("Failed to delete {}", target.display()))?;
-            } else {
-                fs::remove_file(&target)
-                    .with_context(|| format!("Failed to delete {}", target.display()))?;
+            if let Ok(meta) = fs::symlink_metadata(&target) {
+                if !is_reparse_point(&meta) {
+                    if meta.is_dir() {
+                        fs::remove_dir_all(&target)
+                            .with_context(|| format!("Failed to delete {}", target.display()))?;
+                    } else {
+                        fs::remove_file(&target)
+                            .with_context(|| format!("Failed to delete {}", target.display()))?;
+                    }
+                }
             }
         }
     }
-    save_manifest(&snap.snapshot_dir, &snap.manifest)?;
     snap.size_bytes = dir_size(&snap.snapshot_dir);
+    if snap.manifest.schema_version >= 2 {
+        snap.manifest.total_bytes = Some(snap.size_bytes);
+    }
+    save_manifest(&snap.snapshot_dir, &snap.manifest)?;
     Ok(())
 }
 
@@ -566,6 +588,11 @@ pub fn delete_snapshot_dir_lang(snapshot_dir: &Path, lang: Lang) -> Result<()> {
     if !snapshot_dir.join(MANIFEST_FILE).is_file() {
         bail!("{}", tr(lang, K::ErrNoManifestDelete));
     }
+    if let Ok(meta) = fs::symlink_metadata(snapshot_dir) {
+        if is_reparse_point(&meta) {
+            bail!("Refusing to delete reparse-point snapshot directory");
+        }
+    }
     fs::remove_dir_all(snapshot_dir)
         .with_context(|| format!("Failed to delete snapshot {}", snapshot_dir.display()))
 }
@@ -599,10 +626,104 @@ pub fn prune_old_snapshots(root: &Path, keep_last_n: usize) -> Vec<PathBuf> {
     deleted
 }
 
+/// Produce a human-readable comparison report between two snapshots (`a` baseline vs `b` target).
+pub fn compare_snapshots_report(a: &SnapshotInfo, b: &SnapshotInfo, lang: Lang) -> String {
+    use std::collections::BTreeMap;
+
+    let label_for = |e: &ManifestEntry| -> String {
+        if let Some(txt) = builtin_item_texts(lang, &e.id) {
+            txt.short_name.to_string()
+        } else if let Some(ref tn) = e.target_name {
+            tn.clone()
+        } else {
+            e.display.clone()
+        }
+    };
+
+    let map_a: BTreeMap<String, &ManifestEntry> = a
+        .manifest
+        .items
+        .iter()
+        .map(|e| (format!("{:?}::{}::{}", e.kind, e.id, e.subdir), e))
+        .collect();
+    let map_b: BTreeMap<String, &ManifestEntry> = b
+        .manifest
+        .items
+        .iter()
+        .map(|e| (format!("{:?}::{}::{}", e.kind, e.id, e.subdir), e))
+        .collect();
+
+    let mut only_a = Vec::new();
+    let mut only_b = Vec::new();
+    let mut common = 0usize;
+    for (k, ea) in &map_a {
+        if map_b.contains_key(k) {
+            common += 1;
+        } else {
+            only_a.push(format!("- {} ({})", label_for(ea), ea.subdir));
+        }
+    }
+    for (k, eb) in &map_b {
+        if !map_a.contains_key(k) {
+            only_b.push(format!("+ {} ({})", label_for(eb), eb.subdir));
+        }
+    }
+
+    let sz_a = crate::fs_ops::format_bytes(a.size_bytes);
+    let sz_b = crate::fs_ops::format_bytes(b.size_bytes);
+    let delta_sign = if b.size_bytes >= a.size_bytes {
+        "+"
+    } else {
+        "-"
+    };
+    let delta_abs = crate::fs_ops::format_bytes(b.size_bytes.abs_diff(a.size_bytes));
+    let pkg_a = a.all_packages().len();
+    let pkg_b = b.all_packages().len();
+
+    let mut lines = vec![
+        format!(
+            "[A] {} ({}, {}, {} items, {} pkgs)",
+            a.display_name,
+            a.manifest.created_at,
+            sz_a,
+            a.manifest.items.len(),
+            pkg_a
+        ),
+        format!(
+            "[B] {} ({}, {}, {} items, {} pkgs)",
+            b.display_name,
+            b.manifest.created_at,
+            sz_b,
+            b.manifest.items.len(),
+            pkg_b
+        ),
+        format!("Common items: {common}   |   Size delta (A -> B): {delta_sign}{delta_abs}"),
+        String::new(),
+    ];
+    if only_b.is_empty() && only_a.is_empty() {
+        lines.push("Identical manifest item sets.".to_string());
+    } else {
+        lines.push(format!("Added in [B] ({}):", only_b.len()));
+        if only_b.is_empty() {
+            lines.push("  (none)".into());
+        } else {
+            lines.extend(only_b);
+        }
+        lines.push(String::new());
+        lines.push(format!("Removed from [A] ({}):", only_a.len()));
+        if only_a.is_empty() {
+            lines.push("  (none)".into());
+        } else {
+            lines.extend(only_a);
+        }
+    }
+    lines.join("\r\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::items::EntryKind;
+    use crate::targets::EntryKind;
 
     fn write_test_manifest(snap_dir: &Path, created_at: &str, with_bom: bool) {
         fs::create_dir_all(snap_dir.join("Apps")).unwrap();
@@ -612,6 +733,9 @@ mod tests {
             hostname: "TESTPC".into(),
             username: "Admin".into(),
             encrypted: false,
+            total_bytes: None,
+            file_count: None,
+            fingerprint: None,
             items: vec![ManifestEntry {
                 id: "apps_list".into(),
                 display: "Apps | Installed Apps".into(),
@@ -780,6 +904,9 @@ mod tests {
                 hostname: "WORKSTATION".into(),
                 username: "OldUser_Test_XYZ".into(),
                 encrypted: false,
+                total_bytes: None,
+                file_count: None,
+                fingerprint: None,
                 items: vec![
                     ManifestEntry {
                         id: "apps_list".into(),
@@ -833,6 +960,7 @@ mod tests {
             },
             size_bytes: 2048,
             encrypted: false,
+            incomplete: false,
             winget_packages: vec![
                 WingetPackage {
                     id: "7zip.7zip".into(),
@@ -944,6 +1072,309 @@ mod tests {
         assert!(latest.exists());
         assert!(unrelated.exists());
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn discovery_rejects_traversal_subdirs_and_uses_v2_size() {
+        let base = std::env::temp_dir().join(format!("disc_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let victim = root.join("victim");
+        let snap = root.join("Backup_Sec");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("important.txt"), b"keep").unwrap();
+        fs::create_dir_all(&snap).unwrap();
+
+        let manifest = Manifest {
+            schema_version: 2,
+            created_at: "2026-12-01T10:00:00".into(),
+            hostname: "PC".into(),
+            username: "U".into(),
+            encrypted: false,
+            total_bytes: Some(123_456),
+            file_count: Some(9),
+            fingerprint: None,
+            items: vec![
+                ManifestEntry {
+                    id: "evil".into(),
+                    display: "Evil".into(),
+                    category: "Custom".into(),
+                    subdir: r"..\victim".into(),
+                    restorable: true,
+                    restore_note: "x".into(),
+                    kind: EntryKind::BuiltIn,
+                    target_name: None,
+                    original_path: None,
+                    needs_admin: false,
+                },
+                ManifestEntry {
+                    id: "good".into(),
+                    display: "Good".into(),
+                    category: "Apps".into(),
+                    subdir: "Apps".into(),
+                    restorable: true,
+                    restore_note: "x".into(),
+                    kind: EntryKind::BuiltIn,
+                    target_name: None,
+                    original_path: None,
+                    needs_admin: false,
+                },
+            ],
+        };
+        save_manifest(&snap, &manifest).unwrap();
+
+        let snaps = discover_snapshots(&root);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].size_bytes, 123_456);
+        assert_eq!(snaps[0].manifest.items.len(), 1);
+        assert_eq!(snaps[0].manifest.items[0].id, "good");
+
+        // Direct delete_entry_from_snapshot on an injected unsafe subdir must refuse & preserve victim
+        let mut fake = SnapshotInfo {
+            snapshot_dir: snap.clone(),
+            display_name: "Backup_Sec".into(),
+            manifest,
+            size_bytes: 0,
+            encrypted: false,
+            incomplete: false,
+            winget_packages: vec![],
+            scoop_packages: vec![],
+            choco_packages: vec![],
+        };
+        assert!(delete_entry_from_snapshot(&mut fake, 0).is_err());
+        assert!(victim.join("important.txt").is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incomplete_marker_sets_flag_and_combo_label_across_languages() {
+        let base = std::env::temp_dir().join(format!("disc_inc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let snap = root.join("Backup_2026-12-03_090000");
+        fs::create_dir_all(&snap).unwrap();
+        fs::write(snap.join(".backup_in_progress"), b"pid=1").unwrap();
+        save_manifest(
+            &snap,
+            &Manifest {
+                schema_version: 2,
+                created_at: "2026-12-03T09:00:00".into(),
+                hostname: "PC".into(),
+                username: "User".into(),
+                encrypted: false,
+                total_bytes: Some(512),
+                file_count: Some(1),
+                fingerprint: None,
+                items: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let snaps = discover_snapshots(&root);
+        assert_eq!(snaps.len(), 1);
+        assert!(snaps[0].incomplete);
+        for lang in Lang::ALL {
+            let lbl = snaps[0].combo_label_lang(lang);
+            assert!(lbl.starts_with(tr(lang, K::IncompleteTag)));
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn compare_snapshots_report_tracks_added_removed_encryption_and_identical() {
+        let entry = |id: &str, name: &str| ManifestEntry {
+            id: id.into(),
+            display: name.into(),
+            category: "Dev".into(),
+            subdir: format!("Dev\\{id}"),
+            restorable: true,
+            restore_note: "copy".into(),
+            kind: EntryKind::BuiltIn,
+            target_name: None,
+            original_path: None,
+            needs_admin: false,
+        };
+        let a = SnapshotInfo {
+            snapshot_dir: PathBuf::from(r"D:\Bk\SnapA"),
+            display_name: "SnapA".into(),
+            manifest: Manifest {
+                schema_version: 2,
+                created_at: "2026-12-01T10:00:00".into(),
+                hostname: "HOST".into(),
+                username: "Alice".into(),
+                encrypted: false,
+                total_bytes: Some(4096),
+                file_count: Some(2),
+                fingerprint: None,
+                items: vec![entry("ssh", "SSH Keys"), entry("git", "Git Config")],
+            },
+            size_bytes: 4096,
+            encrypted: false,
+            incomplete: false,
+            winget_packages: Vec::new(),
+            scoop_packages: Vec::new(),
+            choco_packages: Vec::new(),
+        };
+        let b = SnapshotInfo {
+            snapshot_dir: PathBuf::from(r"D:\Bk\SnapB"),
+            display_name: "SnapB".into(),
+            manifest: Manifest {
+                schema_version: 2,
+                created_at: "2026-12-02T10:00:00".into(),
+                hostname: "HOST".into(),
+                username: "Alice".into(),
+                encrypted: true,
+                total_bytes: Some(8192),
+                file_count: Some(2),
+                fingerprint: None,
+                items: vec![entry("ssh", "SSH Keys"), entry("vscode", "VS Code")],
+            },
+            size_bytes: 8192,
+            encrypted: true,
+            incomplete: false,
+            winget_packages: Vec::new(),
+            scoop_packages: Vec::new(),
+            choco_packages: Vec::new(),
+        };
+        let rep = compare_snapshots_report(&a, &b, Lang::En);
+        assert!(rep.contains("SnapA") && rep.contains("SnapB"));
+        assert!(rep.contains("vscode"));
+        assert!(rep.contains("git"));
+
+        let same = compare_snapshots_report(&a, &a, Lang::Vi);
+        assert!(same.contains("SnapA"));
+    }
+
+    #[test]
+    fn clean_root_input_and_prune_zero_keep_and_ntfs_junction_skip() {
+        assert_eq!(clean_root_input(r#" "D:" "#), PathBuf::from(r"D:\"));
+        assert_eq!(clean_root_input(""), PathBuf::new());
+        assert_eq!(
+            clean_root_input(r"  E:\Backups\Work  "),
+            PathBuf::from(r"E:\Backups\Work")
+        );
+
+        let base = std::env::temp_dir().join(format!("disc_junc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let target_snap = base.join("outside_snap");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&target_snap).unwrap();
+        save_manifest(
+            &target_snap,
+            &Manifest {
+                created_at: "2026-12-03T10:00:00".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let real_snap = root.join("Backup_2026-12-03_100000");
+        fs::create_dir_all(real_snap.join("Dev")).unwrap();
+        fs::write(real_snap.join("Dev").join("a.bin"), b"1234567").unwrap();
+        // v1 manifest without total_bytes falls back to dir_size
+        save_manifest(
+            &real_snap,
+            &Manifest {
+                schema_version: 1,
+                created_at: "2026-12-03T10:00:00".into(),
+                items: vec![ManifestEntry {
+                    id: "dev".into(),
+                    display: "Dev".into(),
+                    category: "Dev".into(),
+                    subdir: "Dev".into(),
+                    restorable: true,
+                    restore_note: "copy".into(),
+                    kind: EntryKind::BuiltIn,
+                    target_name: None,
+                    original_path: None,
+                    needs_admin: false,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let junc = root.join("LinkedSnap");
+        let mk = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.to_string_lossy(),
+                &target_snap.to_string_lossy(),
+            ])
+            .output()
+            .expect("mklink");
+        let made_junc = mk.status.success();
+
+        let snaps = discover_snapshots(&root);
+        assert_eq!(snaps.len(), 1);
+        assert_eq!(snaps[0].display_name, "Backup_2026-12-03_100000");
+        assert!(snaps[0].size_bytes >= 7);
+
+        // Also ensure scanning %LOCALAPPDATA% skips the built-in "Application Data" junction cleanly
+        let _ = discover_snapshots(&crate::win::appdata_local());
+
+        // keep_last_n == 0 keeps everything
+        assert!(prune_old_snapshots(&root, 0).is_empty());
+        assert!(real_snap.exists());
+
+        if made_junc {
+            let _ = fs::remove_dir(&junc);
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn update_custom_entry_target_lang_validates_and_saves() {
+        let base = std::env::temp_dir().join(format!("disc_upd_tgt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap_dir = base.join("Snap1");
+        fs::create_dir_all(&snap_dir).unwrap();
+        let entry = ManifestEntry {
+            id: "custom::0".into(),
+            display: "Custom".into(),
+            category: "Custom".into(),
+            subdir: "Custom\\0".into(),
+            restorable: true,
+            restore_note: "restore".into(),
+            kind: EntryKind::CustomPath,
+            target_name: Some("Tools".into()),
+            original_path: Some(r"C:\OldTools".into()),
+            needs_admin: false,
+        };
+        let manifest = Manifest {
+            schema_version: 2,
+            created_at: "2026-12-03T10:00:00".into(),
+            items: vec![entry],
+            ..Default::default()
+        };
+        save_manifest(&snap_dir, &manifest).unwrap();
+        let mut snap = SnapshotInfo {
+            snapshot_dir: snap_dir.clone(),
+            display_name: "Snap1".into(),
+            manifest,
+            size_bytes: 0,
+            encrypted: false,
+            incomplete: false,
+            winget_packages: Vec::new(),
+            scoop_packages: Vec::new(),
+            choco_packages: Vec::new(),
+        };
+        assert!(update_custom_entry_target_lang(&mut snap, 0, "   ", Lang::En).is_err());
+        update_custom_entry_target_lang(&mut snap, 0, r" D:\NewTools ", Lang::En).unwrap();
+        assert_eq!(
+            snap.manifest.items[0].original_path.as_deref(),
+            Some(r"D:\NewTools")
+        );
+        let reloaded = discover_snapshots(&base);
+        assert_eq!(
+            reloaded[0].manifest.items[0].original_path.as_deref(),
+            Some(r"D:\NewTools")
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

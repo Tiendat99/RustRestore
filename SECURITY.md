@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `2.2.x` | Yes       |
-| `2.1.x` | Upgrade to `2.2.x` |
-| `< 2.1` | No        |
+| `3.0.x` | Yes       |
+| `2.2.x` | Upgrade to `3.0.x` |
+| `< 2.2` | No        |
 
 ## Reporting a Vulnerability
 
@@ -40,20 +40,25 @@ Understanding how **Rust Restore** interacts with Windows permissions and creden
 - `Rust Restore` copies profile configuration, bookmarks, preferences, and extension metadata (`Bookmarks`, `Preferences`, `Secure Preferences`, `Extensions`, `Local Extension Settings`, `Sync Extension Settings`, `Shortcuts`, `Favicons`, `Web Data`) and does **not** decrypt or export `Login Data` credentials.
 - Raw profile copies will not migrate saved Chromium passwords onto a freshly reinstalled Windows `C:` drive. Export passwords to CSV via the browser or enable encrypted browser Sync prior to wiping `C:`, and delete plaintext CSV exports promptly after re-importing them.
 
-### 3. WiFi Plaintext Password Exports (`netsh ... key=clear`)
+### 3. WiFi Plaintext Password Exports (`wlanapi.dll` / `netsh ... key=clear`)
 
-- When **WiFi Profiles & Passwords** is enabled during backup, `Rust Restore` invokes:
-  - `netsh wlan export profile folder=... key=clear`
-  - `netsh wlan show profile name="..." key=clear`
+- When **WiFi Profiles & Passwords** is enabled during backup, `Rust Restore` uses the native locale-independent Windows WLAN API (`wlanapi.dll` `WlanGetProfile` with `WLAN_PROFILE_GET_PLAINTEXT_KEY`)—falling back to `netsh wlan export profile ... key=clear` / `netsh wlan show profile ... key=clear` if needed.
 - This writes **unencrypted plaintext WiFi keys** into `Network\WiFi\profiles\*.xml` and `Network\WiFi\AllPasswords.txt`.
-- **Caution**: Treat any backup snapshot containing `Network\WiFi` as sensitive secret material. Store snapshots on trusted or encrypted storage (e.g., BitLocker), avoid uploading snapshots to shared/cloud folders unencrypted, and uncheck **WiFi Profiles & Passwords** if sharing backup artifacts.
+- **Caution**: Treat any backup snapshot containing `Network\WiFi` as sensitive secret material. Store snapshots on trusted or AES-256-GCM encrypted storage (e.g., BitLocker or `snapshot.rrbak` encryption), avoid uploading unencrypted snapshots to shared/cloud folders, and uncheck **WiFi Profiles & Passwords** if sharing backup artifacts.
 
-### 4. Other Sensitive Snapshot Artifacts
+### 4. Encrypted Snapshot Archives (`snapshot.rrbak`), CLI & Auto-Backup Secrets
 
-- Backups may also contain SSH private keys (`Dev\SSH`), editor/AI tool configurations (`Dev\VSCode`, `Dev\Cursor`, `Dev\Gemini`), and user-selected AppData or Custom Paths.
-- To prevent symlink/junction traversal attacks or accidental cross-volume recursion, `fs_ops` checks `is_reparse_point` (`FILE_ATTRIBUTE_REPARSE_POINT`) and skips reparse points during both probing and copying.
+- **Snapshot Encryption**: Optionally compresses (`MSZIP`) and encrypts snapshot payloads into `snapshot.rrbak` using Windows CNG `PBKDF2-HMAC-SHA256` (`600,000` iterations) and `AES-256-GCM` over 4 MiB authenticated chunks (`src/crypto.rs`). Selective filtered restore (`decrypt_snapshot_archive_filtered`) still authenticates the full GCM stream, and `encrypt_snapshot_dir` refuses to overwrite an already-encrypted snapshot directory.
+- **In-Memory Secret Handling**: Passphrases are held in zeroizing buffers (`SecretString` / `zeroize_bytes` in `src/cng.rs`), and modal password inputs wipe edit controls on cancel/close.
+- **CLI & Scheduled Auto-Backup**: Plaintext CLI password flags (`--password` / `-p`) are rejected to prevent process-list exposure—use `--password-env <VAR>` or `--password-stdin`. Scheduled auto-backup (`src/schedule.rs`) stores optional encryption passwords protected by per-user Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`), never plaintext JSON.
 
-### 5. Manual GitHub Self-Update (`src/updater.rs`)
+### 5. Path Safety, Atomic Writes & Pre-Restore Safety Backups
+
+- Backups may contain SSH private keys (`Dev\SSH`), editor/AI tool configurations (`Dev\VSCode`, `Dev\Cursor`, `Dev\Gemini`), and user-selected AppData or Custom Paths.
+- **Path Traversal & Reserved Device Guard**: `validate_safe_rel_path` and `validate_manifest_subdir` reject `..` traversal, drive-rooted/UNC paths, trailing dots/spaces, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`) across manifest subdirs, AppData `target_name`, and archive extraction.
+- **Reparse-Point & Transaction Safety**: `fs_ops` checks `is_reparse_point` (`FILE_ATTRIBUTE_REPARSE_POINT`) to skip junctions/symlinks during probing and copying. JSON configs/manifests use `atomic_write`, incomplete runs carry `.backup_in_progress`, and critical restores (`hosts`, Env Vars, Registry, `.ssh`, browsers) save pre-restore safety backups under `%LOCALAPPDATA%\RustRestore\PreRestoreBackup\` (retaining up to 15).
+
+### 6. Manual GitHub Self-Update (`src/updater.rs`)
 
 - **No Automatic / Background Network Calls**: `Rust Restore` makes zero network requests on launch, on timers, or during backup/restore operations. Update checks occur strictly when the user clicks **Check Update**.
-- **Transport, Host & Integrity Verification**: Queries `api.github.com` exclusively over HTTPS (`WinHTTP`), restricts download asset URLs to `github.com` / `githubusercontent.com` HTTPS hosts, enforces ZipSlip path validation during extraction, validates the PE executable header, and verifies SHA-256 checksums against `SHA256SUMS.txt` using Windows CNG (`BCrypt`) before staging replacement.
+- **Transport, Host & Integrity Verification**: Queries `api.github.com` exclusively over HTTPS (`WinHTTP`), validates both configured and post-redirect (`WINHTTP_OPTION_URL`) URLs against `github.com` / `githubusercontent.com` HTTPS hosts, enforces ZipSlip path validation during extraction, validates the PE executable header, enforces fail-closed SHA-256 checksum verification against `SHA256SUMS.txt` (both the portable `.zip` and extracted `.exe`) via Windows CNG (`BCrypt`), and records any executable replacement error diagnostics to `%TEMP%\rr_update.log`.
