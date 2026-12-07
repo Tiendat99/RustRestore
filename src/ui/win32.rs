@@ -36,11 +36,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CallWindowProcW, CreateWindowExW, DefWindowProcW, DeferWindowPos,
-    EndDeferWindowPos, GetPropW, GetWindowTextLengthW, GetWindowTextW, LoadImageW, MoveWindow,
-    RemovePropW, SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowTextW, CB_ADDSTRING,
-    CB_RESETCONTENT, CB_SETCURSEL, EC_LEFTMARGIN, EC_RIGHTMARGIN, GWLP_WNDPROC, HDWP, HICON, HMENU,
-    IMAGE_ICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_SETFONT, WM_SETREDRAW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    EndDeferWindowPos, GetParent, GetPropW, GetWindowTextLengthW, GetWindowTextW, LoadImageW,
+    MoveWindow, RemovePropW, SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowTextW,
+    CB_ADDSTRING, CB_RESETCONTENT, CB_SETCURSEL, EC_LEFTMARGIN, EC_RIGHTMARGIN, GWLP_WNDPROC,
+    HICON, HMENU, IMAGE_ICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_SETFONT, WM_SETREDRAW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_EX_CONTROLPARENT, WS_VISIBLE,
 };
 
@@ -58,48 +58,74 @@ pub const TCM_SETITEMSIZE: u32 = 4905;
 pub const TCM_SETPADDING: u32 = 4907;
 const CF_UNICODETEXT_FMT: u32 = 13;
 
-/// Batched atomic control repositioning via `BeginDeferWindowPos` / `EndDeferWindowPos` (zero resize flicker).
+struct DeferMove {
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// Batched atomic control repositioning via `BeginDeferWindowPos` / `EndDeferWindowPos` (zero resize flicker),
+/// grouped per parent HWND because Win32 requires all handles in an `HDWP` to share the same parent.
 pub struct DeferLayout {
-    hdwp: HDWP,
+    moves: Vec<DeferMove>,
 }
 
 impl DeferLayout {
     pub unsafe fn new(capacity: i32) -> Self {
-        // SAFETY: Allocates a Win32 deferred window position handle on the GUI thread.
-        let hdwp = unsafe { BeginDeferWindowPos(capacity.max(1)) };
-        Self { hdwp }
+        Self {
+            moves: Vec::with_capacity(capacity.max(1) as usize),
+        }
     }
 
     pub unsafe fn place(&mut self, hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
         if hwnd.is_null() {
             return;
         }
-        // SAFETY: `hwnd` is a live child window; falls back to `MoveWindow` if `hdwp` is null.
-        unsafe {
-            if !self.hdwp.is_null() {
-                self.hdwp = DeferWindowPos(
-                    self.hdwp,
-                    hwnd,
-                    std::ptr::null_mut(),
-                    x,
-                    y,
-                    w,
-                    h,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-            if self.hdwp.is_null() {
-                MoveWindow(hwnd, x, y, w, h, 1);
-            }
-        }
+        self.moves.push(DeferMove { hwnd, x, y, w, h });
     }
 
-    pub unsafe fn commit(mut self) {
-        // SAFETY: Commits all deferred moves atomically once.
+    pub unsafe fn commit(self) {
+        if self.moves.is_empty() {
+            return;
+        }
+        // SAFETY: Groups live child handles by `GetParent(hwnd)` so each `HDWP` batch contains siblings only,
+        // and falls back to `MoveWindow` if `BeginDeferWindowPos`, `DeferWindowPos`, or `EndDeferWindowPos` fails.
         unsafe {
-            if !self.hdwp.is_null() {
-                EndDeferWindowPos(self.hdwp);
-                self.hdwp = std::ptr::null_mut();
+            let mut groups: Vec<(HWND, Vec<DeferMove>)> = Vec::new();
+            for mv in self.moves {
+                let parent = GetParent(mv.hwnd);
+                if let Some((_, list)) = groups.iter_mut().find(|(p, _)| *p == parent) {
+                    list.push(mv);
+                } else {
+                    groups.push((parent, vec![mv]));
+                }
+            }
+            for (_parent, batch) in groups {
+                let mut hdwp = BeginDeferWindowPos(batch.len() as i32);
+                if !hdwp.is_null() {
+                    for mv in &batch {
+                        hdwp = DeferWindowPos(
+                            hdwp,
+                            mv.hwnd,
+                            std::ptr::null_mut(),
+                            mv.x,
+                            mv.y,
+                            mv.w,
+                            mv.h,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        if hdwp.is_null() {
+                            break;
+                        }
+                    }
+                }
+                if hdwp.is_null() || EndDeferWindowPos(hdwp) == 0 {
+                    for mv in &batch {
+                        MoveWindow(mv.hwnd, mv.x, mv.y, mv.w, mv.h, 1);
+                    }
+                }
             }
         }
     }

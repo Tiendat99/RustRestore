@@ -1770,4 +1770,108 @@ mod tests {
         assert_eq!(super::win32::sc(1, 144), 2);
         assert_eq!(super::win32::sc(10, 120), 13);
     }
+
+    #[test]
+    fn defer_layout_repositions_controls_across_multiple_parents() {
+        use windows_sys::Win32::Graphics::Gdi::MapWindowPoints;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WS_CHILD, WS_OVERLAPPEDWINDOW};
+
+        unsafe {
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let static_cls = to_wide("STATIC");
+            let empty = to_wide("");
+            let root = CreateWindowExW(
+                0,
+                static_cls.as_ptr(),
+                empty.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                800,
+                600,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null(),
+            );
+            assert!(!root.is_null());
+
+            let page_a =
+                win32::create_ctrl(root, hinst, "STATIC", "", WS_CHILD, 1, std::ptr::null_mut());
+            let page_b =
+                win32::create_ctrl(root, hinst, "STATIC", "", WS_CHILD, 2, std::ptr::null_mut());
+            let top_btn = win32::create_ctrl(
+                root,
+                hinst,
+                "BUTTON",
+                "Top",
+                WS_CHILD,
+                3,
+                std::ptr::null_mut(),
+            );
+            let a_btn = win32::create_ctrl(
+                page_a,
+                hinst,
+                "BUTTON",
+                "A",
+                WS_CHILD,
+                4,
+                std::ptr::null_mut(),
+            );
+            let b_btn = win32::create_ctrl(
+                page_b,
+                hinst,
+                "BUTTON",
+                "B",
+                WS_CHILD,
+                5,
+                std::ptr::null_mut(),
+            );
+            let foot_btn = win32::create_ctrl(
+                root,
+                hinst,
+                "BUTTON",
+                "Foot",
+                WS_CHILD,
+                6,
+                std::ptr::null_mut(),
+            );
+            assert!(!page_a.is_null() && !page_b.is_null());
+            assert!(
+                !top_btn.is_null() && !a_btn.is_null() && !b_btn.is_null() && !foot_btn.is_null()
+            );
+
+            let mut dl = win32::DeferLayout::new(2);
+            dl.place(top_btn, 14, 14, 140, 28);
+            dl.place(page_a, 20, 80, 740, 420);
+            dl.place(page_b, 20, 80, 740, 420);
+            dl.place(a_btn, 10, 12, 120, 30);
+            dl.place(b_btn, 18, 22, 160, 32);
+            dl.place(foot_btn, 14, 520, 110, 30);
+            dl.commit();
+
+            let check_rect = |child: HWND, parent: HWND, exp: (i32, i32, i32, i32)| {
+                let mut rc: RECT = std::mem::zeroed();
+                GetWindowRect(child, &mut rc);
+                MapWindowPoints(
+                    std::ptr::null_mut(),
+                    parent,
+                    (&mut rc as *mut RECT).cast(),
+                    2,
+                );
+                assert_eq!(
+                    (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top),
+                    exp
+                );
+            };
+            check_rect(top_btn, root, (14, 14, 140, 28));
+            check_rect(page_a, root, (20, 80, 740, 420));
+            check_rect(page_b, root, (20, 80, 740, 420));
+            check_rect(a_btn, page_a, (10, 12, 120, 30));
+            check_rect(b_btn, page_b, (18, 22, 160, 32));
+            check_rect(foot_btn, root, (14, 520, 110, 30));
+
+            DestroyWindow(root);
+        }
+    }
 }

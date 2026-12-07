@@ -146,7 +146,7 @@ rust-restore/
 ├── rust-toolchain.toml           # Pinned stable-x86_64-pc-windows-gnu toolchain
 ├── rustfmt.toml                  # Rust 2021 formatting configuration
 ├── scripts/
-│   └── build-portable.ps1        # Local fmt/clippy/test/release build, PE/DLL, CLI smoke & live window verifier
+│   └── build-portable.ps1        # Local fmt/clippy/test/release build, PE/DLL, CLI smoke & live window/layout verifier
 └── src/
     ├── main.rs                   # Entrypoint (#![deny(unsafe_op_in_unsafe_fn)]), safe console attach, CLI/GUI dispatch
     ├── cli.rs                    # Headless CLI parser/runner (--list-snapshots, --verify, --dry-run, --backup, --restore)
@@ -189,7 +189,7 @@ The release binary is output to `target\x86_64-pc-windows-gnu\release\rust-resto
 # Run checks, build release exe, verify VersionInfo + DLL imports, and stage into ..\Rust Restore
 .\scripts\build-portable.ps1
 
-# Also generate SHA256SUMS.txt, run CLI smoke checks, launch the staged executable, verify RustRestoreMainWindow, and close via WM_CLOSE
+# Also generate SHA256SUMS.txt, run CLI smoke checks, launch the staged executable, verify RustRestoreMainWindow + laid-out controls, and close via WM_CLOSE
 .\scripts\build-portable.ps1 -WriteChecksums -VerifyLive
 
 # Fast release staging into a custom directory without re-running fmt/clippy/tests (pass -Offline in air-gapped environments)

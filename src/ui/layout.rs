@@ -837,7 +837,7 @@ impl AppState {
                 self.dpi,
             );
             let c = &self.ctrl;
-            let mut dl = DeferLayout::new(64);
+            let mut dl = DeferLayout::new(96);
             let fit_w = |ctl: HWND, font: HFONT, min_px: i32, pad_px: i32| -> i32 {
                 let txt = get_window_text(ctl);
                 (measure_text_width(ctl, font, &txt) + sc(pad_px, d)).max(sc(min_px, d))

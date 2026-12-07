@@ -241,7 +241,33 @@ public static class RustRestoreWinVerify {
     public static extern bool IsWindowVisible(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+    [DllImport("user32.dll")]
     public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left, Top, Right, Bottom; }
+
+    public static bool HasSizedChildClass(IntPtr parent, string targetClass, int minW, int minH) {
+        bool ok = false;
+        EnumChildWindows(parent, (child, lParam) => {
+            var cls = new StringBuilder(256);
+            GetClassNameW(child, cls, cls.Capacity);
+            if (string.Equals(cls.ToString(), targetClass, StringComparison.Ordinal)) {
+                RECT rc;
+                if (GetWindowRect(child, out rc) && (rc.Right - rc.Left) >= minW && (rc.Bottom - rc.Top) >= minH) {
+                    ok = true;
+                    return false;
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return ok;
+    }
 
     public static IntPtr FindProcessWindowByClass(int pid, string targetClass, out string title, out bool visible) {
         IntPtr found = IntPtr.Zero;
@@ -312,7 +338,13 @@ function Test-LiveWindow {
         if ($title -notlike "*Rust Restore*") {
             throw "Unexpected main window title: '$title'"
         }
-        Write-Host "Verified window: Class='RustRestoreMainWindow', HWND=0x$($hwnd.ToInt64().ToString('X')), Title='$title'"
+        if (-not [RustRestoreWinVerify]::HasSizedChildClass($hwnd, "SysTabControl32", 200, 150)) {
+            throw "Main window layout verification failed: SysTabControl32 was not sized (broken DeferWindowPos layout)"
+        }
+        if (-not [RustRestoreWinVerify]::HasSizedChildClass($hwnd, "SysListView32", 200, 80)) {
+            throw "Main window layout verification failed: SysListView32 was not sized"
+        }
+        Write-Host "Verified window & layout: Class='RustRestoreMainWindow', HWND=0x$($hwnd.ToInt64().ToString('X')), Title='$title'"
 
         # WM_CLOSE = 0x0010
         $posted = [RustRestoreWinVerify]::PostMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)

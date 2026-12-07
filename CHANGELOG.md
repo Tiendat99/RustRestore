@@ -4,6 +4,14 @@ All notable changes to **Rust Restore** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.1] - 2026-12-07
+
+### Fixed
+- **Blank / Black Main Window on Startup (`src/ui/win32.rs`, `src/ui/layout.rs`)**: Grouped `DeferLayout` (`BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos`) moves by `GetParent(hwnd)` and added an automatic `MoveWindow` fallback on batch failure. Previously, mixing child handles from four different parent HWNDs (`main`, `page_bk`, `page_rs`, `page_adv`) in one `HDWP` caused `EndDeferWindowPos` to fail silently and discard all 93 control moves, leaving controls at `(0, 0, 10x10)` / `(0, 0, 100x100)`.
+
+### Added
+- **Layout & Live GUI Verification (`src/ui/mod.rs`, `scripts/build-portable.ps1`)**: Added Win32 regression test `ui::tests::defer_layout_repositions_controls_across_multiple_parents` (expanding the automated suite to 161 tests) and updated `Test-LiveWindow` in `scripts/build-portable.ps1` to verify `SysTabControl32` and `SysListView32` receive laid-out dimensions at runtime.
+
 ## [3.1.0] - 2026-12-07
 
 ### Added
