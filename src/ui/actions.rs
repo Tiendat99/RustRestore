@@ -10,8 +10,8 @@ use windows_sys::Win32::UI::Controls::{EM_SCROLLCARET, EM_SETSEL, PBM_SETPOS, PB
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, DestroyWindow, GetWindowRect, GetWindowTextLengthW,
     PostMessageW, SendMessageW, SetForegroundWindow, TrackPopupMenu, CB_GETCURSEL, CB_SETCURSEL,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    IDNO, IDOK, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE,
 };
 
 use crate::cng::{dpapi_protect_str, zeroize_string};
@@ -51,21 +51,62 @@ use crate::updater::{
 };
 use crate::win::{
     appdata_local, appdata_roaming, atomic_write, disk_free_bytes, local_timestamps,
-    open_in_explorer, remap_user_path, to_wide, user_profile, CancelToken,
+    open_in_explorer, program_data, remap_user_path, terminate_processes, to_wide, user_profile,
+    CancelToken, PackageSource,
 };
 
+use super::fluent_dlg::{show_fluent_dialog, FluentDialogBtn, FluentDialogOpts, FluentDialogTone};
 use super::modal::{
-    prompt_password_dialog, prompt_text_dialog, show_checklist_dialog, show_text_viewer_dialog,
-    ChecklistDialogOpts, ChecklistRow,
+    prompt_folder_path_dialog, prompt_password_dialog, show_checklist_dialog,
+    show_text_viewer_dialog, ChecklistDialogOpts, ChecklistRow,
 };
 use super::state::*;
 use super::tree::{appdata_tree_key, custom_tree_key, node_at};
 use super::win32::{
     ask_yes_no, copy_text_to_clipboard, get_window_text, lv_is_checked, lv_set_checked,
-    save_text_file_dialog, set_enabled, set_window_text, show_msg,
+    relaunch_as_admin, save_text_file_dialog, set_enabled, set_window_text, show_msg,
 };
 
 impl AppState {
+    pub unsafe fn prompt_relaunch_admin(&self) {
+        if self.busy {
+            return;
+        }
+        // SAFETY: Prompts confirmation with themed Fluent dialog and triggers UAC relaunch if accepted.
+        unsafe {
+            if self.is_admin {
+                show_msg(
+                    self.chrome(),
+                    tr(self.lang, K::PrivAdmin),
+                    tr(self.lang, K::PrivAdmin),
+                    MB_ICONINFORMATION,
+                );
+                return;
+            }
+            if ask_yes_no(
+                self.chrome(),
+                tr(self.lang, K::TitleRunAsAdmin),
+                tr(self.lang, K::MsgRunAsAdminConfirm),
+            ) && relaunch_as_admin()
+            {
+                PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+            }
+        }
+    }
+
+    pub unsafe fn toggle_log_drawer(&mut self) {
+        self.log_drawer_open = !self.log_drawer_open;
+        if self.log_drawer_open {
+            self.has_unread_log_alert = false;
+        }
+        // SAFETY: Updates Activity Log visibility and re-computes atomic layout on GUI thread.
+        unsafe {
+            self.update_log_drawer_visibility();
+            self.layout();
+            InvalidateRect(self.ctrl.btn_log_toggle, std::ptr::null(), 0);
+        }
+    }
+
     pub unsafe fn set_tools_status_label(&self, wg: bool, sc_ok: bool, ch: bool) {
         let lang = self.lang;
         let yes = tr(lang, K::ToolAvailable);
@@ -182,9 +223,11 @@ impl AppState {
             for h in extra
                 .into_iter()
                 .chain(c.bk_buttons())
+                .chain(c.bk_filter_controls())
                 .chain(c.rs_buttons())
                 .chain(c.adv_controls())
                 .chain(c.adv_footer_controls())
+                .chain(c.phase3_buttons())
             {
                 set_enabled(h, !busy);
             }
@@ -218,12 +261,20 @@ impl AppState {
             self.log_text.push_str("\r\n");
         }
         self.log_text.push_str(line);
+        if !self.log_drawer_open
+            && (line.contains("ERROR") || line.contains("WARN") || line.contains("FAILED"))
+        {
+            self.has_unread_log_alert = true;
+        }
         // SAFETY: Updates read-only multiline log control and scrolls caret to bottom.
         unsafe {
             set_window_text(self.ctrl.edit_log, &self.log_text);
             let len = GetWindowTextLengthW(self.ctrl.edit_log) as WPARAM;
             SendMessageW(self.ctrl.edit_log, EM_SETSEL, len, len as LPARAM);
             SendMessageW(self.ctrl.edit_log, EM_SCROLLCARET, 0, 0);
+            if self.has_unread_log_alert {
+                InvalidateRect(self.ctrl.btn_log_toggle, std::ptr::null(), 0);
+            }
         }
     }
 
@@ -257,7 +308,7 @@ impl AppState {
             {
                 if let Err(e) = atomic_write(&dest, self.log_text.as_bytes()) {
                     show_msg(
-                        self.hwnd,
+                        self.chrome(),
                         tr(self.lang, K::MainWindowTitle),
                         &format!("{e:#}"),
                         MB_ICONERROR,
@@ -317,12 +368,13 @@ impl AppState {
         }
     }
 
-    unsafe fn show_modal(
+    unsafe fn show_modal_opts(
         &self,
         title: &str,
         cols: (&str, &str),
         rows: Vec<ChecklistRow>,
         allow_add: bool,
+        enable_source_filters: bool,
     ) -> Option<Vec<ChecklistRow>> {
         // SAFETY: Opens synchronous checklist dialog owned by `self.hwnd`.
         unsafe {
@@ -332,8 +384,20 @@ impl AppState {
                 cols,
                 rows,
                 allow_add_paths: allow_add,
+                enable_source_filters,
             })
         }
+    }
+
+    unsafe fn show_modal(
+        &self,
+        title: &str,
+        cols: (&str, &str),
+        rows: Vec<ChecklistRow>,
+        allow_add: bool,
+    ) -> Option<Vec<ChecklistRow>> {
+        // SAFETY: Delegates to `show_modal_opts` cleanly on GUI thread.
+        unsafe { self.show_modal_opts(title, cols, rows, allow_add, false) }
     }
 
     pub unsafe fn open_appdata_picker(&mut self) {
@@ -350,7 +414,7 @@ impl AppState {
                 .backup
                 .appdata
                 .iter()
-                .map(|c| ChecklistRow::new(c.label(), &c.badge, c.checked))
+                .map(|c| ChecklistRow::with_bytes(c.label(), &c.badge, c.checked, c.bytes))
                 .collect();
             let title = tr(lang, K::TitleAppDataPicker);
             if let Some(updated) = self.show_modal(
@@ -375,7 +439,9 @@ impl AppState {
             .backup
             .custom
             .iter()
-            .map(|c| ChecklistRow::new(c.path.to_string_lossy(), &c.badge, c.checked))
+            .map(|c| {
+                ChecklistRow::with_bytes(c.path.to_string_lossy(), &c.badge, c.checked, c.bytes)
+            })
             .collect();
         let title = tr(lang, K::TitleCustomPicker);
         // SAFETY: Shows Custom Paths checklist and syncs selections back into Backup Tree.
@@ -392,6 +458,7 @@ impl AppState {
                         path: PathBuf::from(r.col1),
                         badge: r.col2,
                         checked: r.checked,
+                        bytes: r.bytes,
                     })
                     .collect();
                 self.rebuild_backup_tree();
@@ -409,26 +476,41 @@ impl AppState {
             return;
         }
         let latest = tr(lang, K::VerLatest);
+        let inst_tag = tr(lang, K::PkgInstalledTag);
+        let scoop_apps = user_profile().join("scoop").join("apps");
+        let choco_libs = program_data().join("chocolatey").join("lib");
         let rows: Vec<_> = all_pkgs
             .iter()
             .map(|p| {
                 let k = p.key();
+                let ver = p.version.as_deref().unwrap_or(latest);
+                let is_installed = match p.source {
+                    PackageSource::Scoop => scoop_apps.join(&p.id).is_dir(),
+                    PackageSource::Chocolatey => choco_libs.join(&p.id).is_dir(),
+                    PackageSource::Winget => false,
+                };
+                let col2 = if is_installed {
+                    format!("{ver} • {inst_tag}")
+                } else {
+                    ver.to_string()
+                };
                 ChecklistRow::new(
                     p.display_label(),
-                    p.version.as_deref().unwrap_or(latest),
+                    col2,
                     self.restore.package_keys.iter().any(|x| x == &k),
                 )
             })
             .collect();
         let keys_map: Vec<String> = all_pkgs.iter().map(|p| p.key()).collect();
         let title = tr(lang, K::TitlePackagesPicker);
-        // SAFETY: Shows Winget/Scoop/Choco reinstall picker dialog.
+        // SAFETY: Shows Winget/Scoop/Choco reinstall picker dialog with source filters.
         unsafe {
-            if let Some(updated) = self.show_modal(
+            if let Some(updated) = self.show_modal_opts(
                 title,
                 (tr(lang, K::ColPackage), tr(lang, K::ColVersion)),
                 rows,
                 false,
+                true,
             ) {
                 self.restore.package_keys = updated
                     .into_iter()
@@ -549,7 +631,7 @@ impl AppState {
             let raw_root = clean_root_input(&get_window_text(self.ctrl.edit_root));
             if raw_root.as_os_str().is_empty() {
                 show_msg(
-                    self.hwnd,
+                    self.chrome(),
                     tr(lang, K::MainWindowTitle),
                     tr(lang, K::MsgChooseValidFolder),
                     MB_ICONWARNING,
@@ -618,13 +700,13 @@ impl AppState {
                         ">= 256 MB",
                         &dir_disp,
                     );
-                    if !ask_yes_no(self.hwnd, tr(lang, K::TitleLowDiskSpace), &warn) {
+                    if !ask_yes_no(self.chrome(), tr(lang, K::TitleLowDiskSpace), &warn) {
                         return;
                     }
                 }
             }
             let confirm = fmt_confirm_backup(lang, total, &dir_disp, mode_desc);
-            if !ask_yes_no(self.hwnd, tr(lang, K::TitleConfirmBackup), &confirm) {
+            if !ask_yes_no(self.chrome(), tr(lang, K::TitleConfirmBackup), &confirm) {
                 return;
             }
 
@@ -664,7 +746,7 @@ impl AppState {
             let raw_root = clean_root_input(&get_window_text(self.ctrl.edit_root));
             if raw_root.as_os_str().is_empty() {
                 show_msg(
-                    self.hwnd,
+                    self.chrome(),
                     tr(lang, K::MainWindowTitle),
                     tr(lang, K::MsgChooseValidFolder),
                     MB_ICONWARNING,
@@ -778,7 +860,7 @@ impl AppState {
         unsafe {
             if snaps.len() < 2 {
                 show_msg(
-                    self.hwnd,
+                    self.chrome(),
                     tr(lang, K::TitleCompareSnap),
                     tr(lang, K::MsgNeedTwoSnapshots),
                     MB_ICONINFORMATION,
@@ -885,8 +967,44 @@ impl AppState {
             if !running.is_empty() {
                 warn.push_str("\n\n");
                 warn.push_str(&fmt_running_apps_warn(lang, &running.join(", ")));
-            }
-            if !ask_yes_no(self.hwnd, tr(lang, K::TitleConfirmRestore), &warn) {
+                let dlg = show_fluent_dialog(FluentDialogOpts {
+                    chrome: self.chrome(),
+                    title: tr(lang, K::TitleConfirmRestore),
+                    body: &warn,
+                    tone: FluentDialogTone::Warning,
+                    checkbox: Some((tr(lang, K::ChkCloseRunningApps), true)),
+                    buttons: vec![
+                        FluentDialogBtn {
+                            id: IDYES,
+                            label: tr(lang, K::BtnYes),
+                            style: crate::theme::ButtonStyle::Primary,
+                            is_default: true,
+                        },
+                        FluentDialogBtn {
+                            id: IDNO,
+                            label: tr(lang, K::BtnNo),
+                            style: crate::theme::ButtonStyle::Secondary,
+                            is_default: false,
+                        },
+                    ],
+                });
+                if dlg.button_id != IDYES {
+                    if let Some(mut pw) = password {
+                        zeroize_string(&mut pw);
+                    }
+                    return;
+                }
+                if dlg.checked {
+                    let refs: Vec<&str> = running.iter().map(|s| s.as_str()).collect();
+                    let closed = terminate_processes(&refs);
+                    if closed > 0 {
+                        self.append_log(&format!(
+                            "[Pre-Restore] Closed {closed} running app process(es): {}",
+                            running.join(", ")
+                        ));
+                    }
+                }
+            } else if !ask_yes_no(self.chrome(), tr(lang, K::TitleConfirmRestore), &warn) {
                 if let Some(mut pw) = password {
                     zeroize_string(&mut pw);
                 }
@@ -910,7 +1028,7 @@ impl AppState {
                             &format_bytes(need),
                             &tmp.display().to_string(),
                         );
-                        if !ask_yes_no(self.hwnd, tr(lang, K::TitleLowDiskSpace), &msg) {
+                        if !ask_yes_no(self.chrome(), tr(lang, K::TitleLowDiskSpace), &msg) {
                             if let Some(mut pw) = password {
                                 zeroize_string(&mut pw);
                             }
@@ -972,9 +1090,7 @@ impl AppState {
                     ItemStrategy::ChromiumBrowser { user_data_dir, .. } => {
                         Some(user_data_dir.clone())
                     }
-                    ItemStrategy::FirefoxBrowser => {
-                        Some(appdata_roaming().join("Mozilla").join("Firefox"))
-                    }
+                    ItemStrategy::GeckoBrowser { root_dir, .. } => Some(root_dir.clone()),
                     ItemStrategy::CodeEditor { user_dir, .. } => Some(user_dir.clone()),
                     ItemStrategy::UserFonts => Some(
                         appdata_local()
@@ -1009,7 +1125,7 @@ impl AppState {
                     open_in_explorer(target);
                 }
                 _ => show_msg(
-                    self.hwnd,
+                    self.chrome(),
                     tr(self.lang, K::TitleOpenSource),
                     tr(self.lang, K::MsgNoLocalFolder),
                     MB_ICONINFORMATION,
@@ -1045,9 +1161,7 @@ impl AppState {
                         ItemStrategy::ChromiumBrowser { user_data_dir, .. } => {
                             Some(user_data_dir.clone())
                         }
-                        ItemStrategy::FirefoxBrowser => {
-                            Some(appdata_roaming().join("Mozilla").join("Firefox"))
-                        }
+                        ItemStrategy::GeckoBrowser { root_dir, .. } => Some(root_dir.clone()),
                         ItemStrategy::CodeEditor { user_dir, .. } => Some(user_dir.clone()),
                         ItemStrategy::HostsFile => {
                             Some(PathBuf::from(r"C:\Windows\System32\drivers\etc"))
@@ -1077,7 +1191,7 @@ impl AppState {
         // SAFETY: Shows friendly notice when target directory does not exist.
         unsafe {
             show_msg(
-                self.hwnd,
+                self.chrome(),
                 tr(self.lang, K::TitleOpenTarget),
                 tr(self.lang, K::MsgTargetNotExist),
                 MB_ICONINFORMATION,
@@ -1331,7 +1445,7 @@ impl AppState {
                             e.display.clone(),
                         )
                     };
-                    if let Some(new_p) = prompt_text_dialog(
+                    if let Some(new_p) = prompt_folder_path_dialog(
                         self.chrome(),
                         tr(lang, K::TitleEditTargetPath),
                         &fmt_edit_target_prompt(lang, &label),
@@ -1344,7 +1458,7 @@ impl AppState {
                                     self.load_active_snapshot_rows();
                                 }
                                 Err(e) => show_msg(
-                                    self.hwnd,
+                                    self.chrome(),
                                     tr(lang, K::TitleUpdateFailed),
                                     &format!("{:#}", e),
                                     MB_ICONERROR,
@@ -1364,7 +1478,7 @@ impl AppState {
                         s.format_restore_row_lang(e, lang).0
                     };
                     let msg = fmt_confirm_delete_item(lang, &item_name);
-                    if ask_yes_no(self.hwnd, tr(lang, K::TitleDeleteFromSnap), &msg) {
+                    if ask_yes_no(self.chrome(), tr(lang, K::TitleDeleteFromSnap), &msg) {
                         if let Some(s) = self.restore.snapshots.get_mut(self.restore.active) {
                             match delete_entry_from_snapshot_lang(s, entry_idx, lang) {
                                 Ok(()) => {
@@ -1372,7 +1486,7 @@ impl AppState {
                                     self.refresh_snapshots();
                                 }
                                 Err(e) => show_msg(
-                                    self.hwnd,
+                                    self.chrome(),
                                     tr(lang, K::TitleDeleteFailed),
                                     &format!("{:#}", e),
                                     MB_ICONERROR,
@@ -1432,7 +1546,7 @@ impl AppState {
         let warn = fmt_confirm_delete_snap(lang, &dir_str);
         // SAFETY: Prompts destructive delete confirmation before deleting snapshot directory.
         unsafe {
-            if !ask_yes_no(self.hwnd, tr(lang, K::TitleDeleteSnap), &warn) {
+            if !ask_yes_no(self.chrome(), tr(lang, K::TitleDeleteSnap), &warn) {
                 return;
             }
             match delete_snapshot_dir_lang(&dir, lang) {
@@ -1441,7 +1555,7 @@ impl AppState {
                     self.refresh_snapshots();
                 }
                 Err(e) => show_msg(
-                    self.hwnd,
+                    self.chrome(),
                     tr(lang, K::TitleDeleteFailed),
                     &format!("{:#}", e),
                     MB_ICONERROR,
@@ -1524,8 +1638,34 @@ impl AppState {
         }
     }
 
+    unsafe fn ensure_schedule_encryption_password(&mut self) -> bool {
+        if !self.adv.encrypt_enabled || self.adv.password.is_some() {
+            return true;
+        }
+        let lang = self.lang;
+        // SAFETY: `self.chrome()` owns the parent HWND on the UI thread.
+        let Some(pw) = (unsafe {
+            prompt_password_dialog(
+                self.chrome(),
+                tr(lang, K::TitleSetProtectPw),
+                tr(lang, K::PromptSetProtectPw),
+                true,
+            )
+        }) else {
+            return false;
+        };
+        self.adv.password = Some(pw);
+        // SAFETY: Updates button labels on the UI thread after setting encryption password.
+        unsafe { self.update_advanced_buttons() };
+        true
+    }
+
     pub unsafe fn save_and_enable_schedule(&mut self) {
         let lang = self.lang;
+        // SAFETY: Prompts for encryption password when encryption is enabled without an active password.
+        if !unsafe { self.ensure_schedule_encryption_password() } {
+            return;
+        }
         let mut cfg = self.build_auto_config_from_ui();
         // SAFETY: Validates schedule time, persists config atomically, and registers Windows Scheduled Task.
         unsafe {
@@ -1533,7 +1673,7 @@ impl AppState {
                 Ok(t) => t,
                 Err(e) => {
                     show_msg(
-                        self.hwnd,
+                        self.chrome(),
                         tr(lang, K::TitleInvalidTime),
                         &format!("{e}"),
                         MB_ICONWARNING,
@@ -1547,7 +1687,7 @@ impl AppState {
             let cfg_path = default_config_path();
             if let Err(e) = save_auto_config(&cfg_path, &cfg) {
                 show_msg(
-                    self.hwnd,
+                    self.chrome(),
                     tr(lang, K::TitleSaveCfgFailed),
                     &format!("{:#}", e),
                     MB_ICONERROR,
@@ -1565,7 +1705,7 @@ impl AppState {
                     self.refresh_schedule_status();
                     let popup = fmt_auto_scheduled_msg(lang, &msg, &target_str, &cfg_str);
                     show_msg(
-                        self.hwnd,
+                        self.chrome(),
                         tr(lang, K::TitleAutoScheduled),
                         &popup,
                         MB_ICONINFORMATION,
@@ -1574,7 +1714,7 @@ impl AppState {
                 Err(e) => {
                     self.append_log(&format!("[Schedule] {e:#}"));
                     show_msg(
-                        self.hwnd,
+                        self.chrome(),
                         tr(lang, K::TitleSchedError),
                         &format!("{:#}", e),
                         MB_ICONERROR,
@@ -1586,6 +1726,10 @@ impl AppState {
 
     pub unsafe fn run_auto_backup_now(&mut self) {
         let lang = self.lang;
+        // SAFETY: Prompts for encryption password when encryption is enabled without an active password.
+        if !unsafe { self.ensure_schedule_encryption_password() } {
+            return;
+        }
         let mut cfg = self.build_auto_config_from_ui();
         if let Ok(t) = validate_hhmm_lang(&cfg.time_hhmm, lang) {
             cfg.time_hhmm = t;
@@ -1627,6 +1771,33 @@ impl AppState {
         }
     }
 
+    pub unsafe fn sync_auto_backup_from_tab(&mut self) {
+        let cfg = self.build_auto_config_from_ui();
+        let cfg_path = default_config_path();
+        // SAFETY: Persists live Backup tab targets to scheduled auto-backup config JSON and updates UI.
+        unsafe {
+            match save_auto_config(&cfg_path, &cfg) {
+                Ok(()) => {
+                    self.append_log(&format!(
+                        "[Schedule] Synced targets ({} built-in, {} AppData, {} custom) -> {}",
+                        cfg.builtin_ids.len(),
+                        cfg.appdata.len(),
+                        cfg.custom_paths.len(),
+                        cfg_path.display()
+                    ));
+                    self.refresh_schedule_status();
+                    self.update_backup_summary();
+                }
+                Err(e) => show_msg(
+                    self.chrome(),
+                    tr(self.lang, K::TitleSaveCfgFailed),
+                    &format!("{:#}", e),
+                    MB_ICONERROR,
+                ),
+            }
+        }
+    }
+
     pub unsafe fn disable_schedule(&mut self) {
         let lang = self.lang;
         // SAFETY: Unregisters scheduled task and updates status banner cleanly.
@@ -1637,7 +1808,7 @@ impl AppState {
                     self.refresh_schedule_status();
                 }
                 Err(e) => show_msg(
-                    self.hwnd,
+                    self.chrome(),
                     tr(lang, K::TitleSchedError),
                     &format!("{:#}", e),
                     MB_ICONERROR,
@@ -1672,7 +1843,12 @@ impl AppState {
                 Err(err) => {
                     let msg = fmt_update_check_failed(lang, &err);
                     self.append_log(&format!("[Update] {err}"));
-                    show_msg(self.hwnd, tr(lang, K::TitleAppUpdate), &msg, MB_ICONWARNING);
+                    show_msg(
+                        self.chrome(),
+                        tr(lang, K::TitleAppUpdate),
+                        &msg,
+                        MB_ICONWARNING,
+                    );
                 }
                 Ok(CheckOutcome::NoReleasesYet) => {
                     let msg = fmt_update_no_releases(lang, CURRENT_VERSION);
@@ -1681,7 +1857,7 @@ impl AppState {
                         tr(lang, K::MsgNoReleasesYet)
                     ));
                     show_msg(
-                        self.hwnd,
+                        self.chrome(),
                         tr(lang, K::TitleAppUpdate),
                         &msg,
                         MB_ICONINFORMATION,
@@ -1695,7 +1871,7 @@ impl AppState {
                         info.current_version, info.latest_version
                     ));
                     show_msg(
-                        self.hwnd,
+                        self.chrome(),
                         tr(lang, K::TitleAppUpdate),
                         &msg,
                         MB_ICONINFORMATION,
@@ -1710,7 +1886,7 @@ impl AppState {
                         &info.published_date,
                         &info.notes_preview,
                     );
-                    if !ask_yes_no(self.hwnd, tr(lang, K::TitleAppUpdate), &prompt) {
+                    if !ask_yes_no(self.chrome(), tr(lang, K::TitleAppUpdate), &prompt) {
                         self.append_log(tr(lang, K::MsgUpdateCanceled));
                         return;
                     }
@@ -1721,7 +1897,7 @@ impl AppState {
                                 let msg = fmt_update_failed_msg(lang, &err_str);
                                 self.append_log(&format!("[Update] {err_str}"));
                                 show_msg(
-                                    self.hwnd,
+                                    self.chrome(),
                                     tr(lang, K::TitleAppUpdate),
                                     &msg,
                                     MB_ICONERROR,
@@ -1777,7 +1953,25 @@ impl AppState {
                         if was_backup {
                             self.trigger_backup_scan();
                         }
-                        show_msg(self.hwnd, &title, &message, MB_ICONINFORMATION);
+                        let lower = message.to_ascii_lowercase();
+                        let tone = if lower.contains("err:") || lower.contains("failed") {
+                            FluentDialogTone::Warning
+                        } else {
+                            FluentDialogTone::Success
+                        };
+                        let _ = show_fluent_dialog(FluentDialogOpts {
+                            chrome: self.chrome(),
+                            title: &title,
+                            body: &message,
+                            tone,
+                            checkbox: None,
+                            buttons: vec![FluentDialogBtn {
+                                id: IDOK,
+                                label: tr(self.lang, K::DlgOk),
+                                style: crate::theme::ButtonStyle::Primary,
+                                is_default: true,
+                            }],
+                        });
                     }
                     WorkerEvent::DryRunReady(res) => {
                         self.set_busy(false);
@@ -1793,7 +1987,7 @@ impl AppState {
                             }
                             Err(err) => {
                                 show_msg(
-                                    self.hwnd,
+                                    self.chrome(),
                                     tr(self.lang, K::TitleDryRun),
                                     &err,
                                     MB_ICONWARNING,
@@ -1809,7 +2003,7 @@ impl AppState {
                             Ok(msg) => {
                                 self.append_log(&format!("[OK] {msg}"));
                                 show_msg(
-                                    self.hwnd,
+                                    self.chrome(),
                                     tr(self.lang, K::TitleVerifySnap),
                                     &msg,
                                     MB_ICONINFORMATION,
@@ -1818,7 +2012,7 @@ impl AppState {
                             Err(err) => {
                                 self.append_log(&format!("[Verify ERROR] {err}"));
                                 show_msg(
-                                    self.hwnd,
+                                    self.chrome(),
                                     tr(self.lang, K::TitleVerifySnap),
                                     &err,
                                     MB_ICONERROR,
@@ -1831,6 +2025,8 @@ impl AppState {
                     }
                     WorkerEvent::UpdateReadyToRestart { version } => {
                         self.append_log(&fmt_update_restarting_log(self.lang, &version));
+                        self.persist_ui_prefs();
+                        self.wipe_secrets();
                         self.set_busy(false);
                         DestroyWindow(self.hwnd);
                     }
@@ -1841,7 +2037,7 @@ impl AppState {
                         self.append_log(&format!("[Update] {err}"));
                         let msg = fmt_update_failed_msg(self.lang, &err);
                         show_msg(
-                            self.hwnd,
+                            self.chrome(),
                             tr(self.lang, K::TitleAppUpdate),
                             &msg,
                             MB_ICONERROR,
@@ -1850,8 +2046,12 @@ impl AppState {
                     WorkerEvent::BackupScanReady { probed, expandable } => {
                         self.apply_backup_scan_ready(probed, expandable);
                     }
-                    WorkerEvent::SnapshotsReady { root, snaps } => {
-                        self.apply_snapshots_ready(root, snaps);
+                    WorkerEvent::SnapshotsReady {
+                        root,
+                        snaps,
+                        free_bytes,
+                    } => {
+                        self.apply_snapshots_ready(root, snaps, free_bytes);
                     }
                     WorkerEvent::AppDataReady {
                         choices,
@@ -1866,9 +2066,15 @@ impl AppState {
                             .filter(|c| c.checked)
                             .map(AppDataChoice::label)
                             .collect();
+                        let pending_ap = std::mem::take(&mut self.backup.pending_appdata);
                         let mut merged = choices;
                         for c in &mut merged {
-                            if prev_checked.contains(&c.label()) {
+                            let hit_prev = prev_checked.contains(&c.label());
+                            let hit_saved = pending_ap.iter().any(|s| {
+                                s.scope_roaming == c.scope_roaming
+                                    && s.folder.eq_ignore_ascii_case(&c.folder)
+                            });
+                            if hit_prev || hit_saved {
                                 c.checked = true;
                             }
                         }

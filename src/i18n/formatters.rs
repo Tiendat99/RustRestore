@@ -45,39 +45,169 @@ pub fn fmt_reinstall_btn(lang: Lang, selected: usize, total: usize) -> String {
     }
 }
 
-pub fn fmt_backup_summary(
+pub fn fmt_snapshot_meta(
+    lang: Lang,
+    created_at: &str,
+    hostname: &str,
+    username: &str,
+    items: usize,
+    size_bytes: u64,
+    encrypted: bool,
+) -> String {
+    let sz = crate::fs_ops::format_bytes(size_bytes);
+    let date = if created_at.trim().is_empty() {
+        "-"
+    } else {
+        created_at.trim()
+    };
+    let host = if hostname.trim().is_empty() {
+        "-"
+    } else {
+        hostname.trim()
+    };
+    let user = if username.trim().is_empty() {
+        "-"
+    } else {
+        username.trim()
+    };
+    match (lang, encrypted) {
+        (Lang::En, true) => {
+            format!("{date}  •  {host}\\{user}  •  {items} items  •  {sz}  •  AES-256 Encrypted")
+        }
+        (Lang::En, false) => {
+            format!("{date}  •  {host}\\{user}  •  {items} items  •  {sz}  •  Plain")
+        }
+        (Lang::Vi, true) => {
+            format!("{date}  •  {host}\\{user}  •  {items} mục  •  {sz}  •  Mã hóa AES-256")
+        }
+        (Lang::Vi, false) => {
+            format!("{date}  •  {host}\\{user}  •  {items} mục  •  {sz}  •  Thường")
+        }
+        (Lang::Zh, true) => {
+            format!("{date}  •  {host}\\{user}  •  {items} 项  •  {sz}  •  AES-256 加密")
+        }
+        (Lang::Zh, false) => {
+            format!("{date}  •  {host}\\{user}  •  {items} 项  •  {sz}  •  未加密")
+        }
+        (Lang::Ja, true) => {
+            format!("{date}  •  {host}\\{user}  •  {items} 件  •  {sz}  •  AES-256 暗号化")
+        }
+        (Lang::Ja, false) => format!("{date}  •  {host}\\{user}  •  {items} 件  •  {sz}  •  標準"),
+        (Lang::Ko, true) => {
+            format!("{date}  •  {host}\\{user}  •  {items}개  •  {sz}  •  AES-256 암호화")
+        }
+        (Lang::Ko, false) => format!("{date}  •  {host}\\{user}  •  {items}개  •  {sz}  •  일반"),
+        (Lang::Es, true) => {
+            format!("{date}  •  {host}\\{user}  •  {items} elem.  •  {sz}  •  Cifrado AES-256")
+        }
+        (Lang::Es, false) => {
+            format!("{date}  •  {host}\\{user}  •  {items} elem.  •  {sz}  •  Sin cifrar")
+        }
+        (Lang::Fr, true) => {
+            format!("{date}  •  {host}\\{user}  •  {items} élém.  •  {sz}  •  Chiffré AES-256")
+        }
+        (Lang::Fr, false) => {
+            format!("{date}  •  {host}\\{user}  •  {items} élém.  •  {sz}  •  Standard")
+        }
+        (Lang::De, true) => {
+            format!("{date}  •  {host}\\{user}  •  {items} El.  •  {sz}  •  AES-256 Verschlüsselt")
+        }
+        (Lang::De, false) => {
+            format!("{date}  •  {host}\\{user}  •  {items} El.  •  {sz}  •  Standard")
+        }
+    }
+}
+
+pub fn fmt_adv_sync_summary(lang: Lang, builtin: usize, appdata: usize, custom: usize) -> String {
+    match lang {
+        Lang::En => format!("Auto-Backup targets: {builtin} built-in, {appdata} AppData, {custom} custom (live from Backup tab)"),
+        Lang::Vi => format!("Mục Auto-Backup hiện tại: {builtin} có sẵn, {appdata} AppData, {custom} tùy chỉnh (đồng bộ tab Sao lưu)"),
+        Lang::Zh => format!("自动备份目标: {builtin} 内置, {appdata} AppData, {custom} 自定义 (实时同步备份页)"),
+        Lang::Ja => format!("自動バックアップ対象: 標準 {builtin}, AppData {appdata}, カスタム {custom} (バックアップタブ連動)"),
+        Lang::Ko => format!("자동 백업 대상: 기본 {builtin}, AppData {appdata}, 사용자 {custom} (백업 탭 연동)"),
+        Lang::Es => format!("Objetivos Auto-Respaldo: {builtin} integr., {appdata} AppData, {custom} pers. (en vivo)"),
+        Lang::Fr => format!("Cibles Auto-Sauvegarde : {builtin} intégrés, {appdata} AppData, {custom} perso"),
+        Lang::De => format!("Auto-Backup-Ziele: {builtin} Standard, {appdata} AppData, {custom} eigene"),
+    }
+}
+
+pub fn fmt_profile_applied(lang: Lang, name: &str, count: usize) -> String {
+    match lang {
+        Lang::En => format!("[Profile] Applied '{name}' ({count} targets selected)."),
+        Lang::Vi => format!("[Hồ sơ] Đã áp dụng '{name}' (đã chọn {count} mục)."),
+        Lang::Zh => format!("[配置] 已应用 '{name}' (已选择 {count} 项)。"),
+        Lang::Ja => format!("[プロファイル] '{name}' を適用しました ({count} 件選択)。"),
+        Lang::Ko => format!("[프로필] '{name}' 적용됨 ({count}개 선택)."),
+        Lang::Es => format!("[Perfil] '{name}' aplicado ({count} elementos)."),
+        Lang::Fr => format!("[Profil] '{name}' appliqué ({count} éléments)."),
+        Lang::De => format!("[Profil] '{name}' angewendet ({count} Elemente)."),
+    }
+}
+
+pub fn fmt_backup_summary_with_size(
     lang: Lang,
     total: usize,
-    builtin: usize,
-    appdata: usize,
-    custom: usize,
+    est_bytes: u64,
+    free_bytes: Option<u64>,
     mode_lbl: &str,
 ) -> String {
-    match lang {
-        Lang::En => format!(
-            "{total} selected ({builtin} built-in, {appdata} AppData, {custom} custom)  |  Mode: {mode_lbl}"
-        ),
-        Lang::Vi => format!(
-            "Đã chọn {total} ({builtin} có sẵn, {appdata} AppData, {custom} tùy chỉnh)  |  Chế độ: {mode_lbl}"
-        ),
-        Lang::Zh => format!(
-            "已选 {total} 项 ({builtin} 内置, {appdata} AppData, {custom} 自定义)  |  模式: {mode_lbl}"
-        ),
-        Lang::Ja => format!(
-            "{total} 件選択 ({builtin} 標準, {appdata} AppData, {custom} カスタム)  |  モード: {mode_lbl}"
-        ),
-        Lang::Ko => format!(
-            "{total}개 선택 ({builtin} 기본, {appdata} AppData, {custom} 사용자)  |  모드: {mode_lbl}"
-        ),
-        Lang::Es => format!(
-            "{total} selec. ({builtin} integr., {appdata} AppData, {custom} pers.)  |  Modo: {mode_lbl}"
-        ),
-        Lang::Fr => format!(
-            "{total} sélect. ({builtin} intégrés, {appdata} AppData, {custom} perso)  |  Mode : {mode_lbl}"
-        ),
-        Lang::De => format!(
-            "{total} gewählt ({builtin} Standard, {appdata} AppData, {custom} eigen)  |  Modus: {mode_lbl}"
-        ),
+    let est_str = crate::fs_ops::format_bytes(est_bytes);
+    let free_part = free_bytes.map(crate::fs_ops::format_bytes);
+    match (lang, free_part.as_deref()) {
+        (Lang::En, Some(f)) => {
+            format!("{total} selected (~{est_str})  |  Free: {f}  |  {mode_lbl}")
+        }
+        (Lang::En, None) => format!("{total} selected (~{est_str})  |  {mode_lbl}"),
+        (Lang::Vi, Some(f)) => {
+            format!("Đã chọn {total} (~{est_str})  |  Còn trống: {f}  |  {mode_lbl}")
+        }
+        (Lang::Vi, None) => format!("Đã chọn {total} (~{est_str})  |  {mode_lbl}"),
+        (Lang::Zh, Some(f)) => {
+            format!("已选 {total} 项 (约 {est_str})  |  可用: {f}  |  {mode_lbl}")
+        }
+        (Lang::Zh, None) => format!("已选 {total} 项 (约 {est_str})  |  {mode_lbl}"),
+        (Lang::Ja, Some(f)) => {
+            format!("{total} 件選択 (約 {est_str})  |  空き: {f}  |  {mode_lbl}")
+        }
+        (Lang::Ja, None) => format!("{total} 件選択 (約 {est_str})  |  {mode_lbl}"),
+        (Lang::Ko, Some(f)) => {
+            format!("{total}개 선택 (~{est_str})  |  여유: {f}  |  {mode_lbl}")
+        }
+        (Lang::Ko, None) => format!("{total}개 선택 (~{est_str})  |  {mode_lbl}"),
+        (Lang::Es, Some(f)) => {
+            format!("{total} selec. (~{est_str})  |  Libre: {f}  |  {mode_lbl}")
+        }
+        (Lang::Es, None) => format!("{total} selec. (~{est_str})  |  {mode_lbl}"),
+        (Lang::Fr, Some(f)) => {
+            format!("{total} sélect. (~{est_str})  |  Libre : {f}  |  {mode_lbl}")
+        }
+        (Lang::Fr, None) => format!("{total} sélect. (~{est_str})  |  {mode_lbl}"),
+        (Lang::De, Some(f)) => {
+            format!("{total} gewählt (~{est_str})  |  Frei: {f}  |  {mode_lbl}")
+        }
+        (Lang::De, None) => format!("{total} gewählt (~{est_str})  |  {mode_lbl}"),
+    }
+}
+
+pub fn fmt_modal_summary(lang: Lang, selected: usize, total: usize, est_bytes: u64) -> String {
+    let est = crate::fs_ops::format_bytes(est_bytes);
+    match (lang, est_bytes > 0) {
+        (Lang::En, true) => format!("{selected} / {total} selected (~{est})"),
+        (Lang::En, false) => format!("{selected} / {total} selected"),
+        (Lang::Vi, true) => format!("Đã chọn {selected} / {total} (~{est})"),
+        (Lang::Vi, false) => format!("Đã chọn {selected} / {total}"),
+        (Lang::Zh, true) => format!("已选 {selected} / {total} (约 {est})"),
+        (Lang::Zh, false) => format!("已选 {selected} / {total}"),
+        (Lang::Ja, true) => format!("{selected} / {total} 件選択 (約 {est})"),
+        (Lang::Ja, false) => format!("{selected} / {total} 件選択"),
+        (Lang::Ko, true) => format!("{selected} / {total}개 선택 (~{est})"),
+        (Lang::Ko, false) => format!("{selected} / {total}개 선택"),
+        (Lang::Es, true) => format!("{selected} / {total} selec. (~{est})"),
+        (Lang::Es, false) => format!("{selected} / {total} selec."),
+        (Lang::Fr, true) => format!("{selected} / {total} sélect. (~{est})"),
+        (Lang::Fr, false) => format!("{selected} / {total} sélect."),
+        (Lang::De, true) => format!("{selected} / {total} gewählt (~{est})"),
+        (Lang::De, false) => format!("{selected} / {total} gewählt"),
     }
 }
 

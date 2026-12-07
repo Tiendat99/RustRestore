@@ -10,7 +10,7 @@ use crate::fs_ops::{
 };
 use crate::i18n::{fmt_ext_label, fmt_folder_label, tr, Lang, K};
 use crate::theme::CellTone;
-use crate::win::{appdata_local, appdata_roaming, has_choco, has_scoop, has_winget};
+use crate::win::{appdata_local, has_choco, has_scoop, has_winget, remap_user_path};
 
 use super::browsers::{chromium_profile_display_label, detect_chromium_profiles, CHROMIUM_FILES};
 use super::dev::{find_steam_dir, terminal_ps_pairs};
@@ -259,9 +259,8 @@ pub fn probe_item_children_lang(item: &BackupItem, lang: Lang) -> Vec<TreeNode> 
             }
             out
         }
-        ItemStrategy::FirefoxBrowser => {
-            let dir = appdata_roaming().join("Mozilla").join("Firefox");
-            probe_dir_tree_nodes_lang(&dir, CACHE_DIR_EXCLUDES, true, "", 1, lang)
+        ItemStrategy::GeckoBrowser { root_dir, .. } => {
+            probe_dir_tree_nodes_lang(root_dir, CACHE_DIR_EXCLUDES, true, "", 1, lang)
         }
         ItemStrategy::SteamConfig => {
             let Some(steam) = find_steam_dir() else {
@@ -617,7 +616,7 @@ pub fn has_expandable_subitems(probed: &ProbedItem) -> bool {
         ItemStrategy::ChromiumBrowser { user_data_dir, .. } => {
             user_data_dir.exists() && probed.found
         }
-        ItemStrategy::FirefoxBrowser
+        ItemStrategy::GeckoBrowser { .. }
         | ItemStrategy::SteamConfig
         | ItemStrategy::WiFiProfiles
         | ItemStrategy::TerminalAndPs
@@ -675,6 +674,37 @@ pub fn probe_restore_children_lang(
         }
     }
     probe_dir_tree_nodes_lang(snap_item_dir, &[], false, "", 1, lang)
+}
+
+/// Level-1 metadata preview nodes for entries inside an encrypted snapshot before decryption.
+pub fn probe_encrypted_manifest_preview_lang(
+    entry: &ManifestEntry,
+    snap_username: &str,
+    _lang: Lang,
+) -> Vec<TreeNode> {
+    let dest_hint = entry
+        .original_path
+        .as_deref()
+        .map(|o| {
+            remap_user_path(Path::new(o), snap_username)
+                .display()
+                .to_string()
+        })
+        .or_else(|| entry.target_name.clone())
+        .unwrap_or_else(|| entry.category.clone());
+    let mut out = vec![
+        TreeNode::leaf("preview::subdir", "Snapshot Archive Path", &entry.subdir, 1),
+        TreeNode::leaf("preview::target", "Target Scope", dest_hint, 1),
+    ];
+    if !entry.restore_note.trim().is_empty() {
+        out.push(TreeNode::leaf(
+            "preview::action",
+            "Restore Action",
+            &entry.restore_note,
+            1,
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

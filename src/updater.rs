@@ -2,7 +2,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::env;
 use std::ffi::c_void;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
@@ -15,16 +15,20 @@ use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_URL,
-    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_URL, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub use crate::cng::sha256_file;
 use crate::i18n::{fmt_update_applying_log, tr, Lang, K};
 use crate::runner::{WorkerEvent, WM_APP_WORKER};
-use crate::win::{from_wide_buf, hidden_cmd, ps_quote, run_ps_with_timeout, to_wide, CancelToken};
+use crate::win::{
+    from_wide_buf, hidden_cmd, powershell_exe_path, ps_quote, run_ps_with_timeout, to_wide,
+    unique_temp_path, validate_single_segment_name, CancelToken,
+};
 
 pub const GITHUB_OWNER: &str = "Tiendat99";
 pub const GITHUB_REPO: &str = "RustRestore";
@@ -241,14 +245,21 @@ pub fn parse_https_url(url: &str) -> Result<(String, u16, String)> {
 }
 
 pub fn is_allowed_github_url(url: &str) -> bool {
-    let Ok((host, _, _)) = parse_https_url(url) else {
+    let Ok((host, port, _)) = parse_https_url(url) else {
         return false;
     };
+    if port != 443 {
+        return false;
+    }
     let h = host.to_ascii_lowercase();
-    h == "github.com"
-        || h == "api.github.com"
-        || h.ends_with(".github.com")
-        || h.ends_with(".githubusercontent.com")
+    matches!(
+        h.as_str(),
+        "github.com"
+            | "api.github.com"
+            | "codeload.github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+    )
 }
 
 pub fn format_notes_preview(body: Option<&str>) -> String {
@@ -378,13 +389,29 @@ pub fn is_newer_version(current: &str, remote: &str) -> Result<bool> {
 }
 
 pub fn verify_pe_header(exe_path: &Path) -> Result<()> {
-    let bytes = fs::read(exe_path)
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(exe_path)
         .with_context(|| format!("Failed to read executable {}", exe_path.display()))?;
-    if bytes.len() < 0x40 || bytes[0] != b'M' || bytes[1] != b'Z' {
+    let file_len = f.metadata()?.len();
+    if file_len < 0x40 {
         bail!("Downloaded file is not a valid Windows executable (missing MZ header)");
     }
-    let pe_off = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
-    if pe_off == 0 || pe_off + 4 > bytes.len() || &bytes[pe_off..pe_off + 4] != b"PE\0\0" {
+    let mut dos = [0u8; 0x40];
+    f.read_exact(&mut dos)?;
+    if dos[0] != b'M' || dos[1] != b'Z' {
+        bail!("Downloaded file is not a valid Windows executable (missing MZ header)");
+    }
+    let pe_off = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]) as u64;
+    let Some(pe_end) = pe_off.checked_add(4) else {
+        bail!("Downloaded file has an invalid PE offset");
+    };
+    if pe_off == 0 || pe_end > file_len {
+        bail!("Downloaded file has an invalid PE signature");
+    }
+    f.seek(SeekFrom::Start(pe_off))?;
+    let mut sig = [0u8; 4];
+    f.read_exact(&mut sig)?;
+    if &sig != b"PE\0\0" {
         bail!("Downloaded file has an invalid PE signature");
     }
     Ok(())
@@ -415,98 +442,172 @@ fn query_final_winhttp_url(req: *mut c_void) -> Option<String> {
     Some(from_wide_buf(&buf))
 }
 
+fn query_redirect_location(req: *mut c_void) -> Option<String> {
+    let mut bytes_len: u32 = 0;
+    // SAFETY: Queries required byte size for the `Location` response header.
+    unsafe {
+        WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_LOCATION,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut bytes_len,
+            std::ptr::null_mut(),
+        );
+    }
+    if bytes_len == 0 || bytes_len > 32 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes_len as usize / 2) + 2];
+    let mut actual_len = (buf.len() * 2) as u32;
+    // SAFETY: Reads the `Location` response header into `buf`.
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            req,
+            WINHTTP_QUERY_LOCATION,
+            std::ptr::null(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut actual_len,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some(from_wide_buf(&buf))
+}
+
 fn open_winhttp_request(
     url: &str,
     accept_header: Option<&str>,
 ) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle)> {
-    let (host, port, path) = parse_https_url(url)?;
-    let ua = to_wide(&format!("RustRestore/{CURRENT_VERSION}"));
+    const MAX_REDIRECTS: usize = 5;
+    let mut current_url = url.to_string();
 
-    let mut session_raw = unsafe {
-        WinHttpOpen(
-            ua.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-        )
-    };
-    if session_raw.is_null() {
-        session_raw = unsafe {
+    for _hop in 0..=MAX_REDIRECTS {
+        if !is_allowed_github_url(&current_url) {
+            bail!("Blocked untrusted URL: {current_url}");
+        }
+        let (host, port, path) = parse_https_url(&current_url)?;
+        let ua = to_wide(&format!("RustRestore/{CURRENT_VERSION}"));
+
+        let mut session_raw = unsafe {
             WinHttpOpen(
                 ua.as_ptr(),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
             )
         };
-    }
-    if session_raw.is_null() {
-        bail!("WinHttpOpen failed (error {})", unsafe { GetLastError() });
-    }
-    let session = WinHttpHandle(session_raw);
-    unsafe {
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 60_000);
-    }
+        if session_raw.is_null() {
+            session_raw = unsafe {
+                WinHttpOpen(
+                    ua.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+        }
+        if session_raw.is_null() {
+            bail!("WinHttpOpen failed (error {})", unsafe { GetLastError() });
+        }
+        let session = WinHttpHandle(session_raw);
+        unsafe {
+            WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 60_000);
+        }
 
-    let host_w = to_wide(&host);
-    let conn_raw = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
-    if conn_raw.is_null() {
-        bail!("WinHttpConnect failed (error {})", unsafe {
-            GetLastError()
-        });
-    }
-    let conn = WinHttpHandle(conn_raw);
+        let host_w = to_wide(&host);
+        let conn_raw = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
+        if conn_raw.is_null() {
+            bail!("WinHttpConnect failed (error {})", unsafe {
+                GetLastError()
+            });
+        }
+        let conn = WinHttpHandle(conn_raw);
 
-    let verb_w = to_wide("GET");
-    let path_w = to_wide(&path);
+        let verb_w = to_wide("GET");
+        let path_w = to_wide(&path);
 
-    let req_raw = unsafe {
-        WinHttpOpenRequest(
-            conn.0,
-            verb_w.as_ptr(),
-            path_w.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    };
-    if req_raw.is_null() {
-        bail!("WinHttpOpenRequest failed (error {})", unsafe {
-            GetLastError()
-        });
-    }
-    let req = WinHttpHandle(req_raw);
+        let req_raw = unsafe {
+            WinHttpOpenRequest(
+                conn.0,
+                verb_w.as_ptr(),
+                path_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
+        if req_raw.is_null() {
+            bail!("WinHttpOpenRequest failed (error {})", unsafe {
+                GetLastError()
+            });
+        }
+        let req = WinHttpHandle(req_raw);
 
-    let extra_headers = accept_header.map(|h| to_wide(&format!("Accept: {h}\r\n")));
-    let (hdr_ptr, hdr_len) = match &extra_headers {
-        Some(w) => (w.as_ptr(), u32::MAX),
-        None => (std::ptr::null(), 0),
-    };
+        // Disable automatic redirects so every redirect target is validated against the allowlist before connecting.
+        let redir_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        let policy_ok = unsafe {
+            WinHttpSetOption(
+                req.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&redir_policy as *const u32).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if policy_ok == 0 {
+            bail!(
+                "WinHttpSetOption(REDIRECT_POLICY_NEVER) failed (error {})",
+                unsafe { GetLastError() }
+            );
+        }
 
-    let sent = unsafe { WinHttpSendRequest(req.0, hdr_ptr, hdr_len, std::ptr::null(), 0, 0, 0) };
-    if sent == 0 {
-        bail!("WinHttpSendRequest failed (error {})", unsafe {
-            GetLastError()
-        });
-    }
+        let extra_headers = accept_header.map(|h| to_wide(&format!("Accept: {h}\r\n")));
+        let (hdr_ptr, hdr_len) = match &extra_headers {
+            Some(w) => (w.as_ptr(), u32::MAX),
+            None => (std::ptr::null(), 0),
+        };
 
-    let recv = unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) };
-    if recv == 0 {
-        bail!("WinHttpReceiveResponse failed (error {})", unsafe {
-            GetLastError()
-        });
-    }
+        let sent =
+            unsafe { WinHttpSendRequest(req.0, hdr_ptr, hdr_len, std::ptr::null(), 0, 0, 0) };
+        if sent == 0 {
+            bail!("WinHttpSendRequest failed (error {})", unsafe {
+                GetLastError()
+            });
+        }
 
-    if let Some(final_url) = query_final_winhttp_url(req.0) {
+        let recv = unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) };
+        if recv == 0 {
+            bail!("WinHttpReceiveResponse failed (error {})", unsafe {
+                GetLastError()
+            });
+        }
+
+        let (status, _) = query_http_status_and_len(req.0)?;
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            let loc = query_redirect_location(req.0)
+                .context("Redirect response missing valid Location header")?;
+            if !is_allowed_github_url(&loc) {
+                bail!("Blocked redirect to untrusted URL: {loc}");
+            }
+            current_url = loc;
+            continue;
+        }
+
+        let final_url =
+            query_final_winhttp_url(req.0).context("Failed to verify final WinHTTP URL")?;
         if !is_allowed_github_url(&final_url) {
             bail!("Blocked redirect to untrusted URL: {final_url}");
         }
+
+        return Ok((session, conn, req));
     }
 
-    Ok((session, conn, req))
+    bail!("Too many HTTP redirects while contacting GitHub")
 }
 
 fn query_http_status_and_len(req: *mut c_void) -> Result<(u32, Option<u64>)> {
@@ -729,12 +830,17 @@ pub fn check_latest_release() -> Result<CheckOutcome> {
 
 pub fn verify_dir_writable(dir: &Path) -> Result<()> {
     let probe = dir.join(format!(".rr_update_probe_{}", std::process::id()));
-    fs::write(&probe, b"ok").with_context(|| {
-        format!(
-            "Portable folder is not writable ({}): check permissions or run as Administrator",
-            dir.display()
-        )
-    })?;
+    let _ = fs::remove_file(&probe);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .with_context(|| {
+            format!(
+                "Portable folder is not writable ({}): check permissions or run as Administrator",
+                dir.display()
+            )
+        })?;
     let _ = fs::remove_file(&probe);
     Ok(())
 }
@@ -859,7 +965,7 @@ fn stage_and_spawn_helper(
     let pid = std::process::id();
     let backup_exe = stage_dir.join("previous_rust_restore.exe.bak");
     let helper_script = stage_dir.join("apply_update.ps1");
-    let update_log = env::temp_dir().join("rr_update.log");
+    let update_log = unique_temp_path("rr_update").with_extension("log");
 
     let script = format!(
         "$ErrorActionPreference = 'Stop'\r\n\
@@ -878,7 +984,7 @@ fn stage_and_spawn_helper(
              if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
              Start-Sleep -Milliseconds 150\r\n\
          }}\r\n\
-         if (Test-Path $targetExe) {{\r\n\
+         if (Test-Path -LiteralPath $targetExe) {{\r\n\
              Copy-Item -LiteralPath $targetExe -Destination $backupExe -Force\r\n\
          }}\r\n\
          $copied = $false\r\n\
@@ -894,14 +1000,14 @@ fn stage_and_spawn_helper(
          }}\r\n\
          if (-not $copied) {{\r\n\
              Log 'Swap failed; restoring previous EXE'\r\n\
-             if (Test-Path $backupExe) {{\r\n\
+             if (Test-Path -LiteralPath $backupExe) {{\r\n\
                  try {{ Copy-Item -LiteralPath $backupExe -Destination $targetExe -Force }} catch {{}}\r\n\
              }}\r\n\
              exit 1\r\n\
          }}\r\n\
          foreach ($doc in @('README.txt', 'LICENSE', 'SHA256SUMS.txt')) {{\r\n\
              $srcDoc = Join-Path $newDir $doc\r\n\
-             if (Test-Path $srcDoc) {{\r\n\
+             if (Test-Path -LiteralPath $srcDoc) {{\r\n\
                  try {{ Copy-Item -LiteralPath $srcDoc -Destination (Join-Path $installDir $doc) -Force }} catch {{}}\r\n\
              }}\r\n\
          }}\r\n\
@@ -921,7 +1027,8 @@ fn stage_and_spawn_helper(
     bytes.extend_from_slice(script.as_bytes());
     fs::write(&helper_script, &bytes).context("Failed to write self-update helper script")?;
 
-    hidden_cmd("powershell")
+    let ps_exe = powershell_exe_path();
+    hidden_cmd(&ps_exe.to_string_lossy())
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -950,6 +1057,8 @@ fn apply_update_sync(
     verify_dir_writable(install_dir)?;
 
     let (asset, kind, sums_asset) = select_release_assets(release)?;
+    validate_single_segment_name(&asset.name)
+        .with_context(|| format!("Unsafe release asset filename '{}'", asset.name))?;
     if !is_allowed_github_url(&asset.browser_download_url) {
         bail!("Untrusted asset URL: {}", asset.browser_download_url);
     }
@@ -1265,6 +1374,36 @@ mod tests {
             "https://github.com.evil.com/pkg.zip"
         ));
         assert!(!is_allowed_github_url("https://127.0.0.1/pkg.zip"));
+        assert!(!is_allowed_github_url("https://gist.github.com/a/b"));
+        assert!(!is_allowed_github_url(
+            "https://raw.githubusercontent.com/a/b/main/x.exe"
+        ));
+        assert!(!is_allowed_github_url("https://github.com:8443/a/b"));
+
+        let trav_rel = GitHubRelease {
+            tag_name: "v99.0.0".into(),
+            name: None,
+            body: None,
+            html_url: None,
+            published_at: None,
+            prerelease: false,
+            draft: false,
+            assets: vec![
+                GitHubAsset {
+                    name: "SHA256SUMS.txt".into(),
+                    browser_download_url:
+                        "https://github.com/a/b/releases/download/v99.0.0/SHA256SUMS.txt".into(),
+                    size: 128,
+                },
+                GitHubAsset {
+                    name: r"..\..\evil.zip".into(),
+                    browser_download_url:
+                        "https://github.com/a/b/releases/download/v99.0.0/evil.zip".into(),
+                    size: 100,
+                },
+            ],
+        };
+        assert!(apply_update_sync(&trav_rel, Lang::En, None, |_, _, _| {}, |_| {}).is_err());
 
         let v220 = SemVer::parse("v2.2.0").unwrap();
         let v220_rc = SemVer::parse("2.2.0-rc.1").unwrap();

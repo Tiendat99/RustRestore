@@ -10,12 +10,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsZoomed, HICON
 
 use crate::cng::zeroize_string;
 use crate::discovery::{clean_root_input, SnapshotInfo};
-use crate::i18n::{push_recent_root, save_ui_prefs, Lang, UiPrefs};
+use crate::i18n::{
+    push_recent_root, save_ui_prefs, BackupProfile, Lang, SavedAppDataPref, UiPrefs,
+};
 use crate::runner::{AppDataChoice, CustomChoice, WorkerEvent};
 use crate::targets::{ProbedItem, TreeNode};
 use crate::theme::{CellTone, Theme};
 use crate::win::CancelToken;
 
+use super::controls::InputFrame;
 use super::modal::DialogChrome;
 use super::win32::get_window_text;
 
@@ -28,6 +31,7 @@ pub const ID_LANG_COMBO: i32 = 106;
 pub const ID_UPDATE_CHECK: i32 = 107;
 pub const ID_HELP_BTN: i32 = 108;
 pub const ID_ROOT_HISTORY: i32 = 109;
+pub const ID_PRIV_BTN: i32 = 110;
 
 pub const ID_BK_REC: i32 = 201;
 pub const ID_BK_ALL: i32 = 202;
@@ -41,6 +45,16 @@ pub const ID_BK_SUMMARY: i32 = 209;
 pub const ID_BK_RUN: i32 = 210;
 pub const ID_BK_SEARCH: i32 = 211;
 pub const ID_BK_DRY_RUN: i32 = 212;
+pub const ID_BK_SEARCH_CLR: i32 = 213;
+pub const ID_BK_FLT_ALL: i32 = 214;
+pub const ID_BK_FLT_FOUND: i32 = 215;
+pub const ID_BK_FLT_SELECTED: i32 = 216;
+pub const ID_BK_FLT_BROWSERS: i32 = 217;
+pub const ID_BK_FLT_DEV: i32 = 218;
+pub const ID_BK_FLT_SYSTEM: i32 = 219;
+pub const ID_BK_FLT_EXTRA: i32 = 220;
+pub const ID_BK_HIDE_MISSING: i32 = 221;
+pub const ID_BK_PROFILES: i32 = 222;
 
 pub const ID_RS_COMBO: i32 = 301;
 pub const ID_RS_REFRESH: i32 = 302;
@@ -55,6 +69,10 @@ pub const ID_RS_RUN: i32 = 310;
 pub const ID_RS_SEARCH: i32 = 311;
 pub const ID_RS_VERIFY: i32 = 312;
 pub const ID_RS_COMPARE: i32 = 313;
+pub const ID_RS_SEARCH_CLR: i32 = 314;
+pub const ID_RS_OPEN_SNAP: i32 = 315;
+pub const ID_RS_ENC_DEC: i32 = 316;
+pub const ID_RS_PRE_BACKUP: i32 = 317;
 
 pub const ID_ADV_MODE: i32 = 411;
 pub const ID_ADV_ENC_CHK: i32 = 412;
@@ -72,6 +90,7 @@ pub const ID_ADV_SCHED_DEL: i32 = 423;
 pub const ID_ADV_TOOLS_REF: i32 = 424;
 pub const ID_ADV_OPEN_LOG: i32 = 425;
 pub const ID_ADV_MIRROR_CHK: i32 = 426;
+pub const ID_ADV_SYNC_SEL: i32 = 427;
 
 pub const ID_PROGRESS: i32 = 401;
 pub const ID_STATUS: i32 = 402;
@@ -80,6 +99,7 @@ pub const ID_CANCEL: i32 = 404;
 pub const ID_LOG_COPY: i32 = 405;
 pub const ID_LOG_CLEAR: i32 = 406;
 pub const ID_LOG_SAVE: i32 = 407;
+pub const ID_LOG_TOGGLE: i32 = 408;
 
 pub const CTX_BK_TOGGLE: usize = 1001;
 pub const CTX_BK_EXPAND: usize = 1002;
@@ -117,7 +137,7 @@ pub struct VisibleRow {
 
 #[derive(Default)]
 pub struct Controls {
-    pub lbl_priv: HWND,
+    pub btn_priv: HWND,
     pub btn_help: HWND,
     pub btn_update: HWND,
     pub btn_theme: HWND,
@@ -138,6 +158,16 @@ pub struct Controls {
     pub btn_bk_rescan: HWND,
     pub btn_bk_expand: HWND,
     pub edit_bk_search: HWND,
+    pub btn_bk_search_clr: HWND,
+    pub btn_bk_flt_all: HWND,
+    pub btn_bk_flt_found: HWND,
+    pub btn_bk_flt_selected: HWND,
+    pub btn_bk_flt_browsers: HWND,
+    pub btn_bk_flt_dev: HWND,
+    pub btn_bk_flt_system: HWND,
+    pub btn_bk_flt_extra: HWND,
+    pub btn_bk_hide_missing: HWND,
+    pub btn_bk_profiles: HWND,
     pub btn_bk_appdata: HWND,
     pub btn_bk_custom: HWND,
     pub lv_backup: HWND,
@@ -148,7 +178,12 @@ pub struct Controls {
     pub lbl_rs_snap: HWND,
     pub combo_rs_snap: HWND,
     pub edit_rs_search: HWND,
+    pub btn_rs_search_clr: HWND,
     pub btn_rs_refresh: HWND,
+    pub lbl_rs_snap_meta: HWND,
+    pub btn_rs_open_snap: HWND,
+    pub btn_rs_enc_dec: HWND,
+    pub btn_rs_pre_backup: HWND,
     pub btn_rs_restorable: HWND,
     pub btn_rs_all: HWND,
     pub btn_rs_none: HWND,
@@ -183,6 +218,8 @@ pub struct Controls {
     pub btn_adv_sched_run: HWND,
     pub btn_adv_sched_del: HWND,
     pub lbl_adv_sched_stat: HWND,
+    pub lbl_adv_sync_info: HWND,
+    pub btn_adv_sync_sel: HWND,
     pub lbl_adv_hdr_tools: HWND,
     pub lbl_adv_tools: HWND,
     pub btn_adv_tools_ref: HWND,
@@ -191,6 +228,7 @@ pub struct Controls {
     pub progress: HWND,
     pub btn_cancel: HWND,
     pub lbl_status: HWND,
+    pub btn_log_toggle: HWND,
     pub btn_log_copy: HWND,
     pub btn_log_clear: HWND,
     pub btn_log_save: HWND,
@@ -210,6 +248,19 @@ impl Controls {
             self.btn_bk_custom,
             self.btn_bk_dry_run,
             self.btn_bk_run,
+        ]
+    }
+
+    pub fn bk_filter_controls(&self) -> [HWND; 8] {
+        [
+            self.btn_bk_flt_all,
+            self.btn_bk_flt_found,
+            self.btn_bk_flt_selected,
+            self.btn_bk_flt_browsers,
+            self.btn_bk_flt_dev,
+            self.btn_bk_flt_system,
+            self.btn_bk_flt_extra,
+            self.btn_bk_hide_missing,
         ]
     }
 
@@ -273,8 +324,9 @@ impl Controls {
         ]
     }
 
-    pub fn push_buttons(&self) -> [HWND; 26] {
+    pub fn push_buttons(&self) -> [HWND; 28] {
         [
+            self.btn_priv,
             self.btn_help,
             self.btn_update,
             self.btn_theme,
@@ -286,11 +338,13 @@ impl Controls {
             self.btn_bk_none,
             self.btn_bk_rescan,
             self.btn_bk_expand,
+            self.btn_bk_search_clr,
             self.btn_bk_appdata,
             self.btn_bk_custom,
             self.btn_bk_dry_run,
             self.btn_bk_run,
             self.btn_rs_refresh,
+            self.btn_rs_search_clr,
             self.btn_rs_restorable,
             self.btn_rs_all,
             self.btn_rs_none,
@@ -300,12 +354,13 @@ impl Controls {
             self.btn_rs_winget,
             self.btn_rs_run,
             self.btn_cancel,
-            self.btn_log_copy,
         ]
     }
 
-    pub fn extra_push_buttons(&self) -> [HWND; 10] {
+    pub fn extra_push_buttons(&self) -> [HWND; 12] {
         [
+            self.btn_log_toggle,
+            self.btn_log_copy,
             self.btn_log_clear,
             self.btn_log_save,
             self.btn_adv_set_pw,
@@ -318,6 +373,28 @@ impl Controls {
             self.btn_adv_tools_ref,
         ]
     }
+
+    pub fn phase3_buttons(&self) -> [HWND; 5] {
+        [
+            self.btn_bk_profiles,
+            self.btn_rs_open_snap,
+            self.btn_rs_enc_dec,
+            self.btn_rs_pre_backup,
+            self.btn_adv_sync_sel,
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum BackupFilter {
+    #[default]
+    All,
+    Found,
+    Selected,
+    Browsers,
+    Dev,
+    System,
+    Extra,
 }
 
 #[derive(Default)]
@@ -328,12 +405,18 @@ pub struct BackupData {
     pub expanded: HashSet<String>,
     pub tree: HashMap<String, Vec<TreeNode>>,
     pub rows: Vec<VisibleRow>,
+    pub filter: BackupFilter,
+    pub hide_missing: bool,
     pub appdata: Vec<AppDataChoice>,
     pub appdata_tree: HashMap<String, Vec<TreeNode>>,
     pub appdata_expanded: HashSet<String>,
     pub custom: Vec<CustomChoice>,
     pub custom_tree: HashMap<String, Vec<TreeNode>>,
     pub custom_expanded: HashSet<String>,
+    pub pending_builtin_ids: Option<Vec<String>>,
+    pub pending_appdata: Vec<SavedAppDataPref>,
+    pub pending_excluded_subkeys: HashMap<String, Vec<String>>,
+    pub profiles: Vec<BackupProfile>,
 }
 
 #[derive(Default)]
@@ -370,13 +453,24 @@ pub struct AppState {
     pub theme: Theme,
     pub lang: Lang,
     pub chk_imls: [HIMAGELIST; 2],
+    pub row_imls: [HIMAGELIST; 2],
     pub adv_cards: [RECT; 3],
+    pub main_input_frames: Vec<InputFrame>,
+    pub bk_input_frames: Vec<InputFrame>,
+    pub rs_input_frames: Vec<InputFrame>,
+    pub adv_input_frames: Vec<InputFrame>,
+    pub log_card_rect: RECT,
     pub orig_tab_proc: WNDPROC,
     pub orig_lv_procs: [WNDPROC; 2],
     pub hover_tab: Option<i32>,
+    pub hover_bk_row: Option<i32>,
+    pub hover_rs_row: Option<i32>,
+    pub cached_root_free: Option<u64>,
     pub dpi: u32,
     pub is_admin: bool,
     pub active_tab: i32,
+    pub log_drawer_open: bool,
+    pub has_unread_log_alert: bool,
     pub busy: bool,
     pub suppress_lv_events: bool,
     pub active_cancel: Option<CancelToken>,
@@ -422,6 +516,55 @@ impl AppState {
             if !root_txt.is_empty() {
                 push_recent_root(&mut self.recent_roots, &root_txt);
             }
+            let selected_builtin_ids = if !self.backup.probed.is_empty() {
+                Some(
+                    self.backup
+                        .probed
+                        .iter()
+                        .zip(self.backup.checked.iter().copied())
+                        .filter(|&(_, chk)| chk)
+                        .map(|(p, _)| p.item.id.clone())
+                        .collect(),
+                )
+            } else {
+                self.backup.pending_builtin_ids.clone()
+            };
+            let saved_appdata = if !self.backup.appdata.is_empty() {
+                self.backup
+                    .appdata
+                    .iter()
+                    .filter(|a| a.checked)
+                    .map(|a| SavedAppDataPref {
+                        scope_roaming: a.scope_roaming,
+                        folder: a.folder.clone(),
+                    })
+                    .collect()
+            } else {
+                self.backup.pending_appdata.clone()
+            };
+            let saved_custom_paths: Vec<String> = self
+                .backup
+                .custom
+                .iter()
+                .map(|c| c.path.to_string_lossy().to_string())
+                .collect();
+            let mut excluded_subkeys = self.backup.pending_excluded_subkeys.clone();
+            for (k, roots) in self
+                .backup
+                .tree
+                .iter()
+                .chain(self.backup.appdata_tree.iter())
+                .chain(self.backup.custom_tree.iter())
+            {
+                let mut unchecked = Vec::new();
+                collect_unchecked_keys(roots, &mut unchecked);
+                if unchecked.is_empty() {
+                    excluded_subkeys.remove(k);
+                } else {
+                    excluded_subkeys.insert(k.clone(), unchecked);
+                }
+            }
+
             let prefs = UiPrefs {
                 language: self.lang.code().to_string(),
                 dark_theme: self.theme.dark,
@@ -444,6 +587,13 @@ impl AppState {
                 incremental: self.adv.incremental,
                 mirror: self.adv.mirror,
                 encrypt_enabled: self.adv.encrypt_enabled,
+                log_drawer_open: self.log_drawer_open,
+                hide_missing: self.backup.hide_missing,
+                selected_builtin_ids,
+                saved_appdata,
+                saved_custom_paths,
+                excluded_subkeys,
+                profiles: self.backup.profiles.clone(),
             };
             save_ui_prefs(&prefs);
         }
@@ -454,5 +604,15 @@ impl AppState {
             zeroize_string(pw);
         }
         self.adv.password = None;
+    }
+}
+
+fn collect_unchecked_keys(nodes: &[TreeNode], out: &mut Vec<String>) {
+    for n in nodes {
+        if !n.checked {
+            out.push(n.key.clone());
+        } else if !n.children.is_empty() {
+            collect_unchecked_keys(&n.children, out);
+        }
     }
 }

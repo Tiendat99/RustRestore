@@ -383,17 +383,17 @@ Rust Restore - Portable Windows C: Backup & Restore Tool
      switch among 8 UI languages (rust-restore-ui.json), or open "Help" (F1) for shortcuts.
 
 2. TAB 1 - BACKUP (Save from C:)
-   - Live-probes 32 built-in Windows C: targets across 9 categories:
+   - Live-probes 38 built-in Windows C: targets across 9 categories:
      * Apps (Installed Apps CSV/TXT + Winget/Scoop/Chocolatey JSON + Microsoft Store list)
-     * User Folders (Desktop, Documents, Downloads, Pictures)
-     * Browsers (Brave, Chrome, Edge, Coc Coc, Firefox bookmarks/extensions/settings)
+     * User Folders (Desktop, Documents, Downloads, Pictures, Videos, Music)
+     * Browsers (Brave, Chrome, Edge, Coc Coc, Vivaldi, Opera / Opera GX, Firefox, Zen bookmarks/extensions/settings)
      * Gaming (Steam config/userdata/library list & game saves)
      * System (Env vars + PATH, hosts file, Explorer/Theme/Startup registry, fonts, scheduled tasks, sys ref)
      * Network (WiFi profiles via native wlanapi/netsh & keys, adapter/IP/DNS reference)
-     * Dev (.ssh, .gitconfig, VS Code, Cursor, .gemini, Windows Terminal, PowerShell)
+     * Dev (.ssh, .gitconfig, VS Code, Cursor, .gemini, Home Dotfiles, Windows Terminal, PowerShell)
      * AppData & Licenses (Windhawk, UniGetUI, LocalSend, Sticky Notes, activation info)
-   - Toolbar & Search: use the live Search box (Ctrl+F), "Recommended", "All", "None", "Rescan C:",
-     "Expand / Collapse All", and "Preview..." (Dry Run) to preview estimated file counts & disk space.
+   - Toolbar & Search: use the live Search box (Ctrl+F), Filter Chips, "Hide Not Found", "Profiles v"
+     (5 presets + saved profiles + .rrprofile.json import/export), "Expand / Collapse All", and "Preview..." (Dry Run).
    - Tri-state checkboxes [-] show partially selected branches; click '>' or double-click any row
      to drill down up to 5 tree levels (including AppData and Custom Paths subtrees), or right-click
      for single-item backup or opening its folder on C:.
@@ -456,7 +456,11 @@ try {
         (Join-Path $RepoRoot "target\x86_64-pc-windows-gnu\release\rust-restore.exe"),
         (Join-Path $RepoRoot "target\release\rust-restore.exe")
     )
-    $BuiltExe = $ExeCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $BuiltExe = $ExeCandidates |
+        Where-Object { Test-Path $_ } |
+        ForEach-Object { Get-Item $_ } |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
     if (-not $BuiltExe) {
         throw "Built release binary not found in target\x86_64-pc-windows-gnu\release or target\release"
     }

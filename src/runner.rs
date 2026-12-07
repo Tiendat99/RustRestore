@@ -39,8 +39,8 @@ use crate::targets::{
 };
 use crate::win::{
     appdata_local, appdata_roaming, atomic_write, disk_free_bytes, find_running_processes,
-    has_choco, has_scoop, has_winget, read_text_no_bom, validate_manifest_subdir, AppPackage,
-    CancelToken,
+    has_choco, has_scoop, has_winget, read_text_no_bom, unique_temp_path, validate_manifest_subdir,
+    AppPackage, CancelToken,
 };
 
 pub const WM_APP_WORKER: u32 = WM_APP + 1;
@@ -80,6 +80,7 @@ pub enum WorkerEvent {
     SnapshotsReady {
         root: PathBuf,
         snaps: Vec<SnapshotInfo>,
+        free_bytes: Option<u64>,
     },
     AppDataReady {
         choices: Vec<AppDataChoice>,
@@ -97,6 +98,7 @@ pub struct AppDataChoice {
     pub folder: String,
     pub badge: String,
     pub checked: bool,
+    pub bytes: u64,
 }
 
 impl AppDataChoice {
@@ -115,6 +117,7 @@ pub struct CustomChoice {
     pub path: PathBuf,
     pub badge: String,
     pub checked: bool,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Default)]
@@ -190,6 +193,7 @@ pub fn scan_appdata_choices() -> Vec<AppDataChoice> {
                         folder: name,
                         badge: probe.format_badge(),
                         checked: false,
+                        bytes: probe.bytes,
                     });
                 }
             }
@@ -250,19 +254,14 @@ fn compute_selection_fingerprint(
     appdata: &[AppDataChoice],
     custom: &[CustomChoice],
     opts: &BackupOptions,
-) -> String {
+) -> Option<String> {
+    // Built-in items include registry, env vars, scheduled tasks, and package lists
+    // whose state cannot be safely fingerprinted by directory metadata alone.
+    if !builtin.is_empty() {
+        return None;
+    }
     let mut h = 0xcbf29ce484222325u64;
     fnv1a_step(&mut h, if opts.mirror { b"M1" } else { b"M0" });
-    for b in builtin {
-        fnv1a_step(&mut h, b.id.as_bytes());
-        if let Some(sub) = opts.builtin_subkeys.get(&b.id) {
-            let mut sorted: Vec<&String> = sub.iter().collect();
-            sorted.sort();
-            for s in sorted {
-                fnv1a_step(&mut h, s.as_bytes());
-            }
-        }
-    }
     for app in appdata {
         let k = app.label();
         fnv1a_step(&mut h, k.as_bytes());
@@ -272,6 +271,9 @@ fn compute_selection_fingerprint(
             appdata_local().join(&app.folder)
         };
         let pr = probe_path(&src, CACHE_DIR_EXCLUDES, 1000);
+        if pr.truncated {
+            return None;
+        }
         let mut latest = 0u64;
         dir_latest_mtime_secs(&src, 0, &mut latest);
         fnv1a_step(&mut h, &pr.files.to_le_bytes());
@@ -281,13 +283,16 @@ fn compute_selection_fingerprint(
     for cus in custom {
         fnv1a_step(&mut h, cus.path.to_string_lossy().as_bytes());
         let pr = probe_path(&cus.path, &[], 1500);
+        if pr.truncated {
+            return None;
+        }
         let mut latest = 0u64;
         dir_latest_mtime_secs(&cus.path, 0, &mut latest);
         fnv1a_step(&mut h, &pr.files.to_le_bytes());
         fnv1a_step(&mut h, &pr.bytes.to_le_bytes());
         fnv1a_step(&mut h, &latest.to_le_bytes());
     }
-    format!("{h:016x}")
+    Some(format!("{h:016x}"))
 }
 
 fn check_cancelled(cancel: Option<&CancelToken>, lang: Lang) -> Result<()> {
@@ -345,7 +350,13 @@ pub fn run_backup_sync(
             if let Ok(prev_m) = serde_json::from_str::<Manifest>(&prev_raw) {
                 verify_snapshot_archive(&rrbak, pw, cancel, |_, _| {})
                     .context("Failed to verify existing incremental archive before updating")?;
-                if prev_m.encrypted && prev_m.fingerprint.as_deref() == Some(curr_fp.as_str()) {
+                if prev_m.encrypted
+                    && prev_m
+                        .fingerprint
+                        .as_deref()
+                        .zip(curr_fp.as_deref())
+                        .is_some_and(|(prev_fp, new_fp)| prev_fp == new_fp)
+                {
                     let sz = fs::metadata(&rrbak).map(|m| m.len()).unwrap_or(0);
                     on_progress(total.max(1), total.max(1), tr(lang, K::ProgDone));
                     on_log("[OK] Source fingerprint unchanged — existing encrypted snapshot kept intact.");
@@ -700,10 +711,9 @@ pub fn run_backup_sync(
         encrypted: false,
         total_bytes: None,
         file_count: None,
-        fingerprint: Some(curr_fp),
+        fingerprint: curr_fp,
         items: manifest_items,
     };
-    save_manifest(backup_dir, &manifest)?;
     let _ = atomic_write(
         &backup_dir.join("BACKUP_SUMMARY.txt"),
         summary_lines.join("\r\n").as_bytes(),
@@ -731,10 +741,23 @@ pub fn run_backup_sync(
         )?;
         if staging_guard.is_some() {
             let staged_rrbak = work_dir.join(ENCRYPTED_ARCHIVE_FILE);
-            if rrbak.exists() {
-                fs::remove_file(&rrbak).context("remove prior snapshot.rrbak")?;
+            let prev_rrbak = backup_dir.join("snapshot.rrbak.prev");
+            let _ = fs::remove_file(&prev_rrbak);
+            let had_prev = if rrbak.exists() {
+                fs::rename(&rrbak, &prev_rrbak).context("stage prior snapshot.rrbak")?;
+                true
+            } else {
+                false
+            };
+            if let Err(e) = fs::rename(&staged_rrbak, &rrbak) {
+                if had_prev {
+                    let _ = fs::rename(&prev_rrbak, &rrbak);
+                }
+                return Err(e).context("promote updated snapshot.rrbak");
             }
-            fs::rename(&staged_rrbak, &rrbak).context("promote updated snapshot.rrbak")?;
+            if had_prev {
+                let _ = fs::remove_file(&prev_rrbak);
+            }
             drop(staging_guard.take());
         }
         manifest.encrypted = true;
@@ -896,14 +919,8 @@ pub fn spawn_restore_worker(
             let _ = tx.send(WorkerEvent::Log(tr(lang, K::LogDecrypting).into()));
             post();
 
-            let temp_dir = env::temp_dir().join(format!(
-                "rust_restore_dec_{}_{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0)
-            ));
+            let temp_dir = unique_temp_path("rust_restore_dec");
+            _temp_guard = Some(TempDirGuard(temp_dir.clone()));
             let dec_res = decrypt_snapshot_archive_filtered(
                 &rrbak_path,
                 &temp_dir,
@@ -931,11 +948,9 @@ pub fn spawn_restore_worker(
                         &format_bytes(st.raw_bytes),
                     )));
                     post();
-                    _temp_guard = Some(TempDirGuard(temp_dir.clone()));
                     temp_dir
                 }
                 Err(_) if cancel.as_ref().is_some_and(CancelToken::is_cancelled) => {
-                    let _ = fs::remove_dir_all(&temp_dir);
                     let _ = tx.send(WorkerEvent::Finished {
                         was_backup: false,
                         title: tr(lang, K::TitleCancelled).into(),
@@ -945,7 +960,6 @@ pub fn spawn_restore_worker(
                     return;
                 }
                 Err(e) => {
-                    let _ = fs::remove_dir_all(&temp_dir);
                     let err_str = format!("{:#}", e);
                     let _ = tx.send(WorkerEvent::Log(fmt_log_decrypt_failed(lang, &err_str)));
                     let _ = tx.send(WorkerEvent::Finished {
@@ -1172,7 +1186,11 @@ pub fn running_restore_processes(entries: &[ManifestEntry]) -> Vec<String> {
             "chrome" => Some("chrome.exe"),
             "edge" => Some("msedge.exe"),
             "brave" => Some("brave.exe"),
+            "coccoc" => Some("browser.exe"),
             "firefox" => Some("firefox.exe"),
+            "opera" => Some("opera.exe"),
+            "vivaldi" => Some("vivaldi.exe"),
+            "zen" => Some("zen.exe"),
             "steam" => Some("steam.exe"),
             "vscode" => Some("Code.exe"),
             "cursor" => Some("Cursor.exe"),
@@ -1199,7 +1217,12 @@ pub fn spawn_backup_scan_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>, lang: 
 pub fn spawn_snapshots_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>, root: PathBuf) {
     thread::spawn(move || {
         let snaps = discover_snapshots(&root);
-        let _ = tx.send(WorkerEvent::SnapshotsReady { root, snaps });
+        let free_bytes = disk_free_bytes(&root);
+        let _ = tx.send(WorkerEvent::SnapshotsReady {
+            root,
+            snaps,
+            free_bytes,
+        });
         post_worker_wakeup(hwnd_raw);
     });
 }
@@ -1257,7 +1280,7 @@ pub fn estimate_backup_dry_run(
                 exclude_caches: true,
                 ..
             } | ItemStrategy::ChromiumBrowser { .. }
-                | ItemStrategy::FirefoxBrowser
+                | ItemStrategy::GeckoBrowser { .. }
                 | ItemStrategy::SteamConfig
                 | ItemStrategy::CodeEditor { .. }
         ) {
@@ -1282,10 +1305,9 @@ pub fn estimate_backup_dry_run(
                     item_bytes += pr.bytes;
                 }
             }
-            ItemStrategy::FirefoxBrowser => {
-                let p = appdata_roaming().join("Mozilla").join("Firefox");
-                if p.exists() {
-                    let pr = probe_path(&p, excl, PROBE_CAP);
+            ItemStrategy::GeckoBrowser { root_dir, .. } => {
+                if root_dir.exists() {
+                    let pr = probe_path(root_dir, excl, PROBE_CAP);
                     item_files += pr.files;
                     item_bytes += pr.bytes;
                 }
@@ -1733,12 +1755,14 @@ mod tests {
             folder: "Code".into(),
             badge: "1 files, 10 B".into(),
             checked: false,
+            bytes: 10,
         };
         let local = AppDataChoice {
             scope_roaming: false,
             folder: "UniGetUI".into(),
             badge: "2 files, 20 B".into(),
             checked: true,
+            bytes: 20,
         };
         assert_eq!(roaming.label(), r"Roaming\Code");
         assert_eq!(local.label(), r"Local\UniGetUI");
@@ -1762,6 +1786,7 @@ mod tests {
             suggested_on: true,
             found: true,
             badge_tone: CellTone::Green,
+            est_bytes: 0,
         };
 
         let probed = vec![mk_probed("one"), mk_probed("two")];
@@ -1771,12 +1796,14 @@ mod tests {
                 folder: "Keep".into(),
                 badge: "1 files, 1 B".into(),
                 checked: true,
+                bytes: 1,
             },
             AppDataChoice {
                 scope_roaming: false,
                 folder: "Skip".into(),
                 badge: "1 files, 1 B".into(),
                 checked: false,
+                bytes: 1,
             },
         ];
         let custom = vec![
@@ -1784,11 +1811,13 @@ mod tests {
                 path: PathBuf::from(r"D:\Skip"),
                 badge: "1 files, 1 B".into(),
                 checked: false,
+                bytes: 1,
             },
             CustomChoice {
                 path: PathBuf::from(r"D:\Keep"),
                 badge: "1 files, 1 B".into(),
                 checked: true,
+                bytes: 1,
             },
         ];
 
@@ -1861,6 +1890,7 @@ mod tests {
                 path: src_dir.clone(),
                 badge: "2 files".into(),
                 checked: true,
+                bytes: 0,
             }],
         };
         let opts = BackupOptions {
@@ -1936,11 +1966,13 @@ mod tests {
                     path: src_a.clone(),
                     badge: String::new(),
                     checked: true,
+                    bytes: 0,
                 },
                 CustomChoice {
                     path: src_b.clone(),
                     badge: String::new(),
                     checked: true,
+                    bytes: 0,
                 },
             ],
         };
@@ -2006,6 +2038,7 @@ mod tests {
                 path: src.clone(),
                 badge: String::new(),
                 checked: true,
+                bytes: 0,
             }],
         };
         let opts = BackupOptions {
@@ -2077,6 +2110,7 @@ mod tests {
                 path: src,
                 badge: String::new(),
                 checked: true,
+                bytes: 0,
             }],
         };
         let opts_c = BackupOptions {
@@ -2108,18 +2142,21 @@ mod tests {
                 folder: "Alpha".into(),
                 badge: "1 KB".into(),
                 checked: true,
+                bytes: 1024,
             },
             AppDataChoice {
                 scope_roaming: false,
                 folder: "Beta".into(),
                 badge: "2 KB".into(),
                 checked: false,
+                bytes: 2048,
             },
         ];
         let custom = vec![CustomChoice {
             path: PathBuf::from(r"C:\MyDocs"),
             badge: "3 KB".into(),
             checked: true,
+            bytes: 3072,
         }];
         let sel = collect_backup_selection(&items, &checked, &appdata, &custom);
         assert_eq!(sel.builtin.len(), 1);
@@ -2197,6 +2234,7 @@ mod tests {
                 path: src.clone(),
                 badge: String::new(),
                 checked: true,
+                bytes: 0,
             }],
         };
         let mut custom_subkeys = HashMap::new();
@@ -2250,5 +2288,12 @@ mod tests {
         assert_eq!(picked[0].id, "b");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fingerprint_disabled_for_builtin_selections() {
+        let builtins = build_builtin_items();
+        let fp = compute_selection_fingerprint(&builtins[..1], &[], &[], &BackupOptions::default());
+        assert!(fp.is_none());
     }
 }

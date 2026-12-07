@@ -4,7 +4,24 @@ All notable changes to **Rust Restore** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.1.0] - 2026-12-07
+
+### Added
+- **Fluent UI Redesign & Theme Engine (`src/theme.rs`, `src/ui/controls.rs`, `src/ui/fluent_dlg.rs`)**: Windows 11 Slate/Zinc dark & light palettes with Fluent Blue accents, double-buffered Top Segmented Pill tab bar, custom-drawn rounded inputs/comboboxes/progress bars/toggles, 32-bit DIB checkboxes (`CreateDIBSection`), atomic `BeginDeferWindowPos` layout, clickable UAC Admin elevation badge, collapsible Activity Log drawer (`Ctrl+J`), and native Fluent modal dialogs (`RustRestoreFluentDlgClass`) replacing OS `MessageBoxW`.
+- **High-Comfort Tree Grid & Ergonomic Workflows**: 30px comfort rows with hover highlighting and capsule Category/Status pills, quick **Filter Chips** + **Hide Not Found** toggle, live estimated backup size + destination free space summary, multi-select modal checklist with **Remove** and live selection summary, and smart **Drag & Drop** (drop onto Backup list to add custom targets).
+- **Backup Profiles, Persistence & 6 New Targets (`src/ui/profiles.rs`, `src/targets/catalog.rs`)**: 5 built-in presets, saved user profiles, `.rrprofile.json` import/export, `UiPrefs` v2 selection/AppData/custom/exclusion persistence, and 6 new targets (`videos`, `music`, `opera`, `vivaldi`, `zen`, `dotfiles` — 38 built-in targets total, localized across all 8 languages).
+- **Restore & Advanced Power Tools**: Snapshot metadata info strip with inline **Open Folder**, **Encrypt/Unlock**, and **Safety Backup** actions, pre-restore running process warning with optional auto-close (`terminate_processes`), **Browse...** folder button when editing custom target paths, Package Reinstall Picker source filter chips (`All` / `Winget` / `Scoop` / `Choco`) + local install detection, encrypted Level-1 manifest tree preview, and **Sync from Backup Tab** live summary in Advanced tab.
+
+### Security
+- **Updater Hardening (`src/updater.rs`)**: Validated release `asset.name` via `validate_single_segment_name` before staging, disabled WinHTTP auto-redirects (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`) with fail-closed `is_allowed_github_url` verification on redirect `Location` headers, restricted allowed hosts to GitHub release endpoints on port `443`, verified PE headers without buffering full binaries into RAM (`checked_add(4)`), switched update helper invocation to explicit `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` with `-LiteralPath` and unique `%TEMP%\rr_update_*.log` files, and enforced `create_new` directory writability probes.
+- **Command & Restore Path Validation (`src/win.rs`, `src/targets/`, `src/discovery.rs`)**: Added `validate_safe_cli_id` before `cmd /c` execution for VS Code/Cursor extensions and Scoop/Chocolatey package installs, and `validate_custom_restore_path` to reject UNC/device paths, relative traversal, drive roots, Windows reserved device names, and `%SystemRoot%` / `\Windows` targets on `CustomPath` restore or manifest target edits.
+- **Secret Zeroization (`src/schedule.rs`, `src/crypto.rs`, `src/ui/actions.rs`)**: Zeroized cloned scheduled-backup passphrases and temporary compression/decryption buffers on error paths, and ensured `UpdateReadyToRestart` calls `persist_ui_prefs()` and `wipe_secrets()` before closing.
+
+### Fixed
+- **Incremental Encrypted Backup & Manifest Atomicity (`src/runner.rs`)**: Disabled the fingerprint skip fast-path when built-in items are selected or directory probes truncate, deferred writing `backup_manifest.json` until encryption succeeds, and staged `snapshot.rrbak.prev` with rollback protection when promoting updated encrypted incremental archives.
+- **CLI Temp Directory Collision & Leak (`src/cli.rs`, `src/runner.rs`)**: Switched decryption staging directories to `unique_temp_path` (`pid` + nanoseconds + atomic counter) and armed cleanup guards before decryption, resolving parallel test flakiness and leaks on failed decryptions (expanded automated suite to 160 tests).
+- **Mirror Pruning, Long Paths & Schedule Encryption (`src/fs_ops.rs`, `src/win.rs`, `src/ui/actions.rs`)**: Disabled per-directory mirror pruning when source enumeration/stat fails, applied `to_long_path` (normalizing `/` to `\`) in `probe_dir_inner`, `dir_size`, `dir_size_and_count`, and mirror pruning, prompted for an encryption password when saving/running an encrypted schedule without an active password, and fixed 32-bit chunk bounds in `src/crypto.rs`.
+- **Win32 Resource & Build Script Hygiene (`src/win.rs`, `src/theme.rs`, `src/ui/win32.rs`, `scripts/build-portable.ps1`)**: Added RAII `ComInitGuard` (`CoUninitialize`) and `WlanLib` `FreeLibrary` guards, guarded `reg_enum_string_values` against `ERROR_MORE_DATA` loops, freed `GlobalAlloc` handles on clipboard errors, removed dead checkbox brush allocations, and selected the newest built executable by timestamp in `build-portable.ps1`.
 
 ## [3.0.0] - 2026-12-03
 

@@ -4,7 +4,7 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::{
-    BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    GlobalFree, BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateFontW, GetDC, GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect, MonitorFromWindow,
@@ -17,7 +17,8 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Controls::{
     EM_SETMARGINS, LVCFMT_LEFT, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVHITTESTINFO,
@@ -30,14 +31,17 @@ use windows_sys::Win32::UI::Controls::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
-use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, GetPropW, GetWindowTextLengthW,
-    GetWindowTextW, LoadImageW, MessageBoxW, MoveWindow, RemovePropW, SendMessageW, SetPropW,
-    SetWindowLongPtrW, SetWindowTextW, CB_ADDSTRING, CB_RESETCONTENT, CB_SETCURSEL, EC_LEFTMARGIN,
-    EC_RIGHTMARGIN, GWLP_WNDPROC, HICON, HMENU, IDYES, IMAGE_ICON, MB_ICONQUESTION, MB_OK,
-    MB_YESNO, WM_MOUSEMOVE, WM_NCDESTROY, WM_SETFONT, WM_SETREDRAW, WNDPROC, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_VISIBLE,
+    BeginDeferWindowPos, CallWindowProcW, CreateWindowExW, DefWindowProcW, DeferWindowPos,
+    EndDeferWindowPos, GetPropW, GetWindowTextLengthW, GetWindowTextW, LoadImageW, MoveWindow,
+    RemovePropW, SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowTextW, CB_ADDSTRING,
+    CB_RESETCONTENT, CB_SETCURSEL, EC_LEFTMARGIN, EC_RIGHTMARGIN, GWLP_WNDPROC, HDWP, HICON, HMENU,
+    IMAGE_ICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, WM_MOUSEMOVE, WM_NCDESTROY,
+    WM_SETFONT, WM_SETREDRAW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_CONTROLPARENT, WS_VISIBLE,
 };
 
 use crate::win::{from_wide_buf, to_wide};
@@ -50,7 +54,77 @@ pub const EM_SETLIMITTEXT: u32 = 0x00C5;
 pub const DM_GETDEFID: u32 = 0x0400;
 pub const DC_HASDEFID: LRESULT = 0x534B;
 pub const WM_DPICHANGED_MSG: u32 = 0x02E0;
+pub const TCM_SETITEMSIZE: u32 = 4905;
+pub const TCM_SETPADDING: u32 = 4907;
 const CF_UNICODETEXT_FMT: u32 = 13;
+
+/// Batched atomic control repositioning via `BeginDeferWindowPos` / `EndDeferWindowPos` (zero resize flicker).
+pub struct DeferLayout {
+    hdwp: HDWP,
+}
+
+impl DeferLayout {
+    pub unsafe fn new(capacity: i32) -> Self {
+        // SAFETY: Allocates a Win32 deferred window position handle on the GUI thread.
+        let hdwp = unsafe { BeginDeferWindowPos(capacity.max(1)) };
+        Self { hdwp }
+    }
+
+    pub unsafe fn place(&mut self, hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+        if hwnd.is_null() {
+            return;
+        }
+        // SAFETY: `hwnd` is a live child window; falls back to `MoveWindow` if `hdwp` is null.
+        unsafe {
+            if !self.hdwp.is_null() {
+                self.hdwp = DeferWindowPos(
+                    self.hdwp,
+                    hwnd,
+                    std::ptr::null_mut(),
+                    x,
+                    y,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if self.hdwp.is_null() {
+                MoveWindow(hwnd, x, y, w, h, 1);
+            }
+        }
+    }
+
+    pub unsafe fn commit(mut self) {
+        // SAFETY: Commits all deferred moves atomically once.
+        unsafe {
+            if !self.hdwp.is_null() {
+                EndDeferWindowPos(self.hdwp);
+                self.hdwp = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+/// Relaunch the current executable elevated via Windows UAC (`runas`). Returns true if ShellExecute succeeded.
+pub fn relaunch_as_admin() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let verb = to_wide("runas");
+    let file = to_wide(&exe.to_string_lossy());
+    // SAFETY: Standard UAC elevation launch of current binary with `SW_SHOWNORMAL`.
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize
+    };
+    res > 32
+}
 
 pub fn clamp_rect_to_work_area(desired_w: i32, desired_h: i32, work: RECT) -> (i32, i32) {
     let work_w = (work.right - work.left).max(480);
@@ -149,6 +223,11 @@ pub unsafe fn measure_text_width(hwnd: HWND, font: HFONT, text: &str) -> i32 {
         ReleaseDC(hwnd, hdc);
         sz.cx
     }
+}
+
+pub unsafe fn make_font_named(name: &str, pt: i32, weight: u32, dpi: u32) -> HFONT {
+    // SAFETY: Delegates to `make_font` with valid font family name.
+    unsafe { make_font(name, pt, weight, dpi) }
 }
 
 pub unsafe fn make_font(name: &str, pt: i32, weight: u32, dpi: u32) -> HFONT {
@@ -256,30 +335,16 @@ pub unsafe fn set_edit_margins(ed: HWND, dpi: u32) {
     }
 }
 
-pub unsafe fn place_row(items: &[(HWND, i32)], mut x: i32, y: i32, h: i32, gap: i32) {
-    // SAFETY: Repositions child handles owned by this UI thread.
+pub unsafe fn show_msg(chrome: super::modal::DialogChrome, title: &str, text: &str, flags: u32) {
+    // SAFETY: Caller passes valid `DialogChrome` on GUI thread.
     unsafe {
-        for &(ctl, w) in items {
-            MoveWindow(ctl, x, y, w, h, 1);
-            x += w + gap;
-        }
+        super::fluent_dlg::show_fluent_msg(chrome, title, text, flags);
     }
 }
 
-pub unsafe fn show_msg(hwnd: HWND, title: &str, text: &str, flags: u32) {
-    let t = to_wide(title);
-    let m = to_wide(text);
-    // SAFETY: Both `m` and `t` are NUL-terminated UTF-16 buffers valid across `MessageBoxW`.
-    unsafe {
-        MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_OK | flags);
-    }
-}
-
-pub unsafe fn ask_yes_no(hwnd: HWND, title: &str, text: &str) -> bool {
-    let t = to_wide(title);
-    let m = to_wide(text);
-    // SAFETY: Both `m` and `t` are NUL-terminated UTF-16 buffers valid across `MessageBoxW`.
-    unsafe { MessageBoxW(hwnd, m.as_ptr(), t.as_ptr(), MB_YESNO | MB_ICONQUESTION) == IDYES }
+pub unsafe fn ask_yes_no(chrome: super::modal::DialogChrome, title: &str, text: &str) -> bool {
+    // SAFETY: Caller passes valid `DialogChrome` on GUI thread.
+    unsafe { super::fluent_dlg::ask_fluent_yes_no(chrome, title, text) }
 }
 
 pub unsafe fn init_listview_columns(lv: HWND, cols: &[(&str, i32)], dpi: u32) {
@@ -605,12 +670,16 @@ pub unsafe fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
         }
         let ptr = GlobalLock(hmem) as *mut u16;
         if ptr.is_null() {
+            let _ = GlobalFree(hmem);
             CloseClipboard();
             return false;
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
         GlobalUnlock(hmem);
         let ok = !SetClipboardData(CF_UNICODETEXT_FMT, hmem).is_null();
+        if !ok {
+            let _ = GlobalFree(hmem);
+        }
         CloseClipboard();
         ok
     }
@@ -653,6 +722,72 @@ pub unsafe fn save_text_file_dialog(
     None
 }
 
+/// Show native Save File dialog for `.rrprofile.json` exports.
+pub unsafe fn save_json_file_dialog(
+    owner: HWND,
+    title: &str,
+    filter_label: &str,
+    default_name: &str,
+) -> Option<PathBuf> {
+    let title_w = to_wide(title);
+    let filter_str = format!("{filter_label}\0*.rrprofile.json;*.json\0All Files (*.*)\0*.*\0");
+    let mut filter_w = to_wide(&filter_str);
+    let mut file_buf = vec![0u16; 1024];
+    for (i, ch) in default_name.encode_utf16().take(1020).enumerate() {
+        file_buf[i] = ch;
+    }
+    let def_ext = to_wide("rrprofile.json");
+    // SAFETY: Standard Win32 `OPENFILENAMEW` save dialog owned by `owner`.
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter_w.as_mut_ptr();
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrTitle = title_w.as_ptr();
+        ofn.lpstrDefExt = def_ext.as_ptr();
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if GetSaveFileNameW(&mut ofn) != 0 {
+            let p = from_wide_buf(&file_buf);
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
+/// Show native Open File dialog filtered to `.rrprofile.json` profiles.
+pub unsafe fn open_profile_file_dialog(
+    owner: HWND,
+    title: &str,
+    filter_label: &str,
+) -> Option<PathBuf> {
+    let title_w = to_wide(title);
+    let filter_str = format!("{filter_label}\0*.rrprofile.json;*.json\0All Files (*.*)\0*.*\0");
+    let mut filter_w = to_wide(&filter_str);
+    let mut file_buf = [0u16; 1024];
+    // SAFETY: Standard Win32 `OPENFILENAMEW` open dialog owned by `owner`.
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter_w.as_mut_ptr();
+        ofn.lpstrFile = file_buf.as_mut_ptr();
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrTitle = title_w.as_ptr();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if GetOpenFileNameW(&mut ofn) != 0 {
+            let p = from_wide_buf(&file_buf);
+            if !p.is_empty() {
+                return Some(PathBuf::from(p));
+            }
+        }
+    }
+    None
+}
+
 pub unsafe fn enable_drag_drop(hwnd: HWND, enable: bool) {
     // SAFETY: Registers/unregisters shell `WM_DROPFILES` acceptance on live top-level window `hwnd`.
     unsafe {
@@ -660,23 +795,48 @@ pub unsafe fn enable_drag_drop(hwnd: HWND, enable: bool) {
     }
 }
 
-pub unsafe fn extract_drop_first_dir(hdrop: HDROP) -> Option<PathBuf> {
+pub unsafe fn extract_drop_paths(hdrop: HDROP) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
     let mut buf = [0u16; 1024];
-    // SAFETY: Queries path 0 from shell `HDROP` and frees `hdrop` cleanly via `DragFinish`.
-    let path = unsafe {
+    // SAFETY: Queries all paths from shell `HDROP` and frees `hdrop` cleanly via `DragFinish`.
+    unsafe {
         let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, std::ptr::null_mut(), 0);
-        let out = if count > 0 && DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) > 0 {
-            Some(PathBuf::from(from_wide_buf(&buf)))
-        } else {
-            None
-        };
+        for i in 0..count {
+            if DragQueryFileW(hdrop, i, buf.as_mut_ptr(), buf.len() as u32) > 0 {
+                paths.push(PathBuf::from(from_wide_buf(&buf)));
+            }
+        }
         DragFinish(hdrop);
-        out
-    }?;
-    if path.is_dir() {
-        Some(path)
-    } else {
-        path.parent().map(|p| p.to_path_buf())
+    }
+    paths
+}
+
+pub unsafe fn lv_hittest_client_row(lv: HWND, x: i32, y: i32) -> Option<i32> {
+    if lv.is_null() {
+        return None;
+    }
+    let mut hti: LVHITTESTINFO = LVHITTESTINFO {
+        pt: POINT { x, y },
+        flags: 0,
+        iItem: -1,
+        iSubItem: 0,
+        iGroup: 0,
+    };
+    // SAFETY: Caller provides a live `SysListView32` handle.
+    unsafe {
+        SendMessageW(lv, LVM_HITTEST, 0, &mut hti as *mut _ as LPARAM);
+    }
+    (hti.iItem >= 0).then_some(hti.iItem)
+}
+
+pub unsafe fn track_mouse_leave(hwnd: HWND) {
+    // SAFETY: Registers a one-shot `WM_MOUSELEAVE` notification on live `hwnd`.
+    unsafe {
+        let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+        tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+        tme.dwFlags = TME_LEAVE;
+        tme.hwndTrack = hwnd;
+        TrackMouseEvent(&mut tme);
     }
 }
 

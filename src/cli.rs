@@ -31,7 +31,7 @@ use crate::targets::{
     EntryKind, ManifestEntry, OutcomeStatus,
 };
 use crate::updater::CURRENT_VERSION;
-use crate::win::{local_timestamps, validate_manifest_subdir};
+use crate::win::{local_timestamps, unique_temp_path, validate_manifest_subdir};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasswordSource {
@@ -713,6 +713,7 @@ fn build_cli_selection(
             path: p.clone(),
             badge: String::new(),
             checked: true,
+            bytes: 0,
         });
     }
     let selection = BackupSelection {
@@ -865,14 +866,8 @@ fn run_restore_cli(args: CliRestoreArgs) -> Result<String> {
             .filter_map(|e| validate_manifest_subdir(&e.subdir).ok())
             .map(|p| p.to_string_lossy().to_string())
             .collect();
-        let temp_dir = env::temp_dir().join(format!(
-            "rust_restore_cli_dec_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
+        let temp_dir = unique_temp_path("rust_restore_cli_dec");
+        let _temp_guard_inner = TempDirCleanup(temp_dir.clone());
         let dec_res = decrypt_snapshot_archive_filtered(
             &rrbak_path,
             &temp_dir,
@@ -883,7 +878,7 @@ fn run_restore_cli(args: CliRestoreArgs) -> Result<String> {
         );
         zeroize_string(&mut pw);
         let _stats = dec_res?;
-        _temp_guard = Some(TempDirCleanup(temp_dir.clone()));
+        _temp_guard = Some(_temp_guard_inner);
         temp_dir
     } else {
         _temp_guard = None;
@@ -1025,14 +1020,7 @@ mod tests {
     }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!(
-            "rr_cli_test_{tag}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let dir = unique_temp_path(&format!("rr_cli_test_{tag}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
         dir

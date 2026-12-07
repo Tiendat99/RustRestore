@@ -31,18 +31,18 @@ cargo test --locked
 2. **Respect modular boundaries**:
    - `src/main.rs`: Crate entrypoint (`#![deny(unsafe_op_in_unsafe_fn)]`), safe parent-console attach, and CLI/GUI dispatch.
    - `src/cli.rs`: Headless CLI parsing and execution (`--list-snapshots`, `--verify`, `--dry-run`, `--backup`, `--restore`, `--auto-backup`).
-   - `src/ui/`: Main window state, DPI-aware layout, tree rendering, modal dialogs, actions, and Win32 helpers (`mod.rs`, `state.rs`, `layout.rs`, `tree.rs`, `actions.rs`, `modal.rs`, `win32.rs`).
+   - `src/ui/`: Main window state, Fluent controls/dialogs, backup profiles, DPI-aware layout, tree rendering, actions, and Win32 helpers (`mod.rs`, `controls.rs`, `fluent_dlg.rs`, `profiles.rs`, `state.rs`, `layout.rs`, `tree.rs`, `actions.rs`, `modal.rs`, `win32.rs`).
    - `src/theme.rs` & `src/i18n/`: Dark/Light palettes, owner-draw helpers, and 8-language localization (`mod.rs`, `prefs.rs`, `keys.rs`, `translations.rs`, `items.rs`, `formatters.rs`).
-   - `src/updater.rs`: Manual GitHub Releases version check, fail-closed SHA-256 verification, post-redirect host check, and portable self-update staging.
+   - `src/updater.rs`: Manual GitHub Releases version check, fail-closed SHA-256 verification, pre/post-redirect host & port check, and portable self-update staging.
    - `src/discovery.rs`: Backup root resolution, bounded snapshot discovery, comparison, and retention pruning.
    - `src/runner.rs` & `src/schedule.rs`: Background parallel workers, cancellation, transactional backup/restore, and Windows Task Scheduler automation.
-   - `src/targets/`: 32 built-in target definitions, probing, dynamic trees, and backup/restore strategies (`mod.rs`, `catalog.rs`, `tree.rs`, `browsers.rs`, `dev.rs`, `packages.rs`, `system.rs`, `common.rs`, `tests.rs`).
+   - `src/targets/`: 38 built-in target definitions, probing, dynamic trees, and backup/restore strategies (`mod.rs`, `catalog.rs`, `tree.rs`, `browsers.rs`, `dev.rs`, `packages.rs`, `system.rs`, `common.rs`, `tests.rs`).
    - `src/cng.rs` & `src/crypto.rs`: Windows CNG/DPAPI/SHA-256/`SecretString` zeroization and `MSZIP` + `PBKDF2` (600k) / `AES-256-GCM` archive crypto.
    - `src/fs_ops.rs` & `src/win.rs`: Reparse-point-safe filesystem operations, long-path (`\\?\`) helpers, Win32 APIs (`OpenProcessToken`, `SHGetKnownFolderPath`, `RegGetValueW`, `CreateToolhelp32Snapshot`, dynamic `wlanapi.dll`), `atomic_write`, `ps_quote`, and `hidden_cmd`.
    - `build.rs`: Procedural icon generation, `PerMonitorV2` + `longPathAware` application manifest, `VS_VERSION_INFO`, and COFF `.rsrc` construction.
 3. **Safety, security & command hygiene**:
    - Annotate every `unsafe` block with a `// SAFETY:` comment explaining the invariant (`#![deny(unsafe_op_in_unsafe_fn)]` is enforced crate-wide).
-   - Always check `is_reparse_point` before traversing directories or copying files, and validate relative paths (`validate_safe_rel_path` / `validate_manifest_subdir`) against traversal and Windows reserved names.
+   - Always check `is_reparse_point` before traversing directories or copying files, and validate relative/custom paths (`validate_safe_rel_path`, `validate_manifest_subdir`, `validate_custom_restore_path`) and CLI package/extension IDs (`validate_safe_cli_id`) against traversal, injection, and Windows reserved names.
    - Use `SecretString` / `zeroize_bytes` for passphrases, `win::atomic_write` for manifests/configs, `win::ps_quote` for PowerShell arguments, and `win::hidden_cmd` for child processes so the GUI never flashes console windows.
 4. **Tests**: Add unit/integration tests (see `src/e2e_tests.rs` and module `tests` submodules) for new parsing, discovery, crypto, UI/i18n parity, or filesystem behaviors, and update [`CHANGELOG.md`](CHANGELOG.md) when adding user-facing features or fixes.
 

@@ -3,7 +3,6 @@ pub enum K {
     // Window & Top Bar
     MainWindowTitle,
     PrivAdmin,
-    PrivStd,
     ThemeDark,
     ThemeLight,
     BackupFolderLabel,
@@ -350,4 +349,45 @@ pub enum K {
     MsgNeedTwoSnapshots,
     HelpAboutBody,
     NoRecentRoots,
+
+    // Fluent UI & Controls (v3.1)
+    BtnYes,
+    BtnNo,
+    BtnRunAsAdmin,
+    TitleRunAsAdmin,
+    MsgRunAsAdminConfirm,
+    BtnLogShow,
+    BtnLogHide,
+
+    // Phase 2: Filters, Live Size & Multi-Select Modals
+    FilterAll,
+    FilterFound,
+    FilterSelected,
+    FilterBrowsers,
+    FilterDev,
+    FilterSystem,
+    FilterExtra,
+    BtnHideMissing,
+    BtnRemove,
+
+    // Phase 3: Profiles, Restore Power Tools & Sync
+    BtnProfiles,
+    PresetFullMigration,
+    PresetDeveloper,
+    PresetPersonalBrowsers,
+    PresetGamingMedia,
+    PresetLightweight,
+    MenuSaveProfile,
+    MenuExportProfile,
+    MenuImportProfile,
+    MenuDeleteSavedProfile,
+    TitleSaveProfile,
+    PromptProfileName,
+    FileFilterProfile,
+    BtnOpenFolder,
+    BtnPreBackup,
+    ChkCloseRunningApps,
+    DlgBrowse,
+    PkgInstalledTag,
+    BtnSyncFromBackup,
 }

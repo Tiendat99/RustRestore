@@ -183,7 +183,7 @@ fn probe_dir_inner(
     seen: &mut usize,
     probe: &mut QuickProbe,
 ) {
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries) = fs::read_dir(to_long_path(dir)) else {
         return;
     };
     for entry in entries.flatten() {
@@ -194,7 +194,7 @@ fn probe_dir_inner(
         *seen += 1;
 
         let p = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&p) else {
+        let Ok(meta) = fs::symlink_metadata(to_long_path(&p)) else {
             continue;
         };
         if is_reparse_point(&meta) {
@@ -706,6 +706,8 @@ fn copy_dir_inner(
             Ok(e) => e,
             Err(e) => {
                 stats.errors.push(format!("{}: {}", src.display(), e));
+                // Disable pruning for this directory if source enumeration is incomplete.
+                expected_lower = None;
                 continue;
             }
         };
@@ -728,6 +730,7 @@ fn copy_dir_inner(
             Ok(m) => m,
             Err(e) => {
                 stats.errors.push(format!("{}: {}", sp.display(), e));
+                expected_lower = None;
                 continue;
             }
         };
@@ -772,16 +775,17 @@ fn copy_dir_inner(
                     continue;
                 }
                 let dp = ent.path();
-                let Ok(meta) = fs::symlink_metadata(&dp) else {
+                let long_dp = to_long_path(&dp);
+                let Ok(meta) = fs::symlink_metadata(&long_dp) else {
                     continue;
                 };
                 if is_reparse_point(&meta) {
                     continue;
                 }
                 let ok = if meta.is_dir() {
-                    fs::remove_dir_all(&dp).is_ok()
+                    fs::remove_dir_all(&long_dp).is_ok()
                 } else {
-                    fs::remove_file(&dp).is_ok()
+                    fs::remove_file(&long_dp).is_ok()
                 };
                 if ok {
                     stats.pruned += 1;
@@ -793,7 +797,8 @@ fn copy_dir_inner(
 
 /// Full recursive directory byte size (skipping reparse points).
 pub fn dir_size(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let long = to_long_path(path);
+    let Ok(meta) = fs::symlink_metadata(&long) else {
         return 0;
     };
     if is_reparse_point(&meta) {
@@ -803,7 +808,7 @@ pub fn dir_size(path: &Path) -> u64 {
         return meta.len();
     }
     let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(path) {
+    if let Ok(entries) = fs::read_dir(&long) {
         for entry in entries.flatten() {
             total += dir_size(&entry.path());
         }
@@ -813,7 +818,8 @@ pub fn dir_size(path: &Path) -> u64 {
 
 /// Recursive directory size and file count (skipping reparse points).
 pub fn dir_size_and_count(path: &Path) -> (u64, usize) {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let long = to_long_path(path);
+    let Ok(meta) = fs::symlink_metadata(&long) else {
         return (0, 0);
     };
     if is_reparse_point(&meta) {
@@ -824,7 +830,7 @@ pub fn dir_size_and_count(path: &Path) -> (u64, usize) {
     }
     let mut total_bytes = 0u64;
     let mut total_files = 0usize;
-    if let Ok(entries) = fs::read_dir(path) {
+    if let Ok(entries) = fs::read_dir(&long) {
         for entry in entries.flatten() {
             let (b, f) = dir_size_and_count(&entry.path());
             total_bytes += b;

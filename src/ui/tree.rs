@@ -12,25 +12,58 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, MB_ICONINFORMATI
 
 use crate::discovery::{clean_root_input, SnapshotInfo};
 use crate::i18n::{
-    builtin_item_texts, fmt_appdata_btn, fmt_backup_summary, fmt_custom_btn, fmt_reinstall_btn,
-    fmt_restore_summary, fmt_scope_level, fmt_scope_partial, fmt_scope_partial_subitems,
-    fmt_scope_selected, fmt_scope_subitems, tr, Lang, K,
+    builtin_item_texts, fmt_adv_sync_summary, fmt_appdata_btn, fmt_backup_summary_with_size,
+    fmt_custom_btn, fmt_reinstall_btn, fmt_restore_summary, fmt_scope_level, fmt_scope_partial,
+    fmt_scope_partial_subitems, fmt_scope_selected, fmt_scope_subitems, fmt_snapshot_meta, tr,
+    Lang, K,
 };
 use crate::runner::{
     normalize_backup_target_root, spawn_backup_scan_worker, spawn_snapshots_worker,
 };
 use crate::targets::{
     expand_tree_node_children_lang, has_restore_subitems, probe_dir_tree_nodes_lang,
-    probe_item_children_lang, probe_restore_children_lang, ProbedItem, TreeNode,
+    probe_encrypted_manifest_preview_lang, probe_item_children_lang, probe_restore_children_lang,
+    ProbedItem, TreeNode,
 };
 use crate::theme::CellTone;
 use crate::win::{appdata_local, appdata_roaming, to_wide};
 
-use super::state::{AppState, RowKind, VisibleRow};
+use super::state::{AppState, BackupFilter, RowKind, VisibleRow};
 use super::win32::{
     get_window_text, lv_add_row, lv_select_row, lv_set_cell_text, lv_set_check_state,
     lv_set_checked, sc, set_enabled, set_window_text, show_msg, with_listview_redraw_paused,
 };
+
+pub fn apply_excluded_subkeys(nodes: &mut [TreeNode], excluded: &HashSet<String>) {
+    for n in nodes {
+        if excluded.contains(&n.key) {
+            set_subtree_checked(n, false);
+        } else if !n.children.is_empty() {
+            apply_excluded_subkeys(&mut n.children, excluded);
+        }
+    }
+}
+
+pub fn backup_item_matches_filter(
+    filter: BackupFilter,
+    hide_missing: bool,
+    found: bool,
+    checked: bool,
+    category: &str,
+) -> bool {
+    if hide_missing && !found {
+        return false;
+    }
+    match filter {
+        BackupFilter::All => true,
+        BackupFilter::Found => found,
+        BackupFilter::Selected => checked,
+        BackupFilter::Browsers => category == "Browsers",
+        BackupFilter::Dev => category == "Dev",
+        BackupFilter::System => category == "System" || category == "Network",
+        BackupFilter::Extra => !matches!(category, "Browsers" | "Dev" | "System" | "Network"),
+    }
+}
 
 pub fn format_parent_label(expandable: bool, expanded: bool, short_name: &str) -> String {
     let prefix = if !expandable {
@@ -467,12 +500,21 @@ impl AppState {
             .zip(self.backup.checked.iter().copied())
             .map(|(p, chk)| (p.item.id.clone(), chk))
             .collect();
+        let initial_saved = old_checks
+            .is_empty()
+            .then(|| self.backup.pending_builtin_ids.take())
+            .flatten();
         self.backup.checked = probed
             .iter()
             .map(|p| {
                 old_checks
                     .get(&p.item.id)
                     .copied()
+                    .or_else(|| {
+                        initial_saved
+                            .as_ref()
+                            .map(|ids| ids.iter().any(|id| id == &p.item.id))
+                    })
                     .unwrap_or(p.item.default_on)
             })
             .collect();
@@ -493,6 +535,7 @@ impl AppState {
         // SAFETY: Rebuilds Backup SysListView32 rows and status label on GUI thread.
         unsafe {
             self.rebuild_backup_tree();
+            self.update_advanced_buttons();
             if !self.busy {
                 set_window_text(self.ctrl.lbl_status, tr(self.lang, K::Ready));
             }
@@ -531,6 +574,16 @@ impl AppState {
                                 p.item.restore_note.clone(),
                             )
                         };
+                    let is_checked = self.backup.checked[item_idx];
+                    if !backup_item_matches_filter(
+                        self.backup.filter,
+                        self.backup.hide_missing,
+                        p.found,
+                        is_checked,
+                        &p.item.category,
+                    ) {
+                        continue;
+                    }
                     let tree_match = self
                         .backup
                         .tree
@@ -592,9 +645,16 @@ impl AppState {
                     }
                 }
 
+                let show_extra_buckets = matches!(
+                    self.backup.filter,
+                    BackupFilter::All
+                        | BackupFilter::Found
+                        | BackupFilter::Selected
+                        | BackupFilter::Extra
+                );
                 // 2. Checked AppData choices (shown directly in Backup Tree with folder drill-down)
                 for (ap_idx, ap) in self.backup.appdata.iter().enumerate() {
-                    if !ap.checked {
+                    if !show_extra_buckets || !ap.checked {
                         continue;
                     }
                     let label = ap.label();
@@ -664,6 +724,19 @@ impl AppState {
 
                 // 3. Custom paths (shown directly in Backup Tree with folder drill-down)
                 for (cu_idx, cu) in self.backup.custom.iter().enumerate() {
+                    if !show_extra_buckets {
+                        continue;
+                    }
+                    let cu_exists = cu.path.exists();
+                    if (self.backup.hide_missing
+                        || matches!(self.backup.filter, BackupFilter::Found))
+                        && !cu_exists
+                    {
+                        continue;
+                    }
+                    if matches!(self.backup.filter, BackupFilter::Selected) && !cu.checked {
+                        continue;
+                    }
                     let disp = cu.path.to_string_lossy().to_string();
                     let key = custom_tree_key(&cu.path);
                     let tree_match = self
@@ -748,6 +821,10 @@ impl AppState {
                     for c in &mut list {
                         set_subtree_checked(c, parent_chk);
                     }
+                    if let Some(excl) = self.backup.pending_excluded_subkeys.remove(&id) {
+                        let set: HashSet<String> = excl.into_iter().collect();
+                        apply_excluded_subkeys(&mut list, &set);
+                    }
                     if list.is_empty() {
                         self.backup.expandable[item_idx] = false;
                         return false;
@@ -770,6 +847,10 @@ impl AppState {
                     for c in &mut list {
                         set_subtree_checked(c, ap.checked);
                     }
+                    if let Some(excl) = self.backup.pending_excluded_subkeys.remove(&key) {
+                        let set: HashSet<String> = excl.into_iter().collect();
+                        apply_excluded_subkeys(&mut list, &set);
+                    }
                     if list.is_empty() {
                         return false;
                     }
@@ -790,6 +871,10 @@ impl AppState {
                         probe_dir_tree_nodes_lang(&cu.path, &[], false, "", 1, self.lang);
                     for c in &mut list {
                         set_subtree_checked(c, cu.checked);
+                    }
+                    if let Some(excl) = self.backup.pending_excluded_subkeys.remove(&key) {
+                        let set: HashSet<String> = excl.into_iter().collect();
+                        apply_excluded_subkeys(&mut list, &set);
                     }
                     if list.is_empty() {
                         return false;
@@ -1227,6 +1312,28 @@ impl AppState {
         let appdata_count = self.backup.appdata.iter().filter(|c| c.checked).count();
         let custom_count = self.backup.custom.iter().filter(|c| c.checked).count();
         let total = builtin_count + appdata_count + custom_count;
+        let builtin_bytes: u64 = self
+            .backup
+            .probed
+            .iter()
+            .zip(self.backup.checked.iter().copied())
+            .filter_map(|(p, chk)| chk.then_some(p.est_bytes))
+            .sum();
+        let appdata_bytes: u64 = self
+            .backup
+            .appdata
+            .iter()
+            .filter_map(|c| c.checked.then_some(c.bytes))
+            .sum();
+        let custom_bytes: u64 = self
+            .backup
+            .custom
+            .iter()
+            .filter_map(|c| c.checked.then_some(c.bytes))
+            .sum();
+        let est_bytes = builtin_bytes
+            .saturating_add(appdata_bytes)
+            .saturating_add(custom_bytes);
         let lang = self.lang;
 
         let mode_lbl = tr(
@@ -1244,19 +1351,17 @@ impl AppState {
 
         let app_lbl = fmt_appdata_btn(lang, appdata_count);
         let cus_lbl = fmt_custom_btn(lang, custom_count);
-        let sum = fmt_backup_summary(
-            lang,
-            total,
-            builtin_count,
-            appdata_count,
-            custom_count,
-            mode_lbl,
-        );
+        let sum =
+            fmt_backup_summary_with_size(lang, total, est_bytes, self.cached_root_free, mode_lbl);
+        let adv_sync = fmt_adv_sync_summary(lang, builtin_count, appdata_count, custom_count);
         // SAFETY: Updates labels and Run/DryRun enablement on GUI thread.
         unsafe {
             set_window_text(self.ctrl.btn_bk_appdata, &app_lbl);
             set_window_text(self.ctrl.btn_bk_custom, &cus_lbl);
             set_window_text(self.ctrl.lbl_bk_summary, &sum);
+            if !self.ctrl.lbl_adv_sync_info.is_null() {
+                set_window_text(self.ctrl.lbl_adv_sync_info, &adv_sync);
+            }
             set_enabled(self.ctrl.btn_bk_run, !self.busy && total > 0);
             set_enabled(self.ctrl.btn_bk_dry_run, !self.busy && total > 0);
         }
@@ -1306,7 +1411,12 @@ impl AppState {
         }
     }
 
-    pub unsafe fn apply_snapshots_ready(&mut self, root: PathBuf, snaps: Vec<SnapshotInfo>) {
+    pub unsafe fn apply_snapshots_ready(
+        &mut self,
+        root: PathBuf,
+        snaps: Vec<SnapshotInfo>,
+        free_bytes: Option<u64>,
+    ) {
         // SAFETY: Compares normalized root against live `edit_root` before updating Restore UI.
         unsafe {
             let current = normalize_backup_target_root(clean_root_input(&get_window_text(
@@ -1315,11 +1425,13 @@ impl AppState {
             if current != root {
                 return;
             }
+            self.cached_root_free = free_bytes;
             self.restore.last_root = root.to_string_lossy().to_string();
             self.restore.snapshots = snaps;
             self.repopulate_snapshot_combo();
             self.load_active_snapshot_rows();
             self.update_advanced_buttons();
+            self.update_backup_summary();
             if !self.busy {
                 set_window_text(self.ctrl.lbl_status, tr(self.lang, K::Ready));
             }
@@ -1337,11 +1449,14 @@ impl AppState {
             self.restore.package_keys = snap.default_package_keys();
             for entry in &snap.manifest.items {
                 self.restore.checked.push(entry.restorable);
-                self.restore.expandable.push(has_restore_subitems(
-                    entry,
-                    &snap.snapshot_dir.join(&entry.subdir),
-                    snap.encrypted,
-                ));
+                self.restore.expandable.push(
+                    snap.encrypted
+                        || has_restore_subitems(
+                            entry,
+                            &snap.snapshot_dir.join(&entry.subdir),
+                            false,
+                        ),
+                );
             }
         }
         // SAFETY: Populates Restore ListView rows for the active snapshot.
@@ -1438,9 +1553,6 @@ impl AppState {
         let Some(snap) = self.restore.snapshots.get(self.restore.active) else {
             return false;
         };
-        if snap.encrypted {
-            return false;
-        }
         let Some(entry) = snap.manifest.items.get(entry_idx) else {
             return false;
         };
@@ -1456,11 +1568,15 @@ impl AppState {
         let id = entry.id.clone();
         if !self.restore.tree.contains_key(&id) {
             let parent_chk = self.restore.checked[entry_idx];
-            let mut list = probe_restore_children_lang(
-                entry,
-                &snap.snapshot_dir.join(&entry.subdir),
-                self.lang,
-            );
+            let mut list = if snap.encrypted {
+                probe_encrypted_manifest_preview_lang(entry, &snap.manifest.username, self.lang)
+            } else {
+                probe_restore_children_lang(
+                    entry,
+                    &snap.snapshot_dir.join(&entry.subdir),
+                    self.lang,
+                )
+            };
             for c in &mut list {
                 set_subtree_checked(c, parent_chk);
             }
@@ -1604,7 +1720,7 @@ impl AppState {
             // SAFETY: Shows informational dialog owned by main window when no items are expandable.
             unsafe {
                 show_msg(
-                    self.hwnd,
+                    self.chrome(),
                     tr(lang, K::TitleTreeView),
                     tr(lang, K::MsgRestoreTreeNoExpand),
                     MB_ICONINFORMATION,
@@ -1762,9 +1878,13 @@ impl AppState {
 
     pub unsafe fn update_restore_summary(&self) {
         let lang = self.lang;
-        // SAFETY: Updates Restore tab summary, action buttons, and package picker text.
+        // SAFETY: Updates Restore tab summary, snapshot info bar, action buttons, and package picker text.
         unsafe {
             let Some(snap) = self.restore.snapshots.get(self.restore.active) else {
+                set_window_text(self.ctrl.lbl_rs_snap_meta, tr(lang, K::NoSnapshotSelected));
+                set_window_text(self.ctrl.btn_rs_enc_dec, tr(lang, K::BtnEncryptSnap));
+                set_enabled(self.ctrl.btn_rs_open_snap, false);
+                set_enabled(self.ctrl.btn_rs_enc_dec, false);
                 set_window_text(self.ctrl.lbl_rs_summary, tr(lang, K::NoSnapshotSelected));
                 set_window_text(self.ctrl.btn_rs_winget, &fmt_reinstall_btn(lang, 0, 0));
                 set_enabled(self.ctrl.btn_rs_winget, false);
@@ -1784,8 +1904,31 @@ impl AppState {
                 .count();
             let total_pkg = snap.all_packages().len();
             let wg_sel = self.restore.package_keys.len();
-            let can_expand = !snap.encrypted && self.restore.expandable.iter().any(|&b| b);
+            let can_expand = self.restore.expandable.iter().any(|&b| b);
 
+            let meta = fmt_snapshot_meta(
+                lang,
+                &snap.manifest.created_at,
+                &snap.manifest.hostname,
+                &snap.manifest.username,
+                snap.manifest.items.len(),
+                snap.size_bytes,
+                snap.encrypted,
+            );
+            set_window_text(self.ctrl.lbl_rs_snap_meta, &meta);
+            set_window_text(
+                self.ctrl.btn_rs_enc_dec,
+                tr(
+                    lang,
+                    if snap.encrypted {
+                        K::BtnDecryptSnap
+                    } else {
+                        K::BtnEncryptSnap
+                    },
+                ),
+            );
+            set_enabled(self.ctrl.btn_rs_open_snap, !self.busy);
+            set_enabled(self.ctrl.btn_rs_enc_dec, !self.busy);
             set_window_text(
                 self.ctrl.btn_rs_winget,
                 &fmt_reinstall_btn(lang, wg_sel, total_pkg),
@@ -1837,11 +1980,72 @@ mod tests {
             folder: "Code".into(),
             badge: String::new(),
             checked: true,
+            bytes: 0,
         };
         assert_eq!(appdata_tree_key(&ap), "ap::Roaming\\Code");
         assert_eq!(
             custom_tree_key(Path::new(r"D:\MyFolder")),
             "cu::d:\\myfolder"
         );
+    }
+
+    #[test]
+    fn backup_filter_chips_match_categories_and_hide_missing() {
+        assert!(backup_item_matches_filter(
+            BackupFilter::All,
+            false,
+            false,
+            false,
+            "Browsers"
+        ));
+        assert!(!backup_item_matches_filter(
+            BackupFilter::All,
+            true,
+            false,
+            true,
+            "Browsers"
+        ));
+        assert!(backup_item_matches_filter(
+            BackupFilter::Found,
+            false,
+            true,
+            false,
+            "Dev"
+        ));
+        assert!(!backup_item_matches_filter(
+            BackupFilter::Selected,
+            false,
+            true,
+            false,
+            "Dev"
+        ));
+        assert!(backup_item_matches_filter(
+            BackupFilter::Browsers,
+            false,
+            true,
+            true,
+            "Browsers"
+        ));
+        assert!(backup_item_matches_filter(
+            BackupFilter::System,
+            false,
+            true,
+            false,
+            "Network"
+        ));
+        assert!(backup_item_matches_filter(
+            BackupFilter::Extra,
+            false,
+            true,
+            false,
+            "Gaming"
+        ));
+        assert!(!backup_item_matches_filter(
+            BackupFilter::Extra,
+            false,
+            true,
+            true,
+            "Dev"
+        ));
     }
 }

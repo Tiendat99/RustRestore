@@ -15,8 +15,8 @@ use crate::targets::{EntryKind, Manifest, ManifestEntry, MANIFEST_FILE};
 use crate::theme::CellTone;
 use crate::win::{
     atomic_write, parse_choco_packages, parse_scoop_packages, parse_winget_packages,
-    read_text_no_bom, remap_user_path, validate_manifest_subdir, AppPackage, PackageSource,
-    WingetPackage,
+    read_text_no_bom, remap_user_path, validate_custom_restore_path, validate_manifest_subdir,
+    AppPackage, PackageSource, WingetPackage,
 };
 
 const MAX_SCAN_DEPTH: usize = 3;
@@ -565,6 +565,9 @@ pub fn update_custom_entry_target_lang(
     let trimmed = new_path.trim().trim_matches('"');
     if trimmed.is_empty() {
         bail!("{}", tr(lang, K::ErrTargetEmpty));
+    }
+    if let Err(e) = validate_custom_restore_path(Path::new(trimmed)) {
+        bail!("Unsafe target path {trimmed:?}: {e}");
     }
     let entry = snap
         .manifest

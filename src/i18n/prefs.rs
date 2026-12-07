@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -5,6 +6,23 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::win::{appdata_local, atomic_write, read_text_no_bom};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SavedAppDataPref {
+    pub scope_roaming: bool,
+    pub folder: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BackupProfile {
+    pub name: String,
+    #[serde(default)]
+    pub builtin_ids: Vec<String>,
+    #[serde(default)]
+    pub appdata: Vec<SavedAppDataPref>,
+    #[serde(default)]
+    pub custom_paths: Vec<String>,
+}
 
 pub const UI_PREFS_FILENAME: &str = "rust-restore-ui.json";
 
@@ -122,6 +140,20 @@ pub struct UiPrefs {
     pub mirror: bool,
     #[serde(default)]
     pub encrypt_enabled: bool,
+    #[serde(default)]
+    pub log_drawer_open: bool,
+    #[serde(default)]
+    pub hide_missing: bool,
+    #[serde(default)]
+    pub selected_builtin_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub saved_appdata: Vec<SavedAppDataPref>,
+    #[serde(default)]
+    pub saved_custom_paths: Vec<String>,
+    #[serde(default)]
+    pub excluded_subkeys: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub profiles: Vec<BackupProfile>,
 }
 
 impl Default for UiPrefs {
@@ -140,6 +172,13 @@ impl Default for UiPrefs {
             incremental: false,
             mirror: false,
             encrypt_enabled: false,
+            log_drawer_open: false,
+            hide_missing: false,
+            selected_builtin_ids: None,
+            saved_appdata: Vec::new(),
+            saved_custom_paths: Vec::new(),
+            excluded_subkeys: HashMap::new(),
+            profiles: Vec::new(),
         }
     }
 }

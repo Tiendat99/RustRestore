@@ -114,11 +114,11 @@ fn folder_pairs_backup_and_restore_round_trip_and_subkeys() {
 }
 
 #[test]
-fn build_builtin_items_has_32_unique_ids_and_valid_subdirs() {
+fn build_builtin_items_has_38_unique_ids_and_valid_subdirs() {
     use std::collections::{HashMap, HashSet};
 
     let items = build_builtin_items();
-    assert_eq!(items.len(), 32);
+    assert_eq!(items.len(), 38);
 
     let mut ids = HashSet::new();
     let mut by_subdir: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -131,7 +131,7 @@ fn build_builtin_items_has_32_unique_ids_and_valid_subdirs() {
             .or_default()
             .push(item.id.as_str());
     }
-    assert_eq!(ids.len(), 32);
+    assert_eq!(ids.len(), 38);
 
     // `apps_list` and `store_apps` intentionally share `Apps` (writing separate files).
     let shared: Vec<(&str, &Vec<&str>)> = by_subdir
@@ -340,6 +340,10 @@ fn nested_subitems_probe_and_filtered_backup_work_for_chromium_and_restore() {
     assert_eq!(restore_subs[0].key, "entry::Default");
     assert!(has_restore_subitems(&entry, &bak_dest, false));
     assert!(!has_restore_subitems(&entry, &bak_dest, true));
+
+    let preview = probe_encrypted_manifest_preview_lang(&entry, "OldUser", Lang::En);
+    assert!(preview.len() >= 2);
+    assert_eq!(preview[0].key, "preview::subdir");
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -763,6 +767,42 @@ fn folder_pairs_incremental_mirror_prunes_stale_entries() {
     assert!(matches!(out2.status, OutcomeStatus::Ok));
     assert!(!backup.join("sub").join("drop.txt").exists());
     assert!(backup.join("sub").join("keep.txt").is_file());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn dynamic_restore_rejects_unsafe_custom_paths() {
+    let base = crate::win::unique_temp_path("items_dyn_unsafe");
+    let src = base.join("snap_Custom");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), b"x").unwrap();
+
+    for bad_target in [
+        r"\\evil-server\share\dir",
+        r"C:\Windows\System32\drivers\etc",
+        r"C:\",
+        r"D:\Temp\..\Windows\foo",
+    ] {
+        let entry = ManifestEntry {
+            id: "custom::0".into(),
+            display: "Custom".into(),
+            category: "Custom".into(),
+            subdir: "Custom\\0".into(),
+            restorable: true,
+            restore_note: "restore".into(),
+            kind: EntryKind::CustomPath,
+            target_name: None,
+            original_path: Some(bad_target.into()),
+            needs_admin: false,
+        };
+        let out = execute_dynamic_restore_with_ctx(&entry, &src, "OldUser", None, Lang::En, None);
+        assert!(
+            matches!(out.status, OutcomeStatus::Error),
+            "expected unsafe target {bad_target} to be rejected, got: {}",
+            out.message
+        );
+    }
 
     let _ = fs::remove_dir_all(&base);
 }

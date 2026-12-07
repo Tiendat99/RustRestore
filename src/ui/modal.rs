@@ -4,15 +4,15 @@ use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    DeleteObject, FillRect, InvalidateRect, SetBkColor, SetBkMode, SetTextColor, FW_NORMAL, HDC,
-    HFONT, TRANSPARENT,
+    BeginPaint, DeleteObject, EndPaint, FillRect, InvalidateRect, SetBkColor, SetBkMode,
+    SetTextColor, FW_NORMAL, HDC, HFONT, PAINTSTRUCT, TRANSPARENT,
 };
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::{
     ImageList_Destroy, DRAWITEMSTRUCT, HIMAGELIST, LVIF_STATE, LVIS_STATEIMAGEMASK,
-    LVM_DELETEALLITEMS, LVM_GETHEADER, LVM_SETCOLUMNWIDTH, LVN_ITEMCHANGED, LVS_REPORT,
-    LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, NMLISTVIEW, NM_CUSTOMDRAW,
-    NM_DBLCLK,
+    LVM_DELETEALLITEMS, LVM_GETHEADER, LVM_GETNEXTITEM, LVM_SETCOLUMNWIDTH, LVNI_SELECTED,
+    LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, NMHDR,
+    NMLISTVIEW, NMLVKEYDOWN, NM_CUSTOMDRAW, NM_DBLCLK,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -24,27 +24,29 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWLP_WNDPROC, HICON, HWND_TOP, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDOK, MB_ICONWARNING,
     MINMAXINFO, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_NOTIFY, WM_SETFONT, WM_SETICON, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_BORDER,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
-    WS_VSCROLL,
+    WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE,
+    WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
+    WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::cng::zeroize_string;
 use crate::fs_ops::probe_path;
-use crate::i18n::{tr, Lang, K};
+use crate::i18n::{fmt_modal_summary, tr, Lang, K};
 use crate::theme::{
-    apply_listview_theme, apply_window_dark_mode, draw_owner_button_with_bg,
-    draw_owner_checkbox_with_bg, handle_header_customdraw, handle_listview_customdraw, CellTone,
-    Theme,
+    apply_listview_theme, apply_window_dark_mode, draw_fluent_button, draw_owner_button_with_bg,
+    draw_owner_checkbox_with_bg, draw_rounded_frame, handle_header_customdraw,
+    handle_listview_customdraw, ButtonStyle, CellTone, Theme,
 };
 use crate::win::{browse_file_with_filter, browse_folder, to_wide};
 
+use super::controls::{attach_fluent_edit, paint_input_frames, preferred_ui_font_name, InputFrame};
 use super::win32::{
     attach_hover_button, clamp_rect_to_work_area, copy_text_to_clipboard, create_ctrl,
-    get_window_text, init_listview_columns, is_hwnd_hovered, lv_add_row, lv_is_checked,
-    lv_set_checked, make_font, measure_text_width, monitor_work_area, sc, set_cue_banner,
-    set_edit_margins, set_window_text, show_msg, DC_HASDEFID, DM_GETDEFID, EM_SETLIMITTEXT,
-    EM_SETPASSWORDCHAR, WM_DPICHANGED_MSG,
+    get_window_text, init_listview_columns, is_hwnd_hovered, lv_add_row, lv_hittest_client_row,
+    lv_is_checked, lv_set_checked, make_font, make_font_named, measure_text_width,
+    monitor_work_area, sc, set_cue_banner, set_edit_margins, set_enabled, set_window_text,
+    show_msg, track_mouse_leave, DC_HASDEFID, DM_GETDEFID, EM_SETLIMITTEXT, EM_SETPASSWORDCHAR,
+    WM_DPICHANGED_MSG,
 };
 
 const ID_DLG_LIST: i32 = 501;
@@ -55,6 +57,23 @@ const ID_DLG_ADD_FILE: i32 = 505;
 const ID_DLG_OK: i32 = 506;
 const ID_DLG_CANCEL: i32 = 507;
 const ID_DLG_SEARCH: i32 = 508;
+const ID_DLG_REMOVE: i32 = 509;
+const ID_DLG_SRC_ALL: i32 = 510;
+const ID_DLG_SRC_WINGET: i32 = 511;
+const ID_DLG_SRC_SCOOP: i32 = 512;
+const ID_DLG_SRC_CHOCO: i32 = 513;
+const LVM_GETSELECTEDCOUNT_MSG: u32 = 0x1032;
+const LVM_REDRAWITEMS_MSG: u32 = 0x1015;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ModalSourceFilter {
+    #[default]
+    All,
+    Winget,
+    Scoop,
+    Choco,
+}
 
 #[derive(Clone, Copy)]
 pub struct DialogChrome {
@@ -72,6 +91,7 @@ pub struct ChecklistRow {
     pub col1: String,
     pub col2: String,
     pub checked: bool,
+    pub bytes: u64,
 }
 
 impl ChecklistRow {
@@ -80,6 +100,21 @@ impl ChecklistRow {
             col1: col1.into(),
             col2: col2.into(),
             checked,
+            bytes: 0,
+        }
+    }
+
+    pub fn with_bytes(
+        col1: impl Into<String>,
+        col2: impl Into<String>,
+        checked: bool,
+        bytes: u64,
+    ) -> Self {
+        Self {
+            col1: col1.into(),
+            col2: col2.into(),
+            checked,
+            bytes,
         }
     }
 }
@@ -90,6 +125,7 @@ pub struct ChecklistDialogOpts<'a> {
     pub cols: (&'a str, &'a str),
     pub rows: Vec<ChecklistRow>,
     pub allow_add_paths: bool,
+    pub enable_source_filters: bool,
 }
 
 pub struct PromptDialogOpts<'a> {
@@ -99,6 +135,7 @@ pub struct PromptDialogOpts<'a> {
     pub initial: &'a str,
     pub password_mode: bool,
     pub confirm_mode: bool,
+    pub browse_folder: bool,
 }
 
 struct ModalState {
@@ -109,6 +146,8 @@ struct ModalState {
     theme: Theme,
     lang: Lang,
     chk_iml: HIMAGELIST,
+    row_iml: HIMAGELIST,
+    hover_row: Option<i32>,
     orig_lv_proc: WNDPROC,
     dpi: u32,
     rows: Vec<ChecklistRow>,
@@ -117,12 +156,21 @@ struct ModalState {
     done: bool,
     suppress_lv: bool,
     allow_add_paths: bool,
+    enable_source_filters: bool,
+    source_filter: ModalSourceFilter,
     btn_all: HWND,
     btn_none: HWND,
     btn_add_dir: HWND,
     btn_add_file: HWND,
+    btn_remove: HWND,
+    btn_src_all: HWND,
+    btn_src_winget: HWND,
+    btn_src_scoop: HWND,
+    btn_src_choco: HWND,
+    lbl_summary: HWND,
     btn_ok: HWND,
     btn_cancel: HWND,
+    search_frame: RECT,
 }
 
 /// Evaluate password strength level: 0 = weak, 1 = fair, 2 = good, 3 = strong.
@@ -197,7 +245,7 @@ pub unsafe fn show_checklist_dialog(opts: ChecklistDialogOpts<'_>) -> Option<Vec
 
     // SAFETY: Allocates modal state for the duration of the modal message loop on the GUI thread.
     unsafe {
-        let font_ui = make_font("Segoe UI", 9, FW_NORMAL, chrome.dpi);
+        let font_ui = make_font_named(preferred_ui_font_name(), 9, FW_NORMAL, chrome.dpi);
         let visible_indices: Vec<usize> = (0..opts.rows.len()).collect();
         let mut mstate = Box::new(ModalState {
             hwnd: std::ptr::null_mut(),
@@ -207,6 +255,8 @@ pub unsafe fn show_checklist_dialog(opts: ChecklistDialogOpts<'_>) -> Option<Vec
             theme: Theme::new(chrome.dark),
             lang: chrome.lang,
             chk_iml: 0,
+            row_iml: 0,
+            hover_row: None,
             orig_lv_proc: None,
             dpi: chrome.dpi,
             rows: opts.rows,
@@ -215,12 +265,26 @@ pub unsafe fn show_checklist_dialog(opts: ChecklistDialogOpts<'_>) -> Option<Vec
             done: false,
             suppress_lv: false,
             allow_add_paths: opts.allow_add_paths,
+            enable_source_filters: opts.enable_source_filters,
+            source_filter: ModalSourceFilter::All,
             btn_all: std::ptr::null_mut(),
             btn_none: std::ptr::null_mut(),
             btn_add_dir: std::ptr::null_mut(),
             btn_add_file: std::ptr::null_mut(),
+            btn_remove: std::ptr::null_mut(),
+            btn_src_all: std::ptr::null_mut(),
+            btn_src_winget: std::ptr::null_mut(),
+            btn_src_scoop: std::ptr::null_mut(),
+            btn_src_choco: std::ptr::null_mut(),
+            lbl_summary: std::ptr::null_mut(),
             btn_ok: std::ptr::null_mut(),
             btn_cancel: std::ptr::null_mut(),
+            search_frame: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
         });
 
         let work = monitor_work_area(chrome.parent);
@@ -273,9 +337,11 @@ pub unsafe fn show_checklist_dialog(opts: ChecklistDialogOpts<'_>) -> Option<Vec
         );
         mstate.orig_lv_proc = std::mem::transmute::<isize, WNDPROC>(orig);
         {
-            let mut iml = mstate.chk_iml;
-            apply_listview_theme(mstate.lv, &mstate.theme, chrome.dpi, &mut iml);
-            mstate.chk_iml = iml;
+            let mut ciml = mstate.chk_iml;
+            let mut riml = mstate.row_iml;
+            apply_listview_theme(mstate.lv, &mstate.theme, chrome.dpi, &mut ciml, &mut riml);
+            mstate.chk_iml = ciml;
+            mstate.row_iml = riml;
         }
 
         init_listview_columns(
@@ -311,6 +377,9 @@ pub unsafe fn show_checklist_dialog(opts: ChecklistDialogOpts<'_>) -> Option<Vec
         if mstate.chk_iml != 0 {
             ImageList_Destroy(mstate.chk_iml);
         }
+        if mstate.row_iml != 0 {
+            ImageList_Destroy(mstate.row_iml);
+        }
         DeleteObject(mstate.font_ui);
 
         if mstate.accepted {
@@ -322,20 +391,88 @@ pub unsafe fn show_checklist_dialog(opts: ChecklistDialogOpts<'_>) -> Option<Vec
 }
 
 impl ModalState {
+    unsafe fn update_summary(&self) {
+        let total = self.rows.len();
+        let selected = self.rows.iter().filter(|r| r.checked).count();
+        let bytes: u64 = self
+            .rows
+            .iter()
+            .filter_map(|r| r.checked.then_some(r.bytes))
+            .sum();
+        let sum = fmt_modal_summary(self.lang, selected, total, bytes);
+        // SAFETY: Updates live status summary label and Remove enablement on modal thread.
+        unsafe {
+            if !self.lbl_summary.is_null() {
+                set_window_text(self.lbl_summary, &sum);
+            }
+            if self.allow_add_paths && !self.btn_remove.is_null() {
+                let sel_cnt = SendMessageW(self.lv, LVM_GETSELECTEDCOUNT_MSG, 0, 0) as i32;
+                set_enabled(self.btn_remove, sel_cnt > 0);
+            }
+        }
+    }
+
+    unsafe fn remove_selected_rows(&mut self) {
+        if !self.allow_add_paths {
+            return;
+        }
+        // SAFETY: Queries selected ListView rows and removes matching entries cleanly.
+        unsafe {
+            let mut remove_real = Vec::new();
+            let mut cur = SendMessageW(
+                self.lv,
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                LVNI_SELECTED as LPARAM,
+            ) as i32;
+            while cur >= 0 {
+                if let Some(&real_idx) = self.visible_indices.get(cur as usize) {
+                    remove_real.push(real_idx);
+                }
+                cur = SendMessageW(
+                    self.lv,
+                    LVM_GETNEXTITEM,
+                    cur as WPARAM,
+                    LVNI_SELECTED as LPARAM,
+                ) as i32;
+            }
+            if remove_real.is_empty() {
+                return;
+            }
+            remove_real.sort_unstable();
+            remove_real.dedup();
+            for idx in remove_real.into_iter().rev() {
+                if idx < self.rows.len() {
+                    self.rows.remove(idx);
+                }
+            }
+            self.populate_rows();
+        }
+    }
+
     unsafe fn populate_rows(&mut self) {
         // SAFETY: `self.lv` and `self.edit_search` are valid controls created during `WM_CREATE`.
         unsafe {
             let query = get_window_text(self.edit_search)
                 .trim()
                 .to_ascii_lowercase();
+            self.hover_row = None;
             self.suppress_lv = true;
             SendMessageW(self.lv, LVM_DELETEALLITEMS, 0, 0);
             self.visible_indices.clear();
             for (idx, r) in self.rows.iter().enumerate() {
-                if !query.is_empty()
-                    && !r.col1.to_ascii_lowercase().contains(&query)
-                    && !r.col2.to_ascii_lowercase().contains(&query)
-                {
+                let c1_low = r.col1.to_ascii_lowercase();
+                let c2_low = r.col2.to_ascii_lowercase();
+                let src_ok = match self.source_filter {
+                    ModalSourceFilter::All => true,
+                    ModalSourceFilter::Winget => c1_low.starts_with("[winget]"),
+                    ModalSourceFilter::Scoop => c1_low.starts_with("[scoop]"),
+                    ModalSourceFilter::Choco => c1_low.starts_with("[choco]"),
+                };
+                if !src_ok {
+                    continue;
+                }
+                if !query.is_empty() && !c1_low.contains(&query) && !c2_low.contains(&query) {
                     continue;
                 }
                 let lv_row = self.visible_indices.len();
@@ -343,6 +480,7 @@ impl ModalState {
                 lv_add_row(self.lv, lv_row, &[&r.col1, &r.col2], r.checked);
             }
             self.suppress_lv = false;
+            self.update_summary();
         }
     }
 
@@ -358,16 +496,22 @@ impl ModalState {
             }
         }
         self.suppress_lv = false;
+        // SAFETY: Updates selection count & size summary label.
+        unsafe {
+            self.update_summary();
+        }
     }
 
     unsafe fn add_custom_path(&mut self, path: PathBuf, probe_limit: usize) {
         let ps = path.to_string_lossy().to_string();
         if !self.rows.iter().any(|r| r.col1.eq_ignore_ascii_case(&ps)) {
-            let badge = probe_path(&path, &[], probe_limit).format_badge_lang(self.lang);
+            let probe = probe_path(&path, &[], probe_limit);
+            let badge = probe.format_badge_lang(self.lang);
             self.rows.push(ChecklistRow {
                 col1: ps,
                 col2: badge,
                 checked: true,
+                bytes: probe.bytes,
             });
             // SAFETY: Rebuilds visible filtered rows in the live ListView.
             unsafe {
@@ -385,7 +529,7 @@ impl ModalState {
         }
     }
 
-    unsafe fn layout(&self) {
+    unsafe fn layout(&mut self) {
         // SAFETY: Repositions modal controls proportionally inside client bounds of `self.hwnd`.
         unsafe {
             let mut rc: RECT = std::mem::zeroed();
@@ -393,9 +537,11 @@ impl ModalState {
             let w = rc.right - rc.left;
             let h = rc.bottom - rc.top;
             let d = self.dpi;
-            let pad = sc(10, d);
+            let pad = sc(12, d);
             let btn_h = sc(28, d);
             let gap = sc(6, d);
+            let ed_h = sc(18, d);
+            let ed_y_off = ((btn_h - ed_h) / 2).max(2);
 
             let mut x = pad;
             for (btn, min_w) in [(self.btn_all, 88), (self.btn_none, 98)] {
@@ -404,22 +550,47 @@ impl ModalState {
                 x += bw + gap;
             }
             if self.allow_add_paths {
-                let w_dir = self.btn_fit_w(self.btn_add_dir, 118);
+                let w_dir = self.btn_fit_w(self.btn_add_dir, 112);
                 MoveWindow(self.btn_add_dir, x, pad, w_dir, btn_h, 1);
                 x += w_dir + gap;
-                let w_file = self.btn_fit_w(self.btn_add_file, 108);
+                let w_file = self.btn_fit_w(self.btn_add_file, 102);
                 MoveWindow(self.btn_add_file, x, pad, w_file, btn_h, 1);
                 x += w_file + gap;
+                let w_rem = self.btn_fit_w(self.btn_remove, 76);
+                MoveWindow(self.btn_remove, x, pad, w_rem, btn_h, 1);
+                x += w_rem + gap;
+            }
+            if self.enable_source_filters {
+                for (ctl, min_w) in [
+                    (self.btn_src_all, 44),
+                    (self.btn_src_winget, 62),
+                    (self.btn_src_scoop, 58),
+                    (self.btn_src_choco, 58),
+                ] {
+                    let bw = self.btn_fit_w(ctl, min_w);
+                    MoveWindow(ctl, x, pad, bw, btn_h, 1);
+                    x += bw + gap;
+                }
             }
 
+            let ok_w = self
+                .btn_fit_w(self.btn_ok, 96)
+                .max(self.btn_fit_w(self.btn_cancel, 96));
+            let sum_w = (w - pad * 2 - ok_w * 2 - sc(16, d)).max(120);
             let search_w = (w - pad - x).max(sc(140, d));
             if w - pad - x >= sc(140, d) {
+                self.search_frame = RECT {
+                    left: x,
+                    top: pad,
+                    right: x + search_w,
+                    bottom: pad + btn_h,
+                };
                 MoveWindow(
                     self.edit_search,
-                    x,
-                    pad + sc(2, d),
-                    search_w,
-                    btn_h - sc(4, d),
+                    x + sc(24, d),
+                    pad + ed_y_off,
+                    (search_w - sc(30, d)).max(60),
+                    ed_h,
                     1,
                 );
                 let lv_y = pad + btn_h + sc(8, d);
@@ -431,9 +602,7 @@ impl ModalState {
                 SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, 0, c0_w as LPARAM);
                 SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, 1, c1_w as LPARAM);
                 let y_bot = lv_y + lv_h + pad;
-                let ok_w = self
-                    .btn_fit_w(self.btn_ok, 96)
-                    .max(self.btn_fit_w(self.btn_cancel, 96));
+                MoveWindow(self.lbl_summary, pad, y_bot + sc(4, d), sum_w, sc(20, d), 1);
                 MoveWindow(self.btn_cancel, w - pad - ok_w, y_bot, ok_w, btn_h, 1);
                 MoveWindow(
                     self.btn_ok,
@@ -445,15 +614,22 @@ impl ModalState {
                 );
             } else {
                 let y2 = pad + btn_h + sc(6, d);
+                let sw = (w - pad * 2).max(120);
+                self.search_frame = RECT {
+                    left: pad,
+                    top: y2,
+                    right: pad + sw,
+                    bottom: y2 + btn_h,
+                };
                 MoveWindow(
                     self.edit_search,
-                    pad,
-                    y2,
-                    (w - pad * 2).max(120),
-                    sc(24, d),
+                    pad + sc(24, d),
+                    y2 + ed_y_off,
+                    (sw - sc(30, d)).max(60),
+                    ed_h,
                     1,
                 );
-                let lv_y = y2 + sc(24, d) + sc(8, d);
+                let lv_y = y2 + btn_h + sc(8, d);
                 let lv_w = (w - pad * 2).max(160);
                 let lv_h = (h - lv_y - btn_h - pad * 2).max(120);
                 MoveWindow(self.lv, pad, lv_y, lv_w, lv_h, 1);
@@ -462,9 +638,7 @@ impl ModalState {
                 SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, 0, c0_w as LPARAM);
                 SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, 1, c1_w as LPARAM);
                 let y_bot = lv_y + lv_h + pad;
-                let ok_w = self
-                    .btn_fit_w(self.btn_ok, 96)
-                    .max(self.btn_fit_w(self.btn_cancel, 96));
+                MoveWindow(self.lbl_summary, pad, y_bot + sc(4, d), sum_w, sc(20, d), 1);
                 MoveWindow(self.btn_cancel, w - pad - ok_w, y_bot, ok_w, btn_h, 1);
                 MoveWindow(
                     self.btn_ok,
@@ -475,6 +649,7 @@ impl ModalState {
                     1,
                 );
             }
+            InvalidateRect(self.hwnd, std::ptr::null(), 0);
         }
     }
 }
@@ -531,16 +706,49 @@ unsafe extern "system" fn modal_wnd_proc(
                     ID_DLG_ADD_FILE,
                     mstate.font_ui,
                 );
+                mstate.btn_remove = create_ctrl(
+                    hwnd,
+                    cs.hInstance,
+                    "BUTTON",
+                    tr(lang, K::BtnRemove),
+                    WS_TABSTOP | BS_OWNERDRAW as u32,
+                    ID_DLG_REMOVE,
+                    mstate.font_ui,
+                );
+                set_enabled(mstate.btn_remove, false);
+            }
+            if mstate.enable_source_filters {
+                for (slot, label, ctl_id) in [
+                    (
+                        &mut mstate.btn_src_all,
+                        tr(lang, K::FilterAll),
+                        ID_DLG_SRC_ALL,
+                    ),
+                    (&mut mstate.btn_src_winget, "Winget", ID_DLG_SRC_WINGET),
+                    (&mut mstate.btn_src_scoop, "Scoop", ID_DLG_SRC_SCOOP),
+                    (&mut mstate.btn_src_choco, "Choco", ID_DLG_SRC_CHOCO),
+                ] {
+                    *slot = create_ctrl(
+                        hwnd,
+                        cs.hInstance,
+                        "BUTTON",
+                        label,
+                        WS_TABSTOP | BS_OWNERDRAW as u32,
+                        ctl_id,
+                        mstate.font_ui,
+                    );
+                }
             }
             mstate.edit_search = create_ctrl(
                 hwnd,
                 cs.hInstance,
                 "EDIT",
                 "",
-                WS_BORDER | WS_TABSTOP | (ES_LEFT | ES_AUTOHSCROLL) as u32,
+                WS_TABSTOP | (ES_LEFT | ES_AUTOHSCROLL) as u32,
                 ID_DLG_SEARCH,
                 mstate.font_ui,
             );
+            attach_fluent_edit(mstate.edit_search, hwnd);
             set_edit_margins(mstate.edit_search, mstate.dpi);
             set_cue_banner(mstate.edit_search, tr(lang, K::SearchCue));
 
@@ -549,13 +757,17 @@ unsafe extern "system" fn modal_wnd_proc(
                 cs.hInstance,
                 "SysListView32",
                 "",
-                WS_BORDER
-                    | WS_TABSTOP
-                    | LVS_REPORT
-                    | LVS_SHOWSELALWAYS
-                    | LVS_SINGLESEL
-                    | LVS_SHAREIMAGELISTS,
+                WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS,
                 ID_DLG_LIST,
+                mstate.font_ui,
+            );
+            mstate.lbl_summary = create_ctrl(
+                hwnd,
+                cs.hInstance,
+                "STATIC",
+                "",
+                SS_LEFT | SS_NOPREFIX,
+                0,
                 mstate.font_ui,
             );
             mstate.btn_ok = create_ctrl(
@@ -581,6 +793,11 @@ unsafe extern "system" fn modal_wnd_proc(
                 mstate.btn_none,
                 mstate.btn_add_dir,
                 mstate.btn_add_file,
+                mstate.btn_remove,
+                mstate.btn_src_all,
+                mstate.btn_src_winget,
+                mstate.btn_src_scoop,
+                mstate.btn_src_choco,
                 mstate.btn_ok,
                 mstate.btn_cancel,
             ] {
@@ -614,14 +831,21 @@ unsafe extern "system" fn modal_wnd_proc(
                 if new_dpi >= 72 {
                     mstate.dpi = new_dpi;
                     let old_f = mstate.font_ui;
-                    mstate.font_ui = make_font("Segoe UI", 9, FW_NORMAL, new_dpi);
+                    mstate.font_ui =
+                        make_font_named(preferred_ui_font_name(), 9, FW_NORMAL, new_dpi);
                     for ctl in [
                         mstate.btn_all,
                         mstate.btn_none,
                         mstate.btn_add_dir,
                         mstate.btn_add_file,
+                        mstate.btn_remove,
+                        mstate.btn_src_all,
+                        mstate.btn_src_winget,
+                        mstate.btn_src_scoop,
+                        mstate.btn_src_choco,
                         mstate.edit_search,
                         mstate.lv,
+                        mstate.lbl_summary,
                         mstate.btn_ok,
                         mstate.btn_cancel,
                     ] {
@@ -632,9 +856,11 @@ unsafe extern "system" fn modal_wnd_proc(
                     if !old_f.is_null() {
                         DeleteObject(old_f);
                     }
-                    let mut iml = mstate.chk_iml;
-                    apply_listview_theme(mstate.lv, &mstate.theme, new_dpi, &mut iml);
-                    mstate.chk_iml = iml;
+                    let mut ciml = mstate.chk_iml;
+                    let mut riml = mstate.row_iml;
+                    apply_listview_theme(mstate.lv, &mstate.theme, new_dpi, &mut ciml, &mut riml);
+                    mstate.chk_iml = ciml;
+                    mstate.row_iml = riml;
                     let sr = &*(lparam as *const RECT);
                     SetWindowPos(
                         hwnd,
@@ -655,6 +881,19 @@ unsafe extern "system" fn modal_wnd_proc(
                 FillRect(wparam as HDC, &rc, mstate.theme.br_main);
                 1
             }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                FillRect(hdc, &ps.rcPaint, mstate.theme.br_main);
+                let frame = [InputFrame {
+                    edit: mstate.edit_search,
+                    rect: mstate.search_frame,
+                    is_search: true,
+                }];
+                paint_input_frames(hdc, &frame, &mstate.theme, mstate.dpi);
+                EndPaint(hwnd, &ps);
+                0
+            }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 SetBkMode(wparam as HDC, TRANSPARENT as i32);
                 SetTextColor(wparam as HDC, mstate.theme.fg_text);
@@ -667,10 +906,30 @@ unsafe extern "system" fn modal_wnd_proc(
             }
             WM_DRAWITEM => {
                 let dis = &*(lparam as *const DRAWITEMSTRUCT);
-                draw_owner_button_with_bg(
+                let style = if dis.CtlID == ID_DLG_OK as u32 {
+                    ButtonStyle::Primary
+                } else if dis.CtlID == ID_DLG_REMOVE as u32 {
+                    ButtonStyle::Danger
+                } else if (ID_DLG_SRC_ALL as u32..=ID_DLG_SRC_CHOCO as u32).contains(&dis.CtlID) {
+                    let active = matches!(
+                        (dis.CtlID as i32, mstate.source_filter),
+                        (ID_DLG_SRC_ALL, ModalSourceFilter::All)
+                            | (ID_DLG_SRC_WINGET, ModalSourceFilter::Winget)
+                            | (ID_DLG_SRC_SCOOP, ModalSourceFilter::Scoop)
+                            | (ID_DLG_SRC_CHOCO, ModalSourceFilter::Choco)
+                    );
+                    if active {
+                        ButtonStyle::PillSelected
+                    } else {
+                        ButtonStyle::Ghost
+                    }
+                } else {
+                    ButtonStyle::Secondary
+                };
+                draw_fluent_button(
                     dis,
                     &mstate.theme,
-                    dis.CtlID == ID_DLG_OK as u32,
+                    style,
                     is_hwnd_hovered(dis.hwndItem),
                     mstate.theme.bg_main,
                     mstate.dpi,
@@ -684,6 +943,23 @@ unsafe extern "system" fn modal_wnd_proc(
                     ID_DLG_SEARCH if code == EN_CHANGE => mstate.populate_rows(),
                     ID_DLG_ALL => mstate.set_all_checked(true),
                     ID_DLG_NONE => mstate.set_all_checked(false),
+                    ID_DLG_SRC_ALL | ID_DLG_SRC_WINGET | ID_DLG_SRC_SCOOP | ID_DLG_SRC_CHOCO => {
+                        mstate.source_filter = match id {
+                            ID_DLG_SRC_WINGET => ModalSourceFilter::Winget,
+                            ID_DLG_SRC_SCOOP => ModalSourceFilter::Scoop,
+                            ID_DLG_SRC_CHOCO => ModalSourceFilter::Choco,
+                            _ => ModalSourceFilter::All,
+                        };
+                        for b in [
+                            mstate.btn_src_all,
+                            mstate.btn_src_winget,
+                            mstate.btn_src_scoop,
+                            mstate.btn_src_choco,
+                        ] {
+                            InvalidateRect(b, std::ptr::null(), 0);
+                        }
+                        mstate.populate_rows();
+                    }
                     ID_DLG_ADD_DIR => {
                         if let Some(p) =
                             browse_folder(hwnd as isize, tr(mstate.lang, K::DlgSelectAddFolder))
@@ -700,6 +976,7 @@ unsafe extern "system" fn modal_wnd_proc(
                             mstate.add_custom_path(p, 10);
                         }
                     }
+                    ID_DLG_REMOVE => mstate.remove_selected_rows(),
                     ID_DLG_OK => {
                         mstate.accepted = true;
                         mstate.done = true;
@@ -717,20 +994,28 @@ unsafe extern "system" fn modal_wnd_proc(
             WM_NOTIFY => {
                 let hdr = &*(lparam as *const NMHDR);
                 if hdr.idFrom == ID_DLG_LIST as usize && hdr.code == NM_CUSTOMDRAW {
-                    return handle_listview_customdraw(mstate.lv, lparam, &mstate.theme, |_| {
-                        (CellTone::Text, CellTone::Muted)
-                    });
+                    return handle_listview_customdraw(
+                        mstate.lv,
+                        lparam,
+                        &mstate.theme,
+                        mstate.dpi,
+                        mstate.hover_row,
+                        (false, false),
+                        |_| (CellTone::Text, CellTone::Muted),
+                    );
                 }
                 if hdr.idFrom == ID_DLG_LIST as usize && !mstate.suppress_lv {
                     if hdr.code == LVN_ITEMCHANGED {
                         let nmlv = &*(lparam as *const NMLISTVIEW);
-                        if (nmlv.uChanged & LVIF_STATE) != 0
-                            && ((nmlv.uNewState ^ nmlv.uOldState) & LVIS_STATEIMAGEMASK) != 0
-                        {
-                            let lv_row = nmlv.iItem as usize;
-                            if let Some(&real_idx) = mstate.visible_indices.get(lv_row) {
-                                mstate.rows[real_idx].checked = ((nmlv.uNewState >> 12) & 0xF) == 2;
+                        if (nmlv.uChanged & LVIF_STATE) != 0 {
+                            if ((nmlv.uNewState ^ nmlv.uOldState) & LVIS_STATEIMAGEMASK) != 0 {
+                                let lv_row = nmlv.iItem as usize;
+                                if let Some(&real_idx) = mstate.visible_indices.get(lv_row) {
+                                    mstate.rows[real_idx].checked =
+                                        ((nmlv.uNewState >> 12) & 0xF) == 2;
+                                }
                             }
+                            mstate.update_summary();
                         }
                     } else if hdr.code == NM_DBLCLK {
                         let nmlv = &*(lparam as *const NMLISTVIEW);
@@ -738,6 +1023,47 @@ unsafe extern "system" fn modal_wnd_proc(
                         if lv_row >= 0 && (lv_row as usize) < mstate.visible_indices.len() {
                             let v = !lv_is_checked(mstate.lv, lv_row as usize);
                             lv_set_checked(mstate.lv, lv_row as usize, v);
+                        }
+                    } else if hdr.code == LVN_KEYDOWN {
+                        let kd = &*(lparam as *const NMLVKEYDOWN);
+                        if kd.wVKey == 0x20 {
+                            let sel_cnt =
+                                SendMessageW(mstate.lv, LVM_GETSELECTEDCOUNT_MSG, 0, 0) as i32;
+                            if sel_cnt > 1 {
+                                let mut first_target = None;
+                                let mut rows_to_flip = Vec::new();
+                                let mut cur = SendMessageW(
+                                    mstate.lv,
+                                    LVM_GETNEXTITEM,
+                                    usize::MAX,
+                                    LVNI_SELECTED as LPARAM,
+                                ) as i32;
+                                while cur >= 0 {
+                                    if first_target.is_none() {
+                                        first_target =
+                                            Some(!lv_is_checked(mstate.lv, cur as usize));
+                                    }
+                                    rows_to_flip.push(cur as usize);
+                                    cur = SendMessageW(
+                                        mstate.lv,
+                                        LVM_GETNEXTITEM,
+                                        cur as WPARAM,
+                                        LVNI_SELECTED as LPARAM,
+                                    ) as i32;
+                                }
+                                if let Some(next_chk) = first_target {
+                                    mstate.suppress_lv = true;
+                                    for r in rows_to_flip {
+                                        if let Some(&real_idx) = mstate.visible_indices.get(r) {
+                                            mstate.rows[real_idx].checked = next_chk;
+                                        }
+                                        lv_set_checked(mstate.lv, r, next_chk);
+                                    }
+                                    mstate.suppress_lv = false;
+                                    mstate.update_summary();
+                                    return 1;
+                                }
+                            }
                         }
                     }
                 }
@@ -760,10 +1086,39 @@ unsafe extern "system" fn modal_lv_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Forwards subclassed ListView header `NM_CUSTOMDRAW` and delegates remaining messages.
+    // SAFETY: Forwards subclassed ListView header `NM_CUSTOMDRAW`, tracks hover row, and delegates remaining messages.
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ModalState;
         if !ptr.is_null() {
+            if msg == WM_MOUSEMOVE {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let next_hover = lv_hittest_client_row(hwnd, x, y);
+                let prev_hover = {
+                    let ms = &mut *ptr;
+                    let old = ms.hover_row;
+                    if old != next_hover {
+                        ms.hover_row = next_hover;
+                    }
+                    old
+                };
+                if prev_hover.is_none() {
+                    track_mouse_leave(hwnd);
+                }
+                if prev_hover != next_hover {
+                    if let Some(r) = prev_hover {
+                        SendMessageW(hwnd, LVM_REDRAWITEMS_MSG, r as WPARAM, r as LPARAM);
+                    }
+                    if let Some(r) = next_hover {
+                        SendMessageW(hwnd, LVM_REDRAWITEMS_MSG, r as WPARAM, r as LPARAM);
+                    }
+                }
+            } else if msg == WM_MOUSELEAVE_MSG {
+                let prev_hover = (*ptr).hover_row.take();
+                if let Some(r) = prev_hover {
+                    SendMessageW(hwnd, LVM_REDRAWITEMS_MSG, r as WPARAM, r as LPARAM);
+                }
+            }
             let mstate = &*ptr;
             if msg == WM_NOTIFY {
                 let nm = &*(lparam as *const NMHDR);
@@ -796,8 +1151,10 @@ const ID_PM_OK: i32 = 603;
 const ID_PM_CANCEL: i32 = 604;
 const ID_PM_SHOW_PW: i32 = 605;
 const ID_PM_STRENGTH: i32 = 606;
+const ID_PM_BROWSE: i32 = 607;
 
 struct PromptState {
+    chrome: DialogChrome,
     font_ui: HFONT,
     theme: Theme,
     lang: Lang,
@@ -806,9 +1163,12 @@ struct PromptState {
     initial: String,
     password_mode: bool,
     confirm_mode: bool,
+    browse_folder: bool,
     show_pw: bool,
     edit1: HWND,
     edit2: HWND,
+    edit1_frame: RECT,
+    edit2_frame: RECT,
     chk_show: HWND,
     lbl_strength: HWND,
     result: Option<String>,
@@ -830,6 +1190,7 @@ pub unsafe fn prompt_password_dialog(
             initial: "",
             password_mode: true,
             confirm_mode: confirm,
+            browse_folder: false,
         })
     }
 }
@@ -849,6 +1210,27 @@ pub unsafe fn prompt_text_dialog(
             initial,
             password_mode: false,
             confirm_mode: false,
+            browse_folder: false,
+        })
+    }
+}
+
+pub unsafe fn prompt_folder_path_dialog(
+    chrome: DialogChrome,
+    title: &str,
+    message: &str,
+    initial: &str,
+) -> Option<String> {
+    // SAFETY: Shows prompt dialog with integrated Browse Folder button on GUI thread.
+    unsafe {
+        show_prompt_dialog(PromptDialogOpts {
+            chrome,
+            title,
+            message,
+            initial,
+            password_mode: false,
+            confirm_mode: false,
+            browse_folder: true,
         })
     }
 }
@@ -860,8 +1242,15 @@ unsafe fn show_prompt_dialog(opts: PromptDialogOpts<'_>) -> Option<String> {
 
     // SAFETY: Standard synchronous Win32 modal prompt dialog with password masking, Enter key `DM_GETDEFID`, and zeroization.
     unsafe {
-        let font_ui = make_font("Segoe UI", 9, FW_NORMAL, chrome.dpi);
+        let font_ui = make_font_named(preferred_ui_font_name(), 9, FW_NORMAL, chrome.dpi);
+        let zero_rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         let mut pstate = Box::new(PromptState {
+            chrome,
             font_ui,
             theme: Theme::new(chrome.dark),
             lang: chrome.lang,
@@ -870,9 +1259,12 @@ unsafe fn show_prompt_dialog(opts: PromptDialogOpts<'_>) -> Option<String> {
             initial: opts.initial.to_string(),
             password_mode: opts.password_mode,
             confirm_mode: opts.confirm_mode,
+            browse_folder: opts.browse_folder,
             show_pw: false,
             edit1: std::ptr::null_mut(),
             edit2: std::ptr::null_mut(),
+            edit1_frame: zero_rc,
+            edit2_frame: zero_rc,
             chk_show: std::ptr::null_mut(),
             lbl_strength: std::ptr::null_mut(),
             result: None,
@@ -1022,11 +1414,32 @@ unsafe extern "system" fn prompt_wnd_proc(
             );
             MoveWindow(lbl, pad, pad, inner_w, sc(36, d), 1);
 
-            let mut edit_st = WS_BORDER | WS_TABSTOP | (ES_LEFT | ES_AUTOHSCROLL) as u32;
+            let mut edit_st = WS_TABSTOP | (ES_LEFT | ES_AUTOHSCROLL) as u32;
             if st.password_mode {
                 edit_st |= ES_PASSWORD as u32;
             }
+            let ed_box_h = sc(28, d);
+            let ed_in_h = sc(18, d);
+            let ed_y_off = ((ed_box_h - ed_in_h) / 2).max(2);
             let y_e1 = pad + sc(40, d);
+            let mut browse_w = 0;
+            if st.browse_folder {
+                let b_txt = tr(st.lang, K::DlgBrowse);
+                let b_hwnd = create_ctrl(
+                    hwnd,
+                    cs.hInstance,
+                    "BUTTON",
+                    b_txt,
+                    WS_TABSTOP | BS_OWNERDRAW as u32,
+                    ID_PM_BROWSE,
+                    st.font_ui,
+                );
+                attach_hover_button(b_hwnd);
+                let bw = (measure_text_width(b_hwnd, st.font_ui, b_txt) + sc(20, d)).max(sc(86, d));
+                MoveWindow(b_hwnd, pad + inner_w - bw, y_e1, bw, ed_box_h, 1);
+                browse_w = bw + sc(6, d);
+            }
+            let e1_box_w = (inner_w - browse_w).max(sc(140, d));
             st.edit1 = create_ctrl(
                 hwnd,
                 cs.hInstance,
@@ -1036,10 +1449,24 @@ unsafe extern "system" fn prompt_wnd_proc(
                 ID_PM_EDIT1,
                 st.font_ui,
             );
+            attach_fluent_edit(st.edit1, hwnd);
             set_edit_margins(st.edit1, d);
-            MoveWindow(st.edit1, pad, y_e1, inner_w, sc(26, d), 1);
+            st.edit1_frame = RECT {
+                left: pad,
+                top: y_e1,
+                right: pad + e1_box_w,
+                bottom: y_e1 + ed_box_h,
+            };
+            MoveWindow(
+                st.edit1,
+                pad + sc(6, d),
+                y_e1 + ed_y_off,
+                (e1_box_w - sc(12, d)).max(80),
+                ed_in_h,
+                1,
+            );
 
-            let mut y_after = y_e1 + sc(32, d);
+            let mut y_after = y_e1 + ed_box_h + sc(8, d);
             if st.confirm_mode {
                 let lbl2 = create_ctrl(
                     hwnd,
@@ -1060,9 +1487,24 @@ unsafe extern "system" fn prompt_wnd_proc(
                     ID_PM_EDIT2,
                     st.font_ui,
                 );
+                attach_fluent_edit(st.edit2, hwnd);
                 set_edit_margins(st.edit2, d);
-                MoveWindow(st.edit2, pad, y_after + sc(20, d), inner_w, sc(26, d), 1);
-                y_after += sc(52, d);
+                let y_e2 = y_after + sc(20, d);
+                st.edit2_frame = RECT {
+                    left: pad,
+                    top: y_e2,
+                    right: pad + inner_w,
+                    bottom: y_e2 + ed_box_h,
+                };
+                MoveWindow(
+                    st.edit2,
+                    pad + sc(6, d),
+                    y_e2 + ed_y_off,
+                    (inner_w - sc(12, d)).max(80),
+                    ed_in_h,
+                    1,
+                );
+                y_after = y_e2 + ed_box_h + sc(8, d);
             }
 
             if st.password_mode {
@@ -1149,6 +1591,26 @@ unsafe extern "system" fn prompt_wnd_proc(
                 FillRect(wparam as HDC, &rc, st.theme.br_main);
                 1
             }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                FillRect(hdc, &ps.rcPaint, st.theme.br_main);
+                let mut frames = vec![InputFrame {
+                    edit: st.edit1,
+                    rect: st.edit1_frame,
+                    is_search: false,
+                }];
+                if !st.edit2.is_null() {
+                    frames.push(InputFrame {
+                        edit: st.edit2,
+                        rect: st.edit2_frame,
+                        is_search: false,
+                    });
+                }
+                paint_input_frames(hdc, &frames, &st.theme, st.dpi);
+                EndPaint(hwnd, &ps);
+                0
+            }
             WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 let ctl = lparam as HWND;
                 let color = if ctl == st.lbl_strength && !st.lbl_strength.is_null() {
@@ -1203,6 +1665,14 @@ unsafe extern "system" fn prompt_wnd_proc(
                 let code = ((wparam >> 16) & 0xFFFF) as u32;
                 match id {
                     ID_PM_EDIT1 if code == EN_CHANGE => st.update_strength_label(),
+                    ID_PM_BROWSE => {
+                        if let Some(dir) =
+                            browse_folder(hwnd as isize, tr(st.lang, K::DlgSelectAddFolder))
+                        {
+                            set_window_text(st.edit1, &dir.to_string_lossy());
+                            SetFocus(st.edit1);
+                        }
+                    }
                     ID_PM_SHOW_PW => {
                         st.show_pw = !st.show_pw;
                         let ch: WPARAM = if st.show_pw { 0 } else { 0x25CF };
@@ -1217,10 +1687,12 @@ unsafe extern "system" fn prompt_wnd_proc(
                     }
                     ID_PM_OK | IDOK => {
                         let mut v1 = get_window_text(st.edit1);
+                        let mut err_chrome = st.chrome;
+                        err_chrome.parent = hwnd;
                         if st.password_mode && v1.is_empty() {
                             zeroize_string(&mut v1);
                             show_msg(
-                                hwnd,
+                                err_chrome,
                                 tr(st.lang, K::TitlePwRequired),
                                 tr(st.lang, K::MsgEnterPw),
                                 MB_ICONWARNING,
@@ -1235,7 +1707,7 @@ unsafe extern "system" fn prompt_wnd_proc(
                             if mismatch {
                                 zeroize_string(&mut v1);
                                 show_msg(
-                                    hwnd,
+                                    err_chrome,
                                     tr(st.lang, K::TitlePwMismatch),
                                     tr(st.lang, K::MsgPwMismatch),
                                     MB_ICONWARNING,
@@ -1275,6 +1747,7 @@ const ID_VW_CLOSE: i32 = 703;
 struct ViewerState {
     hwnd: HWND,
     edit: HWND,
+    edit_frame: RECT,
     btn_copy: HWND,
     btn_close: HWND,
     font_mono: HFONT,
@@ -1294,11 +1767,17 @@ pub unsafe fn show_text_viewer_dialog(chrome: DialogChrome, title: &str, body: &
 
     // SAFETY: Standard synchronous Win32 modal text report dialog owned by `chrome.parent`.
     unsafe {
-        let font_ui = make_font("Segoe UI", 9, FW_NORMAL, chrome.dpi);
+        let font_ui = make_font_named(preferred_ui_font_name(), 9, FW_NORMAL, chrome.dpi);
         let font_mono = make_font("Consolas", 9, FW_NORMAL, chrome.dpi);
         let mut st = Box::new(ViewerState {
             hwnd: std::ptr::null_mut(),
             edit: std::ptr::null_mut(),
+            edit_frame: RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
             btn_copy: std::ptr::null_mut(),
             btn_close: std::ptr::null_mut(),
             font_mono,
@@ -1377,7 +1856,7 @@ pub unsafe fn show_text_viewer_dialog(chrome: DialogChrome, title: &str, body: &
 }
 
 impl ViewerState {
-    unsafe fn layout(&self) {
+    unsafe fn layout(&mut self) {
         // SAFETY: Repositions viewer edit box and buttons inside `self.hwnd`.
         unsafe {
             let mut rc: RECT = std::mem::zeroed();
@@ -1388,7 +1867,21 @@ impl ViewerState {
             let pad = sc(12, d);
             let btn_h = sc(28, d);
             let eh = (h - pad * 3 - btn_h).max(sc(100, d));
-            MoveWindow(self.edit, pad, pad, (w - pad * 2).max(160), eh, 1);
+            let ew = (w - pad * 2).max(160);
+            self.edit_frame = RECT {
+                left: pad,
+                top: pad,
+                right: pad + ew,
+                bottom: pad + eh,
+            };
+            MoveWindow(
+                self.edit,
+                pad + sc(6, d),
+                pad + sc(6, d),
+                (ew - sc(12, d)).max(100),
+                (eh - sc(12, d)).max(60),
+                1,
+            );
 
             let y_bot = pad + eh + pad;
             let copy_w =
@@ -1432,13 +1925,13 @@ unsafe extern "system" fn viewer_wnd_proc(
                 cs.hInstance,
                 "EDIT",
                 &st.body,
-                WS_BORDER
-                    | WS_VSCROLL
+                WS_VSCROLL
                     | WS_TABSTOP
                     | (ES_LEFT | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32,
                 ID_VW_EDIT,
                 st.font_mono,
             );
+            attach_fluent_edit(st.edit, hwnd);
             SendMessageW(st.edit, EM_SETLIMITTEXT, 2_000_000, 0);
             set_edit_margins(st.edit, st.dpi);
 
@@ -1490,7 +1983,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                     st.dpi = new_dpi;
                     let old_ui = st.font_ui;
                     let old_mono = st.font_mono;
-                    st.font_ui = make_font("Segoe UI", 9, FW_NORMAL, new_dpi);
+                    st.font_ui = make_font_named(preferred_ui_font_name(), 9, FW_NORMAL, new_dpi);
                     st.font_mono = make_font("Consolas", 9, FW_NORMAL, new_dpi);
                     SendMessageW(st.edit, WM_SETFONT, st.font_mono as WPARAM, 1);
                     SendMessageW(st.btn_copy, WM_SETFONT, st.font_ui as WPARAM, 1);
@@ -1516,6 +2009,23 @@ unsafe extern "system" fn viewer_wnd_proc(
                 GetClientRect(hwnd, &mut rc);
                 FillRect(wparam as HDC, &rc, st.theme.br_main);
                 1
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                FillRect(hdc, &ps.rcPaint, st.theme.br_main);
+                if st.edit_frame.right > st.edit_frame.left {
+                    draw_rounded_frame(
+                        hdc,
+                        &st.edit_frame,
+                        st.theme.bg_input,
+                        st.theme.border,
+                        1,
+                        sc(6, st.dpi),
+                    );
+                }
+                EndPaint(hwnd, &ps);
+                0
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 SetBkColor(wparam as HDC, st.theme.bg_input);

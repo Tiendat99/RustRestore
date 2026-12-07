@@ -12,7 +12,7 @@ use crate::i18n::{
 };
 use crate::win::{
     appdata_local, atomic_write, hidden_cmd, is_process_running, read_text_no_bom,
-    reg_query_string, run_cmd_capture_timeout, shell_folder, CancelToken,
+    reg_query_string, run_cmd_capture_timeout, shell_folder, validate_safe_cli_id, CancelToken,
 };
 
 use super::common::{
@@ -305,6 +305,10 @@ pub(super) fn restore_code_editor_opts(
             for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 if cancel.is_some_and(CancelToken::is_cancelled) {
                     return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+                }
+                if validate_safe_cli_id(line).is_err() {
+                    ext_fail += 1;
+                    continue;
                 }
                 let mut cmd = hidden_cmd("cmd");
                 cmd.args(["/c", cli_cmd, "--install-extension", line]);

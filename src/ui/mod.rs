@@ -1,8 +1,11 @@
 //! Main desktop GUI window loop, DPI/monitor handling, shortcuts, drag-and-drop, and UI tests.
 
 mod actions;
+mod controls;
+mod fluent_dlg;
 mod layout;
 pub mod modal;
+mod profiles;
 mod state;
 mod tree;
 pub mod win32;
@@ -20,9 +23,9 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{
     ImageList_Destroy, InitCommonControlsEx, DRAWITEMSTRUCT, ICC_LISTVIEW_CLASSES,
     ICC_PROGRESS_CLASS, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, LVIF_STATE,
-    LVIS_STATEIMAGEMASK, LVM_GETHEADER, LVN_ITEMCHANGED, LVN_KEYDOWN, NMHDR, NMITEMACTIVATE,
-    NMLISTVIEW, NMLVKEYDOWN, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, TCHITTESTINFO,
-    TCM_GETCURSEL, TCM_HITTEST, TCM_SETCURSEL, TCN_SELCHANGE,
+    LVIS_STATEIMAGEMASK, LVM_GETHEADER, LVN_ITEMCHANGED, LVN_KEYDOWN, MEASUREITEMSTRUCT, NMHDR,
+    NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK,
+    TCHITTESTINFO, TCM_GETCURSEL, TCM_HITTEST, TCM_SETCURSEL, TCN_SELCHANGE,
 };
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -35,34 +38,41 @@ use windows_sys::Win32::UI::Shell::HDROP;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetCursorPos, GetMessageW, GetParent, GetSystemMetrics, GetWindowLongPtrW,
-    IsDialogMessageW, LoadCursorW, MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CBN_SELCHANGE, CB_GETCURSEL,
-    CREATESTRUCTW, EN_CHANGE, EN_KILLFOCUS, GWLP_USERDATA, HWND_TOP, ICON_BIG, ICON_SMALL,
-    IDC_ARROW, MB_ICONINFORMATION, MB_ICONWARNING, MINMAXINFO, MSG, SM_CXICON, SM_CXSMICON,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_SHOWMAXIMIZED, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETICON,
-    WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    GetWindowRect, IsDialogMessageW, LoadCursorW, MoveWindow, PostQuitMessage, RegisterClassExW,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CBN_SELCHANGE,
+    CB_GETCURSEL, CREATESTRUCTW, EN_CHANGE, EN_KILLFOCUS, GWLP_USERDATA, HWND_TOP, ICON_BIG,
+    ICON_SMALL, IDC_ARROW, MB_ICONINFORMATION, MB_ICONWARNING, MINMAXINFO, MSG, SM_CXICON,
+    SM_CXSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_SHOWMAXIMIZED, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MEASUREITEM, WM_MOUSEMOVE,
+    WM_NOTIFY, WM_PAINT, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::discovery::clean_root_input;
+use crate::fs_ops::probe_path;
 use crate::i18n::{load_ui_prefs, tr, Lang, K};
-use crate::runner::{normalize_backup_target_root, spawn_appdata_scan_worker, WM_APP_WORKER};
+use crate::runner::{
+    normalize_backup_target_root, spawn_appdata_scan_worker, CustomChoice, WM_APP_WORKER,
+};
 use crate::schedule::AUTO_LOG_FILENAME;
 use crate::theme::{
-    apply_listview_theme, draw_card_panel, draw_owner_button_with_bg, draw_owner_checkbox,
-    handle_header_customdraw, handle_listview_customdraw, paint_tab_control, CellTone, Theme,
+    apply_listview_theme, draw_card_panel, draw_fluent_button, draw_rounded_frame,
+    draw_toggle_switch, handle_header_customdraw, handle_listview_customdraw, paint_tab_control,
+    ButtonStyle, CellTone, Theme,
 };
 use crate::win::{browse_folder, is_admin, open_in_explorer, to_wide};
 
+use controls::{draw_fluent_combo_item, measure_fluent_combo_item, paint_input_frames};
+use fluent_dlg::register_fluent_dialog_class;
 use layout::{delete_fonts, rebuild_fonts};
 use modal::{prompt_password_dialog, register_modal_class};
 use state::*;
 use tree::{find_row_pos, is_chevron_click, node_at};
 use win32::{
-    clamp_rect_to_work_area, enable_drag_drop, extract_drop_first_dir, get_window_text,
-    is_hwnd_hovered, load_app_icon, lv_is_checked, lv_select_row, lv_set_checked,
-    monitor_work_area, sc, set_enabled, set_window_text, show_msg, WM_DPICHANGED_MSG,
+    clamp_rect_to_work_area, enable_drag_drop, extract_drop_paths, get_window_text,
+    is_hwnd_hovered, load_app_icon, lv_hittest_client_row, lv_is_checked, lv_select_row,
+    lv_set_checked, monitor_work_area, sc, set_enabled, set_window_text, show_msg,
+    track_mouse_leave, WM_DPICHANGED_MSG,
 };
 
 struct CreateCtx<'a> {
@@ -73,6 +83,7 @@ struct CreateCtx<'a> {
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_DROPFILES_MSG: u32 = 0x0233;
 const WM_KEYDOWN_MSG: u32 = 0x0100;
+const LVM_REDRAWITEMS_MSG: u32 = 0x1015;
 
 pub fn run() -> Result<()> {
     // SAFETY: Runs Win32 STA desktop UI loop on the process main thread.
@@ -123,6 +134,7 @@ pub fn run() -> Result<()> {
         }
 
         register_modal_class(hinst, icon_big, icon_small);
+        register_fluent_dialog_class(hinst, icon_big, icon_small);
 
         let prefs = load_ui_prefs();
         let initial_lang =
@@ -145,13 +157,24 @@ pub fn run() -> Result<()> {
             theme: Theme::new(prefs.dark_theme),
             lang: initial_lang,
             chk_imls: [0; 2],
+            row_imls: [0; 2],
             adv_cards: [zero_rect; 3],
+            main_input_frames: Vec::new(),
+            bk_input_frames: Vec::new(),
+            rs_input_frames: Vec::new(),
+            adv_input_frames: Vec::new(),
+            log_card_rect: zero_rect,
             orig_tab_proc: None,
             orig_lv_procs: [None; 2],
             hover_tab: None,
+            hover_bk_row: None,
+            hover_rs_row: None,
+            cached_root_free: None,
             dpi: 96,
             is_admin: is_admin(),
             active_tab: prefs.active_tab.clamp(0, 2),
+            log_drawer_open: prefs.log_drawer_open,
+            has_unread_log_alert: false,
             busy: false,
             suppress_lv_events: false,
             active_cancel: None,
@@ -255,7 +278,7 @@ pub fn run() -> Result<()> {
                 DispatchMessageW(&msg);
             }
         }
-        for iml in state.chk_imls {
+        for iml in state.chk_imls.into_iter().chain(state.row_imls) {
             if iml != 0 {
                 ImageList_Destroy(iml);
             }
@@ -299,6 +322,10 @@ unsafe fn handle_global_shortcut(state: &mut AppState, msg: &MSG) -> bool {
                     state.clear_log();
                     return true;
                 }
+                0x4A /* Ctrl+J */ => {
+                    state.toggle_log_drawer();
+                    return true;
+                }
                 _ => {}
             }
         } else if vk == VK_F5 {
@@ -323,6 +350,36 @@ unsafe fn handle_global_shortcut(state: &mut AppState, msg: &MSG) -> bool {
         }
     }
     false
+}
+
+fn chip_style(active: bool) -> ButtonStyle {
+    if active {
+        ButtonStyle::PillSelected
+    } else {
+        ButtonStyle::Ghost
+    }
+}
+
+unsafe fn set_backup_filter(state: &mut AppState, filter: BackupFilter) {
+    if state.backup.filter == filter {
+        return;
+    }
+    state.backup.filter = filter;
+    // SAFETY: Invalidates owner-drawn filter chips and rebuilds Backup ListView rows.
+    unsafe {
+        for btn in [
+            state.ctrl.btn_bk_flt_all,
+            state.ctrl.btn_bk_flt_found,
+            state.ctrl.btn_bk_flt_selected,
+            state.ctrl.btn_bk_flt_browsers,
+            state.ctrl.btn_bk_flt_dev,
+            state.ctrl.btn_bk_flt_system,
+            state.ctrl.btn_bk_flt_extra,
+        ] {
+            InvalidateRect(btn, std::ptr::null(), 0);
+        }
+        state.rebuild_backup_tree();
+    }
 }
 
 unsafe fn switch_to_tab(state: &mut AppState, tab_idx: i32) {
@@ -362,10 +419,51 @@ pub unsafe extern "system" fn lv_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Handles `SysHeader32` custom draw cleanly and forwards all other messages.
+    // SAFETY: Handles `SysHeader32` custom draw, tracks row hover, and forwards all other messages.
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
         if !ptr.is_null() {
+            if msg == WM_MOUSEMOVE {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let next_hover = lv_hittest_client_row(hwnd, x, y);
+                let prev_hover = {
+                    let st = &mut *ptr;
+                    let slot = if hwnd == st.ctrl.lv_backup {
+                        &mut st.hover_bk_row
+                    } else {
+                        &mut st.hover_rs_row
+                    };
+                    let old = *slot;
+                    if old != next_hover {
+                        *slot = next_hover;
+                    }
+                    old
+                };
+                if prev_hover.is_none() {
+                    track_mouse_leave(hwnd);
+                }
+                if prev_hover != next_hover {
+                    if let Some(r) = prev_hover {
+                        SendMessageW(hwnd, LVM_REDRAWITEMS_MSG, r as WPARAM, r as LPARAM);
+                    }
+                    if let Some(r) = next_hover {
+                        SendMessageW(hwnd, LVM_REDRAWITEMS_MSG, r as WPARAM, r as LPARAM);
+                    }
+                }
+            } else if msg == WM_MOUSELEAVE_MSG {
+                let prev_hover = {
+                    let st = &mut *ptr;
+                    if hwnd == st.ctrl.lv_backup {
+                        st.hover_bk_row.take()
+                    } else {
+                        st.hover_rs_row.take()
+                    }
+                };
+                if let Some(r) = prev_hover {
+                    SendMessageW(hwnd, LVM_REDRAWITEMS_MSG, r as WPARAM, r as LPARAM);
+                }
+            }
             let state = &*ptr;
             if msg == WM_NOTIFY {
                 let nm = &*(lparam as *const NMHDR);
@@ -475,17 +573,31 @@ unsafe extern "system" fn tab_page_wnd_proc(
                 }
                 1
             }
-            WM_PAINT if hwnd == state.ctrl.page_adv => {
+            WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                FillRect(hdc, &ps.rcPaint, state.theme.br_main);
-                for card in &state.adv_cards {
-                    if card.right > card.left && card.bottom > card.top {
-                        draw_card_panel(hdc, card, &state.theme, state.dpi);
+                if hwnd == state.ctrl.page_adv {
+                    FillRect(hdc, &ps.rcPaint, state.theme.br_main);
+                    for card in &state.adv_cards {
+                        if card.right > card.left && card.bottom > card.top {
+                            draw_card_panel(hdc, card, &state.theme, state.dpi);
+                        }
                     }
+                    paint_input_frames(hdc, &state.adv_input_frames, &state.theme, state.dpi);
+                } else if hwnd == state.ctrl.page_bk {
+                    FillRect(hdc, &ps.rcPaint, state.theme.br_surface);
+                    paint_input_frames(hdc, &state.bk_input_frames, &state.theme, state.dpi);
+                } else {
+                    FillRect(hdc, &ps.rcPaint, state.theme.br_surface);
+                    paint_input_frames(hdc, &state.rs_input_frames, &state.theme, state.dpi);
                 }
                 EndPaint(hwnd, &ps);
                 0
+            }
+            WM_MEASUREITEM => {
+                let mis = &mut *(lparam as *mut MEASUREITEMSTRUCT);
+                measure_fluent_combo_item(mis, state.dpi);
+                1
             }
             WM_CTLCOLORSTATIC => {
                 let ctl = lparam as HWND;
@@ -497,6 +609,9 @@ unsafe extern "system" fn tab_page_wnd_proc(
                     || ctl == state.ctrl.lbl_adv_sched_stat
                 {
                     state.theme.fg_accent
+                } else if ctl == state.ctrl.lbl_rs_snap_meta || ctl == state.ctrl.lbl_adv_sync_info
+                {
+                    state.theme.fg_muted
                 } else if ctl == state.ctrl.lbl_adv_pw_stat {
                     if state.adv.encrypt_enabled && state.adv.password.is_some() {
                         state.theme.fg_green
@@ -574,11 +689,27 @@ unsafe extern "system" fn main_wnd_proc(
                     state.dpi = new_dpi;
                     rebuild_fonts(state);
                     let mut iml0 = state.chk_imls[0];
-                    apply_listview_theme(state.ctrl.lv_backup, &state.theme, new_dpi, &mut iml0);
+                    let mut riml0 = state.row_imls[0];
+                    apply_listview_theme(
+                        state.ctrl.lv_backup,
+                        &state.theme,
+                        new_dpi,
+                        &mut iml0,
+                        &mut riml0,
+                    );
                     state.chk_imls[0] = iml0;
+                    state.row_imls[0] = riml0;
                     let mut iml1 = state.chk_imls[1];
-                    apply_listview_theme(state.ctrl.lv_restore, &state.theme, new_dpi, &mut iml1);
+                    let mut riml1 = state.row_imls[1];
+                    apply_listview_theme(
+                        state.ctrl.lv_restore,
+                        &state.theme,
+                        new_dpi,
+                        &mut iml1,
+                        &mut riml1,
+                    );
                     state.chk_imls[1] = iml1;
+                    state.row_imls[1] = riml1;
                     let sr = &*(lparam as *const RECT);
                     SetWindowPos(
                         hwnd,
@@ -596,13 +727,58 @@ unsafe extern "system" fn main_wnd_proc(
             }
             WM_DROPFILES_MSG => {
                 if !state.busy {
-                    if let Some(dir) = extract_drop_first_dir(wparam as HDROP) {
-                        let norm = normalize_backup_target_root(dir);
-                        let disp = norm.to_string_lossy().to_string();
-                        set_window_text(state.ctrl.edit_root, &disp);
-                        state.record_recent_root(&disp);
-                        state.append_log(&format!("[Drop] Backup root: {disp}"));
-                        state.refresh_snapshots();
+                    let paths = extract_drop_paths(wparam as HDROP);
+                    if !paths.is_empty() {
+                        let mut pt: POINT = std::mem::zeroed();
+                        let mut lv_rc: RECT = std::mem::zeroed();
+                        GetCursorPos(&mut pt);
+                        GetWindowRect(state.ctrl.lv_backup, &mut lv_rc);
+                        let over_bk_lv = state.active_tab == 0
+                            && pt.x >= lv_rc.left
+                            && pt.x < lv_rc.right
+                            && pt.y >= lv_rc.top
+                            && pt.y < lv_rc.bottom;
+                        if over_bk_lv {
+                            let mut added = 0usize;
+                            for p in paths {
+                                let ps = p.to_string_lossy().to_string();
+                                if !state
+                                    .backup
+                                    .custom
+                                    .iter()
+                                    .any(|c| c.path.to_string_lossy().eq_ignore_ascii_case(&ps))
+                                {
+                                    let limit = if p.is_dir() { 500 } else { 10 };
+                                    let probe = probe_path(&p, &[], limit);
+                                    let badge = probe.format_badge_lang(state.lang);
+                                    state.backup.custom.push(CustomChoice {
+                                        path: p,
+                                        badge,
+                                        checked: true,
+                                        bytes: probe.bytes,
+                                    });
+                                    added += 1;
+                                }
+                            }
+                            if added > 0 {
+                                state.rebuild_backup_tree();
+                                state.append_log(&format!(
+                                    "[Drop] Added {added} custom target(s) to Backup Tree"
+                                ));
+                            }
+                        } else if let Some(first) = paths.into_iter().next() {
+                            let dir = if first.is_dir() {
+                                first
+                            } else {
+                                first.parent().map_or(first.clone(), |p| p.to_path_buf())
+                            };
+                            let norm = normalize_backup_target_root(dir);
+                            let disp = norm.to_string_lossy().to_string();
+                            set_window_text(state.ctrl.edit_root, &disp);
+                            state.record_recent_root(&disp);
+                            state.append_log(&format!("[Drop] Backup root: {disp}"));
+                            state.refresh_snapshots();
+                        }
                     }
                 }
                 0
@@ -611,6 +787,32 @@ unsafe extern "system" fn main_wnd_proc(
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
                 FillRect(wparam as HDC, &rc, state.theme.br_main);
+                1
+            }
+            WM_PAINT => {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                FillRect(hdc, &ps.rcPaint, state.theme.br_main);
+                paint_input_frames(hdc, &state.main_input_frames, &state.theme, state.dpi);
+                if state.log_drawer_open
+                    && state.log_card_rect.right > state.log_card_rect.left
+                    && state.log_card_rect.bottom > state.log_card_rect.top
+                {
+                    draw_rounded_frame(
+                        hdc,
+                        &state.log_card_rect,
+                        state.theme.bg_input,
+                        state.theme.border,
+                        1,
+                        sc(6, state.dpi),
+                    );
+                }
+                EndPaint(hwnd, &ps);
+                0
+            }
+            WM_MEASUREITEM => {
+                let mis = &mut *(lparam as *mut MEASUREITEMSTRUCT);
+                measure_fluent_combo_item(mis, state.dpi);
                 1
             }
             WM_CTLCOLORSTATIC => {
@@ -623,12 +825,10 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 SetBkMode(hdc, TRANSPARENT as i32);
                 let col = if ctl == state.ctrl.lbl_status {
-                    state.theme.fg_green
-                } else if ctl == state.ctrl.lbl_priv {
-                    if state.is_admin {
-                        state.theme.fg_green
+                    if state.busy {
+                        state.theme.fg_accent
                     } else {
-                        state.theme.fg_amber
+                        state.theme.fg_green
                     }
                 } else {
                     state.theme.fg_text
@@ -636,11 +836,17 @@ unsafe extern "system" fn main_wnd_proc(
                 SetTextColor(hdc, col);
                 state.theme.br_main as LRESULT
             }
-            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            WM_CTLCOLOREDIT => {
                 let hdc = wparam as HDC;
                 SetBkColor(hdc, state.theme.bg_input);
                 SetTextColor(hdc, state.theme.fg_text);
                 state.theme.br_input as LRESULT
+            }
+            WM_CTLCOLORLISTBOX => {
+                let hdc = wparam as HDC;
+                SetBkColor(hdc, state.theme.bg_surface);
+                SetTextColor(hdc, state.theme.fg_text);
+                state.theme.br_surface as LRESULT
             }
             WM_CTLCOLORBTN => {
                 let hdc = wparam as HDC;
@@ -650,32 +856,106 @@ unsafe extern "system" fn main_wnd_proc(
             }
             WM_DRAWITEM => {
                 let dis = &*(lparam as *const DRAWITEMSTRUCT);
+                if dis.CtlType == 3
+                /* ODT_COMBOBOX */
+                {
+                    draw_fluent_combo_item(dis, &state.theme, state.font_ui, state.dpi);
+                    return 1;
+                }
                 let id = dis.CtlID as i32;
                 if id == ID_ADV_ENC_CHK {
-                    draw_owner_checkbox(dis, state.adv.encrypt_enabled, &state.theme, state.dpi);
+                    draw_toggle_switch(
+                        dis,
+                        state.adv.encrypt_enabled,
+                        state.theme.bg_surface,
+                        &state.theme,
+                        state.dpi,
+                    );
                 } else if id == ID_ADV_MIRROR_CHK {
-                    draw_owner_checkbox(dis, state.adv.mirror, &state.theme, state.dpi);
+                    draw_toggle_switch(
+                        dis,
+                        state.adv.mirror,
+                        state.theme.bg_surface,
+                        &state.theme,
+                        state.dpi,
+                    );
                 } else {
-                    let is_primary = id == ID_BK_RUN || id == ID_RS_RUN || id == ID_ADV_SCHED_SAVE;
-                    let outer_bg = if id == ID_HELP_BTN
+                    let style = match id {
+                        ID_BK_RUN | ID_RS_RUN | ID_ADV_SCHED_SAVE => ButtonStyle::Primary,
+                        ID_ADV_DEL_SNAP | ID_CANCEL => ButtonStyle::Danger,
+                        ID_BK_FLT_ALL => chip_style(state.backup.filter == BackupFilter::All),
+                        ID_BK_FLT_FOUND => chip_style(state.backup.filter == BackupFilter::Found),
+                        ID_BK_FLT_SELECTED => {
+                            chip_style(state.backup.filter == BackupFilter::Selected)
+                        }
+                        ID_BK_FLT_BROWSERS => {
+                            chip_style(state.backup.filter == BackupFilter::Browsers)
+                        }
+                        ID_BK_FLT_DEV => chip_style(state.backup.filter == BackupFilter::Dev),
+                        ID_BK_FLT_SYSTEM => chip_style(state.backup.filter == BackupFilter::System),
+                        ID_BK_FLT_EXTRA => chip_style(state.backup.filter == BackupFilter::Extra),
+                        ID_BK_HIDE_MISSING => {
+                            if state.backup.hide_missing {
+                                ButtonStyle::PillSelected
+                            } else {
+                                ButtonStyle::Secondary
+                            }
+                        }
+                        ID_HELP_BTN | ID_UPDATE_CHECK | ID_THEME_TOGGLE | ID_LOG_COPY
+                        | ID_LOG_CLEAR | ID_LOG_SAVE | ID_BK_SEARCH_CLR | ID_RS_SEARCH_CLR => {
+                            ButtonStyle::Ghost
+                        }
+                        ID_PRIV_BTN => {
+                            if state.is_admin {
+                                ButtonStyle::BadgeGreen
+                            } else {
+                                ButtonStyle::BadgeAmber
+                            }
+                        }
+                        ID_LOG_TOGGLE => {
+                            if state.has_unread_log_alert && !state.log_drawer_open {
+                                ButtonStyle::BadgeAmber
+                            } else {
+                                ButtonStyle::Secondary
+                            }
+                        }
+                        ID_RS_ENC_DEC => {
+                            if state
+                                .restore
+                                .snapshots
+                                .get(state.restore.active)
+                                .is_some_and(|s| s.encrypted)
+                            {
+                                ButtonStyle::BadgeAmber
+                            } else {
+                                ButtonStyle::Secondary
+                            }
+                        }
+                        _ => ButtonStyle::Secondary,
+                    };
+                    let outer_bg = if id == ID_PRIV_BTN
+                        || id == ID_HELP_BTN
                         || id == ID_UPDATE_CHECK
                         || id == ID_THEME_TOGGLE
                         || id == ID_ROOT_HISTORY
                         || id == ID_ROOT_BROWSE
                         || id == ID_ROOT_OPEN
                         || id == ID_CANCEL
+                        || id == ID_LOG_TOGGLE
                         || id == ID_LOG_COPY
                         || id == ID_LOG_CLEAR
                         || id == ID_LOG_SAVE
                     {
                         state.theme.bg_main
+                    } else if id == ID_BK_SEARCH_CLR || id == ID_RS_SEARCH_CLR {
+                        state.theme.bg_input
                     } else {
                         state.theme.bg_surface
                     };
-                    draw_owner_button_with_bg(
+                    draw_fluent_button(
                         dis,
                         &state.theme,
-                        is_primary,
+                        style,
                         is_hwnd_hovered(dis.hwndItem),
                         outer_bg,
                         state.dpi,
@@ -700,6 +980,8 @@ unsafe extern "system" fn main_wnd_proc(
                             );
                         }
                     }
+                    ID_PRIV_BTN => state.prompt_relaunch_admin(),
+                    ID_LOG_TOGGLE => state.toggle_log_drawer(),
                     ID_HELP_BTN => state.show_help_about(),
                     ID_UPDATE_CHECK => state.check_for_updates(),
                     ID_THEME_TOGGLE => {
@@ -745,7 +1027,28 @@ unsafe extern "system" fn main_wnd_proc(
                             open_in_explorer(&root);
                         }
                     }
-                    ID_BK_SEARCH if code == EN_CHANGE => state.rebuild_backup_tree(),
+                    ID_BK_SEARCH if code == EN_CHANGE => {
+                        state.update_search_clear_buttons();
+                        state.rebuild_backup_tree();
+                    }
+                    ID_BK_SEARCH_CLR => {
+                        set_window_text(state.ctrl.edit_bk_search, "");
+                        state.update_search_clear_buttons();
+                        state.rebuild_backup_tree();
+                        SetFocus(state.ctrl.edit_bk_search);
+                    }
+                    ID_BK_FLT_ALL => set_backup_filter(state, BackupFilter::All),
+                    ID_BK_FLT_FOUND => set_backup_filter(state, BackupFilter::Found),
+                    ID_BK_FLT_SELECTED => set_backup_filter(state, BackupFilter::Selected),
+                    ID_BK_FLT_BROWSERS => set_backup_filter(state, BackupFilter::Browsers),
+                    ID_BK_FLT_DEV => set_backup_filter(state, BackupFilter::Dev),
+                    ID_BK_FLT_SYSTEM => set_backup_filter(state, BackupFilter::System),
+                    ID_BK_FLT_EXTRA => set_backup_filter(state, BackupFilter::Extra),
+                    ID_BK_HIDE_MISSING => {
+                        state.backup.hide_missing = !state.backup.hide_missing;
+                        InvalidateRect(state.ctrl.btn_bk_hide_missing, std::ptr::null(), 0);
+                        state.rebuild_backup_tree();
+                    }
                     ID_BK_REC => state.set_all_backup_checks(2),
                     ID_BK_ALL => state.set_all_backup_checks(1),
                     ID_BK_NONE => state.set_all_backup_checks(0),
@@ -753,6 +1056,7 @@ unsafe extern "system" fn main_wnd_proc(
                     ID_BK_EXPAND => state.toggle_all_backup_expand(),
                     ID_BK_APPDATA => state.open_appdata_picker(),
                     ID_BK_CUSTOM => state.open_custom_paths_picker(),
+                    ID_BK_PROFILES => state.show_profiles_menu(),
                     ID_BK_DRY_RUN => state.run_dry_run_preview(),
                     ID_BK_RUN => state.start_backup(None),
                     ID_RS_COMBO if code == CBN_SELCHANGE => {
@@ -762,8 +1066,37 @@ unsafe extern "system" fn main_wnd_proc(
                             state.load_active_snapshot_rows();
                         }
                     }
-                    ID_RS_SEARCH if code == EN_CHANGE => state.rebuild_restore_tree(),
+                    ID_RS_SEARCH if code == EN_CHANGE => {
+                        state.update_search_clear_buttons();
+                        state.rebuild_restore_tree();
+                    }
+                    ID_RS_SEARCH_CLR => {
+                        set_window_text(state.ctrl.edit_rs_search, "");
+                        state.update_search_clear_buttons();
+                        state.rebuild_restore_tree();
+                        SetFocus(state.ctrl.edit_rs_search);
+                    }
                     ID_RS_REFRESH => state.refresh_snapshots(),
+                    ID_RS_OPEN_SNAP => {
+                        if let Some(snap) = state.restore.snapshots.get(state.restore.active) {
+                            if snap.snapshot_dir.exists() {
+                                open_in_explorer(&snap.snapshot_dir);
+                            }
+                        }
+                    }
+                    ID_RS_ENC_DEC => {
+                        if let Some(snap) = state.restore.snapshots.get(state.restore.active) {
+                            let enc = !snap.encrypted;
+                            state.encrypt_or_unlock_selected_snapshot(enc);
+                        }
+                    }
+                    ID_RS_PRE_BACKUP => {
+                        let pre_dir = crate::win::appdata_local()
+                            .join("RustRestore")
+                            .join("PreRestoreBackup");
+                        let _ = fs::create_dir_all(&pre_dir);
+                        open_in_explorer(&pre_dir);
+                    }
                     ID_RS_RESTORABLE => state.set_all_restore_checks(2),
                     ID_RS_ALL => state.set_all_restore_checks(1),
                     ID_RS_NONE => state.set_all_restore_checks(0),
@@ -809,6 +1142,7 @@ unsafe extern "system" fn main_wnd_proc(
                     ID_ADV_SCHED_SAVE => state.save_and_enable_schedule(),
                     ID_ADV_SCHED_RUN => state.run_auto_backup_now(),
                     ID_ADV_SCHED_DEL => state.disable_schedule(),
+                    ID_ADV_SYNC_SEL => state.sync_auto_backup_from_tab(),
                     ID_ADV_TOOLS_REF => state.refresh_tools_status(),
                     ID_ADV_OPEN_LOG => {
                         let raw = clean_root_input(&get_window_text(state.ctrl.edit_root));
@@ -820,7 +1154,7 @@ unsafe extern "system" fn main_wnd_proc(
                             open_in_explorer(&root);
                         } else {
                             show_msg(
-                                hwnd,
+                                state.chrome(),
                                 tr(state.lang, K::TitleAutoLog),
                                 tr(state.lang, K::MsgAutoLogMissing),
                                 MB_ICONINFORMATION,
@@ -841,6 +1175,9 @@ unsafe extern "system" fn main_wnd_proc(
                         state.ctrl.lv_backup,
                         lparam,
                         &state.theme,
+                        state.dpi,
+                        state.hover_bk_row,
+                        (true, true),
                         |row| {
                             state
                                 .backup
@@ -857,6 +1194,9 @@ unsafe extern "system" fn main_wnd_proc(
                         state.ctrl.lv_restore,
                         lparam,
                         &state.theme,
+                        state.dpi,
+                        state.hover_rs_row,
+                        (true, true),
                         |row| {
                             state
                                 .restore
@@ -1063,7 +1403,7 @@ unsafe extern "system" fn main_wnd_proc(
             WM_CLOSE => {
                 if state.busy {
                     show_msg(
-                        hwnd,
+                        state.chrome(),
                         tr(state.lang, K::MainWindowTitle),
                         tr(state.lang, K::OpRunningMsg),
                         MB_ICONWARNING,
@@ -1385,8 +1725,11 @@ mod tests {
                 };
                 let t = Theme::new(dark);
                 let iml = crate::theme::create_checkbox_imagelist(&t, dpi);
+                let riml = crate::theme::create_row_spacer_imagelist(dpi);
                 assert_ne!(iml, 0);
+                assert_ne!(riml, 0);
                 windows_sys::Win32::UI::Controls::ImageList_Destroy(iml);
+                windows_sys::Win32::UI::Controls::ImageList_Destroy(riml);
             }
             let after = GetGuiResources(proc_h, GR_GDIOBJECTS);
             let leaked = after.saturating_sub(before);

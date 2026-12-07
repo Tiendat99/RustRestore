@@ -66,7 +66,6 @@ mod tests {
         let keys = [
             MainWindowTitle,
             PrivAdmin,
-            PrivStd,
             ThemeDark,
             ThemeLight,
             BackupFolderLabel,
@@ -381,6 +380,41 @@ mod tests {
             MsgNeedTwoSnapshots,
             HelpAboutBody,
             NoRecentRoots,
+            BtnYes,
+            BtnNo,
+            BtnRunAsAdmin,
+            TitleRunAsAdmin,
+            MsgRunAsAdminConfirm,
+            BtnLogShow,
+            BtnLogHide,
+            FilterAll,
+            FilterFound,
+            FilterSelected,
+            FilterBrowsers,
+            FilterDev,
+            FilterSystem,
+            FilterExtra,
+            BtnHideMissing,
+            BtnRemove,
+            BtnProfiles,
+            PresetFullMigration,
+            PresetDeveloper,
+            PresetPersonalBrowsers,
+            PresetGamingMedia,
+            PresetLightweight,
+            MenuSaveProfile,
+            MenuExportProfile,
+            MenuImportProfile,
+            MenuDeleteSavedProfile,
+            TitleSaveProfile,
+            PromptProfileName,
+            FileFilterProfile,
+            BtnOpenFolder,
+            BtnPreBackup,
+            ChkCloseRunningApps,
+            DlgBrowse,
+            PkgInstalledTag,
+            BtnSyncFromBackup,
         ];
         for lang in Lang::ALL {
             assert!(
@@ -419,6 +453,9 @@ mod tests {
             incremental: true,
             mirror: true,
             encrypt_enabled: true,
+            log_drawer_open: false,
+            hide_missing: false,
+            ..UiPrefs::default()
         };
         push_recent_root(&mut prefs.recent_roots, r"D:\Backups");
         push_recent_root(&mut prefs.recent_roots, r"E:\Backup");
@@ -436,7 +473,7 @@ mod tests {
     #[test]
     fn every_builtin_item_translated_in_all_languages() {
         let items = build_builtin_items();
-        assert_eq!(items.len(), 32);
+        assert_eq!(items.len(), 38);
         for lang in Lang::ALL {
             for item in &items {
                 let txt = builtin_item_texts(lang, &item.id).unwrap_or_else(|| {
@@ -541,8 +578,11 @@ mod tests {
     #[test]
     fn parameterized_formatters_embed_arguments_across_all_languages() {
         for lang in Lang::ALL {
-            let s_bk = fmt_backup_summary(lang, 7, 4, 2, 1, "Full");
-            assert!(s_bk.contains('7') && s_bk.contains("Full"));
+            let s_bk =
+                fmt_backup_summary_with_size(lang, 7, 2048, Some(1024 * 1024 * 1024), "Full");
+            assert!(s_bk.contains('7') && s_bk.contains("Full") && s_bk.contains("2 KB"));
+            let s_modal = fmt_modal_summary(lang, 3, 10, 4096);
+            assert!(s_modal.contains('3') && s_modal.contains("10") && s_modal.contains("4 KB"));
 
             let s_rs = fmt_restore_summary(lang, 3, "SnapZ", true);
             assert!(s_rs.contains('3') && s_rs.contains("SnapZ"));
@@ -558,6 +598,16 @@ mod tests {
 
             let s_cli = fmt_cli_tools_status(lang, "OK", "Missing", "OK");
             assert!(s_cli.contains("OK") && s_cli.contains("Missing"));
+
+            let s_meta =
+                fmt_snapshot_meta(lang, "2026-12-06", "PC", "Alice", 12, 5 * 1024 * 1024, true);
+            assert!(s_meta.contains("PC\\Alice") && s_meta.contains("12"));
+
+            let s_sync = fmt_adv_sync_summary(lang, 8, 2, 1);
+            assert!(s_sync.contains('8') && s_sync.contains('2') && s_sync.contains('1'));
+
+            let s_prof = fmt_profile_applied(lang, "Dev", 9);
+            assert!(s_prof.contains("Dev") && s_prof.contains('9'));
         }
     }
 
@@ -617,6 +667,24 @@ mod tests {
             incremental: true,
             mirror: true,
             encrypt_enabled: true,
+            log_drawer_open: true,
+            hide_missing: true,
+            selected_builtin_ids: Some(vec!["ssh".into(), "dotfiles".into()]),
+            saved_appdata: vec![SavedAppDataPref {
+                scope_roaming: true,
+                folder: "Code".into(),
+            }],
+            saved_custom_paths: vec![r"D:\Projects".into()],
+            excluded_subkeys: std::collections::HashMap::from([(
+                "dotfiles".into(),
+                vec!["entry::.vimrc".into()],
+            )]),
+            profiles: vec![BackupProfile {
+                name: "Dev".into(),
+                builtin_ids: vec!["ssh".into()],
+                appdata: Vec::new(),
+                custom_paths: Vec::new(),
+            }],
         };
         save_ui_prefs_to(&prefs_path, &prefs).unwrap();
         let loaded = load_ui_prefs_from(&prefs_path).unwrap();
@@ -627,6 +695,15 @@ mod tests {
         assert_eq!(loaded.active_tab, 2);
         assert_eq!(loaded.recent_roots.len(), 2);
         assert!(loaded.incremental && loaded.mirror && loaded.encrypt_enabled);
+        assert!(loaded.log_drawer_open && loaded.hide_missing);
+        assert_eq!(
+            loaded.selected_builtin_ids.as_deref(),
+            Some(&["ssh".to_string(), "dotfiles".to_string()][..])
+        );
+        assert_eq!(loaded.saved_appdata.len(), 1);
+        assert_eq!(loaded.saved_custom_paths, vec![r"D:\Projects".to_string()]);
+        assert_eq!(loaded.excluded_subkeys.len(), 1);
+        assert_eq!(loaded.profiles.len(), 1);
 
         assert_eq!(Lang::Ja.index(), 3);
         assert_eq!(Lang::from_index(3), Lang::Ja);

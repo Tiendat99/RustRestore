@@ -23,13 +23,13 @@ use crate::fs_ops::{
     copy_path_with_options, copy_selected_entries_with_options, CopyMode, CopyOptions, CopyStats,
     CACHE_DIR_EXCLUDES,
 };
-use crate::i18n::{fmt_ref_only_path, fmt_restored_to, tr, Lang, K};
+use crate::i18n::{fmt_process_running, fmt_ref_only_path, fmt_restored_to, tr, Lang, K};
 use crate::theme::CellTone;
 #[cfg(test)]
 use crate::win::PackageSource;
 use crate::win::{
     appdata_local, appdata_roaming, is_process_running, remap_user_path,
-    validate_single_segment_name, AppPackage, CancelToken,
+    validate_custom_restore_path, validate_single_segment_name, AppPackage, CancelToken,
 };
 
 use browsers::{backup_chromium_ctx, restore_chromium_opts};
@@ -148,8 +148,11 @@ pub enum ItemStrategy {
         user_data_dir: PathBuf,
         process_exe: &'static str,
     },
-    /// Firefox profile directory.
-    FirefoxBrowser,
+    /// Firefox / Zen Gecko browser profile directory.
+    GeckoBrowser {
+        root_dir: PathBuf,
+        process_exe: &'static str,
+    },
     /// Steam config, userdata, and library manifest list.
     SteamConfig,
     /// Installed apps list (Uninstall registry + winget export).
@@ -204,6 +207,7 @@ pub struct ProbedItem {
     pub suggested_on: bool,
     pub found: bool,
     pub badge_tone: CellTone,
+    pub est_bytes: u64,
 }
 
 #[cfg(test)]
@@ -326,9 +330,11 @@ pub fn execute_backup_with_ctx(
             backup_chromium_ctx(user_data_dir, dest, ctx, on_bytes)
         }
 
-        ItemStrategy::FirefoxBrowser => {
-            let dir = appdata_roaming().join("Mozilla").join("Firefox");
-            if !dir.exists() {
+        ItemStrategy::GeckoBrowser {
+            root_dir,
+            process_exe,
+        } => {
+            if !root_dir.exists() {
                 return ItemOutcome::skipped(tr(lang, K::OutFirefoxNotFound));
             }
             let excl_rels = exclude_rel_set(subkeys);
@@ -343,11 +349,16 @@ pub fn execute_backup_with_ctx(
             };
             let stats = match entry_name_set(subkeys) {
                 Some(names) => {
-                    copy_selected_entries_with_options(&dir, dest, &names, &copy_opts, on_bytes)
+                    copy_selected_entries_with_options(root_dir, dest, &names, &copy_opts, on_bytes)
                 }
-                None => copy_path_with_options(&dir, dest, &copy_opts, on_bytes),
+                None => copy_path_with_options(root_dir, dest, &copy_opts, on_bytes),
             };
-            summarize_copy_stats_lang(tr(lang, K::OutFirefoxBackedUp), stats, lang)
+            let label = if *process_exe == "firefox.exe" {
+                tr(lang, K::OutFirefoxBackedUp).to_string()
+            } else {
+                format!("Backed up {process_exe} profile")
+            };
+            summarize_copy_stats_lang(&label, stats, lang)
         }
 
         ItemStrategy::SteamConfig => backup_steam_ctx(dest, ctx, on_bytes),
@@ -442,11 +453,18 @@ pub fn execute_restore_with_ctx(
             process_exe,
         } => restore_chromium_opts(user_data_dir, process_exe, src, subkeys, lang, cancel),
 
-        ItemStrategy::FirefoxBrowser => {
-            if is_process_running("firefox.exe") {
-                return ItemOutcome::warn(tr(lang, K::OutFirefoxRunning));
+        ItemStrategy::GeckoBrowser {
+            root_dir,
+            process_exe,
+        } => {
+            if is_process_running(process_exe) {
+                let msg = if *process_exe == "firefox.exe" {
+                    tr(lang, K::OutFirefoxRunning).to_string()
+                } else {
+                    fmt_process_running(lang, process_exe)
+                };
+                return ItemOutcome::warn(msg);
             }
-            let dir = appdata_roaming().join("Mozilla").join("Firefox");
             let excl_rels = exclude_rel_set(subkeys);
             let copy_opts = CopyOptions {
                 exclude_dirs: &[],
@@ -458,10 +476,14 @@ pub fn execute_restore_with_ctx(
                 cancel,
             };
             let stats = match entry_name_set(subkeys) {
-                Some(names) => {
-                    copy_selected_entries_with_options(src, &dir, &names, &copy_opts, &mut |_| {})
-                }
-                None => copy_path_with_options(src, &dir, &copy_opts, &mut |_| {}),
+                Some(names) => copy_selected_entries_with_options(
+                    src,
+                    root_dir,
+                    &names,
+                    &copy_opts,
+                    &mut |_| {},
+                ),
+                None => copy_path_with_options(src, root_dir, &copy_opts, &mut |_| {}),
             };
             summarize_copy_stats_lang(tr(lang, K::OutFirefoxRestored), stats, lang)
         }
@@ -558,7 +580,17 @@ pub fn execute_dynamic_restore_with_ctx(
             let Some(orig) = &entry.original_path else {
                 return ItemOutcome::err(tr(lang, K::OutMissingOrigPath));
             };
-            remap_user_path(Path::new(orig), old_username)
+            if let Err(e) = validate_custom_restore_path(Path::new(orig)) {
+                return ItemOutcome::err(format!("Unsafe restore path {orig:?}: {e}"));
+            }
+            let remapped = remap_user_path(Path::new(orig), old_username);
+            if let Err(e) = validate_custom_restore_path(&remapped) {
+                return ItemOutcome::err(format!(
+                    "Unsafe remapped restore path {:?}: {e}",
+                    remapped.display()
+                ));
+            }
+            remapped
         }
         EntryKind::BuiltIn => return ItemOutcome::err(tr(lang, K::OutUnexpectedBuiltin)),
     };

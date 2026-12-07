@@ -43,6 +43,7 @@ fn custom_selection(paths: &[&Path]) -> BackupSelection {
                 path: p.to_path_buf(),
                 badge: String::new(),
                 checked: true,
+                bytes: 0,
             })
             .collect(),
     }

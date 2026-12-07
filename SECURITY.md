@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `3.0.x` | Yes       |
-| `2.2.x` | Upgrade to `3.0.x` |
-| `< 2.2` | No        |
+| `3.1.x` | Yes       |
+| `3.0.x` | Upgrade to `3.1.x` |
+| `< 3.0` | No        |
 
 ## Reporting a Vulnerability
 
@@ -55,10 +55,10 @@ Understanding how **Rust Restore** interacts with Windows permissions and creden
 ### 5. Path Safety, Atomic Writes & Pre-Restore Safety Backups
 
 - Backups may contain SSH private keys (`Dev\SSH`), editor/AI tool configurations (`Dev\VSCode`, `Dev\Cursor`, `Dev\Gemini`), and user-selected AppData or Custom Paths.
-- **Path Traversal & Reserved Device Guard**: `validate_safe_rel_path` and `validate_manifest_subdir` reject `..` traversal, drive-rooted/UNC paths, trailing dots/spaces, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`) across manifest subdirs, AppData `target_name`, and archive extraction.
-- **Reparse-Point & Transaction Safety**: `fs_ops` checks `is_reparse_point` (`FILE_ATTRIBUTE_REPARSE_POINT`) to skip junctions/symlinks during probing and copying. JSON configs/manifests use `atomic_write`, incomplete runs carry `.backup_in_progress`, and critical restores (`hosts`, Env Vars, Registry, `.ssh`, browsers) save pre-restore safety backups under `%LOCALAPPDATA%\RustRestore\PreRestoreBackup\` (retaining up to 15).
+- **Path Traversal, Command & Reserved Device Guard**: `validate_safe_rel_path`, `validate_manifest_subdir`, and `validate_custom_restore_path` reject `..` traversal, drive-rooted/UNC paths, trailing dots/spaces, `%SystemRoot%`/`\Windows` custom restore targets, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`) across manifest subdirs, AppData `target_name`, `CustomPath` targets, and archive extraction. `validate_safe_cli_id` validates extension and package IDs before invoking package managers via `cmd /c`.
+- **Reparse-Point & Transaction Safety**: `fs_ops` checks `is_reparse_point` (`FILE_ATTRIBUTE_REPARSE_POINT`) to skip junctions/symlinks during probing and copying and disables mirror pruning if source enumeration fails. JSON configs/manifests use `atomic_write`, incremental encrypted archive promotion stages `snapshot.rrbak.prev` for rollback, incomplete runs carry `.backup_in_progress`, and critical restores (`hosts`, Env Vars, Registry, `.ssh`, browsers) save pre-restore safety backups under `%LOCALAPPDATA%\RustRestore\PreRestoreBackup\` (retaining up to 15).
 
 ### 6. Manual GitHub Self-Update (`src/updater.rs`)
 
 - **No Automatic / Background Network Calls**: `Rust Restore` makes zero network requests on launch, on timers, or during backup/restore operations. Update checks occur strictly when the user clicks **Check Update**.
-- **Transport, Host & Integrity Verification**: Queries `api.github.com` exclusively over HTTPS (`WinHTTP`), validates both configured and post-redirect (`WINHTTP_OPTION_URL`) URLs against `github.com` / `githubusercontent.com` HTTPS hosts, enforces ZipSlip path validation during extraction, validates the PE executable header, enforces fail-closed SHA-256 checksum verification against `SHA256SUMS.txt` (both the portable `.zip` and extracted `.exe`) via Windows CNG (`BCrypt`), and records any executable replacement error diagnostics to `%TEMP%\rr_update.log`.
+- **Transport, Host & Integrity Verification**: Queries `api.github.com` exclusively over HTTPS (`WinHTTP`), disables automatic redirects (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`) and validates every redirect `Location` and final `WINHTTP_OPTION_URL` fail-closed against strict GitHub release hosts (`github.com`, `api.github.com`, `codeload.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) on port `443`, validates asset filenames (`validate_single_segment_name`), enforces ZipSlip path validation during extraction, validates the PE executable header, enforces fail-closed SHA-256 checksum verification against `SHA256SUMS.txt` (both the portable `.zip` and extracted `.exe`) via Windows CNG (`BCrypt`), invokes `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` explicitly, and records update swap diagnostics to `%TEMP%\rr_update_*.log`.

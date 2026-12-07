@@ -128,6 +128,35 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Generate a collision-free temporary file/directory path under `std::env::temp_dir()`.
+pub fn unique_temp_path(prefix: &str) -> PathBuf {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    env::temp_dir().join(format!("{prefix}_{}_{ts}_{seq}", std::process::id()))
+}
+
+/// Resolve the system `powershell.exe` path explicitly to prevent binary hijacking from the app folder.
+pub fn powershell_exe_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        let root = env::var_os("SystemRoot")
+            .or_else(|| env::var_os("WINDIR"))
+            .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+        let candidate = PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
 /// Prefix deep Windows paths (> 240 chars) with `\\?\` or `\\?\UNC\` so Win32 file APIs handle >260 chars.
 pub fn to_long_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
@@ -136,11 +165,16 @@ pub fn to_long_path(path: &Path) -> PathBuf {
         if s.len() <= 240 || s.starts_with(r"\\?\") {
             return path.to_path_buf();
         }
-        if let Some(unc) = s.strip_prefix(r"\\") {
+        let norm = if s.contains('/') {
+            std::borrow::Cow::Owned(s.replace('/', "\\"))
+        } else {
+            std::borrow::Cow::Borrowed(s.as_ref())
+        };
+        if let Some(unc) = norm.strip_prefix(r"\\") {
             return PathBuf::from(format!(r"\\?\UNC\{unc}"));
         }
         if path.is_absolute() {
-            return PathBuf::from(format!(r"\\?\{s}"));
+            return PathBuf::from(format!(r"\\?\{norm}"));
         }
     }
     path.to_path_buf()
@@ -251,6 +285,80 @@ pub fn validate_single_segment_name(name: &str) -> Result<()> {
     validate_segment(name, name)
 }
 
+/// Validate a package/extension identifier before passing to `cmd /c` or package managers.
+pub fn validate_safe_cli_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 256 {
+        bail!("Invalid package/extension identifier length");
+    }
+    if id.starts_with('-') || id.starts_with('/') || id.starts_with('.') || id.contains("..") {
+        bail!("Unsafe package/extension identifier prefix/traversal: {id}");
+    }
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | '@' | '+' | ':'))
+    {
+        bail!("Disallowed characters in package/extension identifier: {id}");
+    }
+    Ok(())
+}
+
+/// Validate a custom restore target path against UNC/device paths, traversal, reserved names, and system roots.
+pub fn validate_custom_restore_path(path: &Path) -> Result<()> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() {
+        bail!("Custom restore path cannot be empty");
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") {
+        bail!("UNC or device paths are not allowed as restore targets: {raw}");
+    }
+    if !path.is_absolute() {
+        bail!("Relative restore target rejected: {raw}");
+    }
+    let mut has_normal = false;
+    let mut first_normal_lower: Option<String> = None;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => match p.kind() {
+                std::path::Prefix::Disk(_) => {}
+                _ => bail!("Disallowed path prefix in restore target: {raw}"),
+            },
+            Component::RootDir => {}
+            Component::Normal(os) => {
+                has_normal = true;
+                let seg = os
+                    .to_str()
+                    .with_context(|| format!("Non-UTF-8 segment in restore target: {raw}"))?;
+                validate_segment(seg, &raw)?;
+                if first_normal_lower.is_none() {
+                    first_normal_lower = Some(seg.to_ascii_lowercase());
+                }
+            }
+            Component::CurDir | Component::ParentDir => {
+                bail!("Disallowed traversal component in restore target: {raw}");
+            }
+        }
+    }
+    if !has_normal {
+        bail!("Refusing to restore directly to drive root: {raw}");
+    }
+    if matches!(first_normal_lower.as_deref(), Some("windows")) {
+        bail!("Refusing to restore directly into Windows directory: {raw}");
+    }
+    if let Ok(sys_root) = env::var("SystemRoot").or_else(|_| env::var("WINDIR")) {
+        let sys_low = sys_root.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        let raw_low = raw
+            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        if !sys_low.is_empty()
+            && (raw_low == sys_low || raw_low.starts_with(&format!("{sys_low}\\")))
+        {
+            bail!("Refusing to restore directly into SystemRoot: {raw}");
+        }
+    }
+    Ok(())
+}
+
 /// Create a `Command` that never flashes a console window when launched from a Windows GUI app.
 pub fn hidden_cmd(program: &str) -> Command {
     let mut cmd = Command::new(program);
@@ -331,11 +439,33 @@ pub fn from_wide_buf(buf: &[u16]) -> String {
 }
 
 #[cfg(windows)]
+struct ComInitGuard(bool);
+
+#[cfg(windows)]
+impl ComInitGuard {
+    unsafe fn enter() -> Self {
+        use windows_sys::Win32::System::Com::CoInitializeEx;
+        // SAFETY: Initializes COM STA on the current thread; S_OK (0) and S_FALSE (1) require matching CoUninitialize.
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), 2) };
+        Self(hr == 0 || hr == 1)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            use windows_sys::Win32::System::Com::CoUninitialize;
+            // SAFETY: Balances a successful CoInitializeEx in `enter()`.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+#[cfg(windows)]
 unsafe fn browse_folder_modern(owner: isize, title: &str) -> Option<PathBuf> {
     use windows_sys::core::GUID;
-    use windows_sys::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER,
-    };
+    use windows_sys::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 
     const CLSID_FILE_OPEN_DIALOG: GUID = GUID {
         data1: 0xDC1C_5A9C,
@@ -359,9 +489,9 @@ unsafe fn browse_folder_modern(owner: isize, title: &str) -> Option<PathBuf> {
         vtbl: *const *const c_void,
     }
 
-    // SAFETY: Standard Win32 COM STA dialog creation; `CoTaskMemFree` and COM `Release` are called before returning.
+    // SAFETY: Standard Win32 COM STA dialog creation; `CoTaskMemFree`, COM `Release`, and `CoUninitialize` are called before returning.
     unsafe {
-        let _ = CoInitializeEx(std::ptr::null(), 2);
+        let _com_guard = ComInitGuard::enter();
         let mut dlg_raw: *mut c_void = std::ptr::null_mut();
         let hr = CoCreateInstance(
             &CLSID_FILE_OPEN_DIALOG,
@@ -441,7 +571,7 @@ pub fn browse_folder(owner: isize, title: &str) -> Option<PathBuf> {
         if let Some(p) = unsafe { browse_folder_modern(owner, title) } {
             return Some(p);
         }
-        use windows_sys::Win32::System::Com::{CoInitializeEx, CoTaskMemFree};
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
         use windows_sys::Win32::UI::Shell::{
             SHBrowseForFolderW, SHGetPathFromIDListW, BIF_EDITBOX, BIF_NEWDIALOGSTYLE,
             BIF_RETURNONLYFSDIRS, BROWSEINFOW,
@@ -449,7 +579,7 @@ pub fn browse_folder(owner: isize, title: &str) -> Option<PathBuf> {
 
         // SAFETY: Standard Win32 fallback shell folder picker; returned PIDL freed via `CoTaskMemFree`.
         unsafe {
-            let _ = CoInitializeEx(std::ptr::null(), 2);
+            let _com_guard = ComInitGuard::enter();
             let title_w = to_wide(title);
             let mut disp = [0u16; 260];
             let bi = BROWSEINFOW {
@@ -692,11 +822,23 @@ pub fn reg_enum_string_values(hklm: bool, subkey: &str) -> Result<Vec<(String, S
                 break;
             }
             if er == ERROR_MORE_DATA {
+                let mut grew = false;
                 if name_len as usize + 2 > name_buf.len() {
                     name_buf.resize(name_len as usize + 256, 0);
+                    grew = true;
                 }
                 if data_len as usize + 4 > data_buf.len() {
                     data_buf.resize(data_len as usize + 1024, 0);
+                    grew = true;
+                }
+                if !grew {
+                    if name_buf.len() < 32_768 {
+                        name_buf.resize(name_buf.len() * 2, 0);
+                    } else if data_buf.len() < 16 * 1024 * 1024 {
+                        data_buf.resize(data_buf.len() * 2, 0);
+                    } else {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -858,8 +1000,8 @@ fn known_folder_path(reg_value: &str) -> Option<PathBuf> {
     use windows_sys::core::GUID;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{
-        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Pictures,
-        FOLDERID_SavedGames, SHGetKnownFolderPath,
+        FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music,
+        FOLDERID_Pictures, FOLDERID_SavedGames, FOLDERID_Videos, SHGetKnownFolderPath,
     };
 
     let folder_id: Option<&GUID> = match reg_value {
@@ -867,6 +1009,8 @@ fn known_folder_path(reg_value: &str) -> Option<PathBuf> {
         "Personal" => Some(&FOLDERID_Documents),
         "{374DE290-123F-4565-9164-39C4925E467B}" => Some(&FOLDERID_Downloads),
         "My Pictures" => Some(&FOLDERID_Pictures),
+        "My Video" => Some(&FOLDERID_Videos),
+        "My Music" => Some(&FOLDERID_Music),
         "{4C5C32FF-BB9D-43b0-B5B4-2D72E54EAAA4}" => Some(&FOLDERID_SavedGames),
         _ => None,
     };
@@ -973,7 +1117,8 @@ pub fn run_ps_with_timeout(
     bytes.extend_from_slice(full_script.as_bytes());
     fs::write(&temp_path, &bytes).context("Failed to write temporary PowerShell script")?;
 
-    let mut cmd = hidden_cmd("powershell");
+    let ps_exe = powershell_exe_path();
+    let mut cmd = hidden_cmd(&ps_exe.to_string_lossy());
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -1055,6 +1200,65 @@ pub fn find_running_processes(exe_names: &[&str]) -> Vec<String> {
 /// Check whether a process (e.g. "brave.exe") is currently running.
 pub fn is_process_running(exe_name: &str) -> bool {
     !find_running_processes(&[exe_name]).is_empty()
+}
+
+/// Gracefully terminate processes matching any executable name in `exe_names`, returning count closed.
+pub fn terminate_processes(exe_names: &[&str]) -> usize {
+    if exe_names.is_empty() {
+        return 0;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
+        };
+
+        // SAFETY: Toolhelp process snapshot + scoped `OpenProcess` handles closed cleanly on exit.
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return 0;
+            }
+            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut killed = 0usize;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    let proc_name = from_wide_buf(&pe.szExeFile);
+                    if exe_names.iter().any(|t| proc_name.eq_ignore_ascii_case(t)) {
+                        let proc_h = OpenProcess(
+                            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+                            0,
+                            pe.th32ProcessID,
+                        );
+                        if !proc_h.is_null() {
+                            if TerminateProcess(proc_h, 1) != 0 {
+                                WaitForSingleObject(proc_h, 2000);
+                                killed += 1;
+                            }
+                            CloseHandle(proc_h);
+                        }
+                    }
+                    if Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            killed
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe_names;
+        0
+    }
 }
 
 /// Return free bytes available to the current user on the volume containing `path`.
@@ -1182,6 +1386,16 @@ pub mod wifi_native {
 
     impl WlanLib {
         fn load() -> Option<Self> {
+            struct LibGuard(windows_sys::Win32::Foundation::HMODULE);
+            impl Drop for LibGuard {
+                fn drop(&mut self) {
+                    if !self.0.is_null() {
+                        // SAFETY: Frees `wlanapi.dll` if symbol resolution fails before `WlanLib` takes ownership.
+                        unsafe { FreeLibrary(self.0) };
+                    }
+                }
+            }
+
             let dll = to_wide("wlanapi.dll");
             // SAFETY: Dynamically loads standard system `wlanapi.dll` if present.
             unsafe {
@@ -1189,6 +1403,7 @@ pub mod wifi_native {
                 if hmod.is_null() {
                     return None;
                 }
+                let guard = LibGuard(hmod);
                 let open_handle = GetProcAddress(hmod, c"WlanOpenHandle".as_ptr().cast())?;
                 let close_handle = GetProcAddress(hmod, c"WlanCloseHandle".as_ptr().cast())?;
                 let free_memory = GetProcAddress(hmod, c"WlanFreeMemory".as_ptr().cast())?;
@@ -1197,6 +1412,7 @@ pub mod wifi_native {
                 let get_profile = GetProcAddress(hmod, c"WlanGetProfile".as_ptr().cast())?;
                 let set_profile = GetProcAddress(hmod, c"WlanSetProfile".as_ptr().cast())
                     .map(|p| std::mem::transmute::<FarProc, FnWlanSetProfile>(p));
+                std::mem::forget(guard);
                 Some(Self {
                     hmod,
                     open_handle: std::mem::transmute::<FarProc, FnWlanOpenHandle>(open_handle),
@@ -1865,6 +2081,7 @@ mod tests {
     #[test]
     fn registry_known_folder_and_process_snapshot_work_without_spawning() {
         assert!(find_running_processes(&[]).is_empty());
+        assert_eq!(terminate_processes(&[]), 0);
         assert!(!is_process_running(
             "definitely_not_a_running_exe_xyz_999.exe"
         ));
@@ -1954,5 +2171,31 @@ mod tests {
         assert!(validate_manifest_subdir("").is_err());
         assert!(validate_manifest_subdir("   ").is_err());
         assert!(validate_manifest_subdir(r"Apps\VSCode").is_ok());
+    }
+
+    #[test]
+    fn cli_id_and_custom_restore_path_validators_block_injection_and_unsafe_targets() {
+        assert!(validate_safe_cli_id("ms-vscode.cpptools").is_ok());
+        assert!(validate_safe_cli_id("main/ripgrep").is_ok());
+        assert!(validate_safe_cli_id("rust-lang.rust-analyzer@0.4.0").is_ok());
+        assert!(validate_safe_cli_id("pkg & calc.exe").is_err());
+        assert!(validate_safe_cli_id("pkg|whoami").is_err());
+        assert!(validate_safe_cli_id("-flag").is_err());
+        assert!(validate_safe_cli_id("../evil").is_err());
+        assert!(validate_safe_cli_id("%COMSPEC%").is_err());
+
+        assert!(validate_custom_restore_path(Path::new(r"D:\Tools\MyApp")).is_ok());
+        assert!(validate_custom_restore_path(Path::new(r"\\server\share\dir")).is_err());
+        assert!(validate_custom_restore_path(Path::new(r"relative\dir")).is_err());
+        assert!(validate_custom_restore_path(Path::new(r"C:\")).is_err());
+        assert!(validate_custom_restore_path(Path::new(r"C:\Windows\System32")).is_err());
+        assert!(validate_custom_restore_path(Path::new(r"D:\Temp\CON\sub")).is_err());
+        assert!(validate_custom_restore_path(Path::new(r"D:\Temp\..\Other")).is_err());
+
+        let deep = format!("C:/{}", "a".repeat(250));
+        let long_p = to_long_path(Path::new(&deep));
+        let long_s = long_p.to_string_lossy();
+        assert!(long_s.starts_with(r"\\?\C:\"));
+        assert!(!long_s[4..].contains('/'));
     }
 }

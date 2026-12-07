@@ -21,6 +21,8 @@ pub fn build_builtin_items() -> Vec<BackupItem> {
     let documents = shell_folder("Personal", "Documents");
     let downloads = shell_folder("{374DE290-123F-4565-9164-39C4925E467B}", "Downloads");
     let pictures = shell_folder("My Pictures", "Pictures");
+    let videos = shell_folder("My Video", "Videos");
+    let music = shell_folder("My Music", "Music");
     let saved_games = shell_folder("{4C5C32FF-BB9D-43b0-B5B4-2D72E54EAAA4}", "Saved Games");
 
     vec![
@@ -104,6 +106,34 @@ pub fn build_builtin_items() -> Vec<BackupItem> {
                 exclude_caches: false,
             },
         },
+        BackupItem {
+            id: "videos".into(),
+            display: "User   | Videos".into(),
+            category: "User Folders".into(),
+            subdir: r"UserFolders\Videos".into(),
+            default_on: false,
+            restorable: true,
+            restore_note: "copy back".into(),
+            needs_admin_restore: false,
+            strategy: ItemStrategy::FolderPairs {
+                pairs: vec![("".into(), videos)],
+                exclude_caches: true,
+            },
+        },
+        BackupItem {
+            id: "music".into(),
+            display: "User   | Music".into(),
+            category: "User Folders".into(),
+            subdir: r"UserFolders\Music".into(),
+            default_on: false,
+            restorable: true,
+            restore_note: "copy back".into(),
+            needs_admin_restore: false,
+            strategy: ItemStrategy::FolderPairs {
+                pairs: vec![("".into(), music)],
+                exclude_caches: true,
+            },
+        },
         // ── Browsers ──────────────────────────────────────────────────────
         BackupItem {
             id: "brave".into(),
@@ -173,7 +203,61 @@ pub fn build_builtin_items() -> Vec<BackupItem> {
             restorable: true,
             restore_note: "copy back (close browser first)".into(),
             needs_admin_restore: false,
-            strategy: ItemStrategy::FirefoxBrowser,
+            strategy: ItemStrategy::GeckoBrowser {
+                root_dir: roaming.join("Mozilla").join("Firefox"),
+                process_exe: "firefox.exe",
+            },
+        },
+        BackupItem {
+            id: "opera".into(),
+            display: "Web    | Opera & Opera GX (Bookmarks, Settings, Themes)".into(),
+            category: "Browsers".into(),
+            subdir: r"Browsers\Opera".into(),
+            default_on: true,
+            restorable: true,
+            restore_note: "copy back (close browser first)".into(),
+            needs_admin_restore: false,
+            strategy: ItemStrategy::FolderPairs {
+                pairs: vec![
+                    (
+                        "OperaStable".into(),
+                        roaming.join("Opera Software").join("Opera Stable"),
+                    ),
+                    (
+                        "OperaGX".into(),
+                        roaming.join("Opera Software").join("Opera GX Stable"),
+                    ),
+                ],
+                exclude_caches: true,
+            },
+        },
+        BackupItem {
+            id: "vivaldi".into(),
+            display: "Web    | Vivaldi Browser (Bookmarks, Extensions, Settings)".into(),
+            category: "Browsers".into(),
+            subdir: r"Browsers\Vivaldi".into(),
+            default_on: true,
+            restorable: true,
+            restore_note: "copy back (close browser first)".into(),
+            needs_admin_restore: false,
+            strategy: ItemStrategy::ChromiumBrowser {
+                user_data_dir: local.join("Vivaldi").join("User Data"),
+                process_exe: "vivaldi.exe",
+            },
+        },
+        BackupItem {
+            id: "zen".into(),
+            display: "Web    | Zen Browser Profile".into(),
+            category: "Browsers".into(),
+            subdir: r"Browsers\Zen".into(),
+            default_on: true,
+            restorable: true,
+            restore_note: "copy back (close browser first)".into(),
+            needs_admin_restore: false,
+            strategy: ItemStrategy::GeckoBrowser {
+                root_dir: roaming.join("zen"),
+                process_exe: "zen.exe",
+            },
         },
         // ── Gaming ────────────────────────────────────────────────────────
         BackupItem {
@@ -389,6 +473,32 @@ pub fn build_builtin_items() -> Vec<BackupItem> {
             needs_admin_restore: false,
             strategy: ItemStrategy::TerminalAndPs,
         },
+        BackupItem {
+            id: "dotfiles".into(),
+            display: "Dev    | Home Dotfiles (.claude, .codex, .npmrc, .cargo, .wslconfig)".into(),
+            category: "Dev".into(),
+            subdir: r"Dev\Dotfiles".into(),
+            default_on: true,
+            restorable: true,
+            restore_note: "copy back".into(),
+            needs_admin_restore: false,
+            strategy: ItemStrategy::FolderPairs {
+                pairs: vec![
+                    (".claude".into(), profile.join(".claude")),
+                    (".claude.json".into(), profile.join(".claude.json")),
+                    (".codex".into(), profile.join(".codex")),
+                    (".npmrc".into(), profile.join(".npmrc")),
+                    (".yarnrc.yml".into(), profile.join(".yarnrc.yml")),
+                    (
+                        ".cargo-config".into(),
+                        profile.join(".cargo").join("config.toml"),
+                    ),
+                    (".wslconfig".into(), profile.join(".wslconfig")),
+                    (".vimrc".into(), profile.join(".vimrc")),
+                ],
+                exclude_caches: true,
+            },
+        },
         // ── Key AppData ───────────────────────────────────────────────────
         BackupItem {
             id: "windhawk".into(),
@@ -485,7 +595,7 @@ pub fn probe_all_lang(items: Vec<BackupItem>, lang: Lang) -> Vec<ProbedItem> {
         return items
             .into_iter()
             .map(|item| {
-                let (badge, found, badge_tone) = probe_item_lang(&item.strategy, lang);
+                let (badge, found, badge_tone, est_bytes) = probe_item_lang(&item.strategy, lang);
                 let suggested_on = item.default_on && found;
                 ProbedItem {
                     item,
@@ -493,6 +603,7 @@ pub fn probe_all_lang(items: Vec<BackupItem>, lang: Lang) -> Vec<ProbedItem> {
                     suggested_on,
                     found,
                     badge_tone,
+                    est_bytes,
                 }
             })
             .collect();
@@ -510,7 +621,7 @@ pub fn probe_all_lang(items: Vec<BackupItem>, lang: Lang) -> Vec<ProbedItem> {
                     break;
                 }
                 let item = &items[idx];
-                let (badge, found, badge_tone) = probe_item_lang(&item.strategy, lang);
+                let (badge, found, badge_tone, est_bytes) = probe_item_lang(&item.strategy, lang);
                 let suggested_on = item.default_on && found;
                 let probed = ProbedItem {
                     item: item.clone(),
@@ -518,6 +629,7 @@ pub fn probe_all_lang(items: Vec<BackupItem>, lang: Lang) -> Vec<ProbedItem> {
                     suggested_on,
                     found,
                     badge_tone,
+                    est_bytes,
                 };
                 if let Ok(mut slot) = slots[idx].lock() {
                     *slot = Some(probed);
@@ -531,7 +643,7 @@ pub fn probe_all_lang(items: Vec<BackupItem>, lang: Lang) -> Vec<ProbedItem> {
         .collect()
 }
 
-fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTone) {
+fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTone, u64) {
     match strategy {
         ItemStrategy::FolderPairs {
             pairs,
@@ -556,9 +668,9 @@ fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTo
                 }
             }
             if !any_exists {
-                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted)
+                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)
             } else if total_files == 0 && !trunc {
-                (tr(lang, K::BadgeEmpty).into(), false, CellTone::Muted)
+                (tr(lang, K::BadgeEmpty).into(), false, CellTone::Muted, 0)
             } else {
                 let probe = crate::fs_ops::QuickProbe {
                     exists: true,
@@ -566,35 +678,50 @@ fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTo
                     bytes: total_bytes,
                     truncated: trunc,
                 };
-                (probe.format_badge_lang(lang), true, CellTone::Green)
+                (
+                    probe.format_badge_lang(lang),
+                    true,
+                    CellTone::Green,
+                    total_bytes,
+                )
             }
         }
         ItemStrategy::ChromiumBrowser { user_data_dir, .. } => {
-            if !detect_chromium_profiles(user_data_dir).is_empty() {
-                (tr(lang, K::BadgeFound).into(), true, CellTone::Green)
+            let profiles = detect_chromium_profiles(user_data_dir);
+            if !profiles.is_empty() {
+                let bytes: u64 = profiles
+                    .iter()
+                    .take(4)
+                    .map(|prof| {
+                        probe_path(&user_data_dir.join(prof), CACHE_DIR_EXCLUDES, 120).bytes
+                    })
+                    .sum();
+                (tr(lang, K::BadgeFound).into(), true, CellTone::Green, bytes)
             } else {
-                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted)
+                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)
             }
         }
-        ItemStrategy::FirefoxBrowser => {
-            let dir = appdata_roaming().join("Mozilla").join("Firefox");
-            if dir.exists() {
-                (tr(lang, K::BadgeFound).into(), true, CellTone::Green)
+        ItemStrategy::GeckoBrowser { root_dir, .. } => {
+            if root_dir.exists() {
+                let bytes = probe_path(&root_dir.join("Profiles"), CACHE_DIR_EXCLUDES, 150).bytes;
+                (tr(lang, K::BadgeFound).into(), true, CellTone::Green, bytes)
             } else {
-                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted)
+                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)
             }
         }
         ItemStrategy::SteamConfig => {
-            if find_steam_dir().is_some() {
-                (tr(lang, K::BadgeFound).into(), true, CellTone::Green)
+            if let Some(steam) = find_steam_dir() {
+                let bytes = probe_path(&steam.join("config"), CACHE_DIR_EXCLUDES, 120).bytes
+                    + probe_path(&steam.join("userdata"), CACHE_DIR_EXCLUDES, 120).bytes;
+                (tr(lang, K::BadgeFound).into(), true, CellTone::Green, bytes)
             } else {
-                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted)
+                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)
             }
         }
         ItemStrategy::AppsList | ItemStrategy::StoreApps => {
-            (tr(lang, K::BadgeReady).into(), true, CellTone::Green)
+            (tr(lang, K::BadgeReady).into(), true, CellTone::Green, 0)
         }
-        ItemStrategy::EnvVars => (tr(lang, K::BadgeReady).into(), true, CellTone::Green),
+        ItemStrategy::EnvVars => (tr(lang, K::BadgeReady).into(), true, CellTone::Green, 0),
         ItemStrategy::HostsFile => {
             let p = Path::new(r"C:\Windows\System32\drivers\etc\hosts");
             if let Ok(text) = fs::read_to_string(p) {
@@ -605,12 +732,17 @@ fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTo
                         !t.is_empty() && !t.starts_with('#')
                     })
                     .count();
-                (fmt_custom_entries(lang, custom), true, CellTone::Text)
+                (
+                    fmt_custom_entries(lang, custom),
+                    true,
+                    CellTone::Text,
+                    text.len() as u64,
+                )
             } else {
-                (tr(lang, K::BadgeReady).into(), true, CellTone::Green)
+                (tr(lang, K::BadgeReady).into(), true, CellTone::Green, 0)
             }
         }
-        ItemStrategy::RegistrySetup => (tr(lang, K::BadgeReady).into(), true, CellTone::Green),
+        ItemStrategy::RegistrySetup => (tr(lang, K::BadgeReady).into(), true, CellTone::Green, 0),
         ItemStrategy::UserFonts => {
             let dir = appdata_local()
                 .join("Microsoft")
@@ -618,26 +750,27 @@ fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTo
                 .join("Fonts");
             let p = probe_path(&dir, &[], 500);
             if p.exists && p.files > 0 {
-                (p.format_badge_lang(lang), true, CellTone::Green)
+                (p.format_badge_lang(lang), true, CellTone::Green, p.bytes)
             } else {
-                (tr(lang, K::BadgeNone).into(), false, CellTone::Muted)
+                (tr(lang, K::BadgeNone).into(), false, CellTone::Muted, 0)
             }
         }
-        ItemStrategy::ScheduledTasks => (tr(lang, K::BadgeReady).into(), true, CellTone::Green),
-        ItemStrategy::SystemRef => (tr(lang, K::BadgeReady).into(), true, CellTone::Green),
+        ItemStrategy::ScheduledTasks => (tr(lang, K::BadgeReady).into(), true, CellTone::Green, 0),
+        ItemStrategy::SystemRef => (tr(lang, K::BadgeReady).into(), true, CellTone::Green, 0),
         ItemStrategy::WiFiProfiles => {
             if !list_wifi_ssids().is_empty() {
-                (tr(lang, K::BadgeFound).into(), true, CellTone::Green)
+                (tr(lang, K::BadgeFound).into(), true, CellTone::Green, 0)
             } else {
-                (tr(lang, K::BadgeNoneWifi).into(), false, CellTone::Muted)
+                (tr(lang, K::BadgeNoneWifi).into(), false, CellTone::Muted, 0)
             }
         }
-        ItemStrategy::NetworkRef => (tr(lang, K::BadgeReady).into(), true, CellTone::Green),
+        ItemStrategy::NetworkRef => (tr(lang, K::BadgeReady).into(), true, CellTone::Green, 0),
         ItemStrategy::CodeEditor { user_dir, .. } => {
             if user_dir.exists() {
-                (tr(lang, K::BadgeFound).into(), true, CellTone::Green)
+                let bytes = probe_path(user_dir, CACHE_DIR_EXCLUDES, 150).bytes;
+                (tr(lang, K::BadgeFound).into(), true, CellTone::Green, bytes)
             } else {
-                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted)
+                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)
             }
         }
         ItemStrategy::TerminalAndPs => {
@@ -653,12 +786,18 @@ fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTo
             let ps5 = docs
                 .join("WindowsPowerShell")
                 .join("Microsoft.PowerShell_profile.ps1");
+            let mut bytes = 0u64;
+            for p in [&wt, &ps7, &ps5] {
+                if let Ok(m) = fs::metadata(p) {
+                    bytes = bytes.saturating_add(m.len());
+                }
+            }
             if wt.exists() || ps7.exists() || ps5.exists() {
-                (tr(lang, K::BadgeFound).into(), true, CellTone::Green)
+                (tr(lang, K::BadgeFound).into(), true, CellTone::Green, bytes)
             } else {
-                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted)
+                (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)
             }
         }
-        ItemStrategy::ActivationInfo => (tr(lang, K::BadgeReady).into(), true, CellTone::Green),
+        ItemStrategy::ActivationInfo => (tr(lang, K::BadgeReady).into(), true, CellTone::Green, 0),
     }
 }

@@ -478,11 +478,11 @@ impl<W: Write> ChunkEncryptWriter<W> {
             plain_len,
             stored_len,
         );
-        let (cipher, tag) = self.key.encrypt_chunk(&nonce, &aad, payload)?;
-
+        let enc_res = self.key.encrypt_chunk(&nonce, &aad, payload);
         if let Some(ref mut c) = owned_comp {
             zeroize_bytes(c);
         }
+        let (cipher, tag) = enc_res?;
 
         self.inner.write_all(&[final_flag, compressed_flag])?;
         self.inner.write_all(&plain_len.to_le_bytes())?;
@@ -613,9 +613,9 @@ impl<R: Read> ChunkDecryptReader<R> {
         );
         let mut decrypted = self.key.decrypt_chunk(&nonce, &aad, &cipher, &tag)?;
         let plain = if compressed_flag == 1 {
-            let dec = self.decompressor.decompress(&decrypted, plain_len)?;
+            let dec_res = self.decompressor.decompress(&decrypted, plain_len);
             zeroize_bytes(&mut decrypted);
-            dec
+            dec_res?
         } else {
             if decrypted.len() != plain_len {
                 zeroize_bytes(&mut decrypted);
@@ -771,7 +771,7 @@ pub fn encrypt_snapshot_dir_with_progress(
                 if cancel.is_some_and(CancelToken::is_cancelled) {
                     bail!("Operation cancelled");
                 }
-                let want = io_buf.len().min(remaining as usize);
+                let want = remaining.min(io_buf.len() as u64) as usize;
                 let n = src_f.read(&mut io_buf[..want])?;
                 if n == 0 {
                     bail!("Unexpected EOF reading {}", full_path.display());
@@ -936,7 +936,7 @@ fn process_archive_stream(
                 zeroize_bytes(&mut io_buf);
                 bail!("Operation cancelled");
             }
-            let want = io_buf.len().min(remaining as usize);
+            let want = remaining.min(io_buf.len() as u64) as usize;
             dec.read_exact(&mut io_buf[..want])?;
             if let Some(ref mut w) = out_f {
                 w.write_all(&io_buf[..want])?;

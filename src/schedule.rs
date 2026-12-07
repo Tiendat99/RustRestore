@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::cng::{dpapi_unprotect_str, SecretString};
+use crate::cng::{dpapi_unprotect_str, zeroize_string, SecretString};
 use crate::discovery::{prune_old_snapshots, resolve_default_backup_root};
 use crate::fs_ops::format_bytes;
 use crate::i18n::{
@@ -377,6 +377,7 @@ pub fn execute_auto_backup_with_config_lang(cfg: &AutoBackupConfig, lang: Lang) 
             folder: a.folder.clone(),
             badge: String::new(),
             checked: true,
+            bytes: 0,
         })
         .collect();
 
@@ -387,6 +388,7 @@ pub fn execute_auto_backup_with_config_lang(cfg: &AutoBackupConfig, lang: Lang) 
             path: p.clone(),
             badge: String::new(),
             checked: true,
+            bytes: 0,
         })
         .collect();
 
@@ -401,7 +403,7 @@ pub fn execute_auto_backup_with_config_lang(cfg: &AutoBackupConfig, lang: Lang) 
         None
     };
 
-    let opts = BackupOptions {
+    let mut opts = BackupOptions {
         incremental: cfg.incremental,
         password: secret_pw.as_ref().map(|s| s.as_str().to_string()),
         builtin_subkeys: cfg.builtin_subkeys.clone(),
@@ -418,14 +420,18 @@ pub fn execute_auto_backup_with_config_lang(cfg: &AutoBackupConfig, lang: Lang) 
     };
 
     let mut logs = Vec::new();
-    let (_summary, sz) = run_backup_sync(
+    let res = run_backup_sync(
         &backup_dir,
         &created_iso,
         selection,
         &opts,
         |_, _, _| {},
         |line| logs.push(line.to_string()),
-    )?;
+    );
+    if let Some(ref mut pw) = opts.password {
+        zeroize_string(pw);
+    }
+    let (_summary, sz) = res?;
 
     let pruned = if !cfg.incremental && cfg.keep_last_n > 0 {
         prune_old_snapshots(&root, cfg.keep_last_n).len()

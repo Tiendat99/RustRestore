@@ -8,7 +8,7 @@ use crate::i18n::{
 };
 use crate::win::{
     atomic_write, has_choco, has_scoop, has_winget, hidden_cmd, parse_winget_packages, ps_quote,
-    run_cmd_capture_timeout, run_ps, AppPackage, CancelToken, PackageSource,
+    run_cmd_capture_timeout, run_ps, validate_safe_cli_id, AppPackage, CancelToken, PackageSource,
 };
 
 use super::tree::subkey_allowed;
@@ -215,6 +215,8 @@ pub(super) fn restore_packages(
             PackageSource::Scoop => {
                 if !sc_ok {
                     (false, "scoop missing".into())
+                } else if let Err(e) = validate_safe_cli_id(&pkg.id) {
+                    (false, e.to_string())
                 } else {
                     let mut cmd = hidden_cmd("cmd");
                     cmd.args(["/c", "scoop", "install", &pkg.id]);
@@ -228,6 +230,8 @@ pub(super) fn restore_packages(
             PackageSource::Chocolatey => {
                 if !ch_ok {
                     (false, "choco missing".into())
+                } else if let Err(e) = validate_safe_cli_id(&pkg.id) {
+                    (false, e.to_string())
                 } else {
                     let mut cmd = hidden_cmd("cmd");
                     cmd.args(["/c", "choco", "install", &pkg.id, "-y"]);
