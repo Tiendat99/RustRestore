@@ -4,6 +4,16 @@ All notable changes to **Rust Restore** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.0] - 2026-12-14
+
+### Changed
+- **Minimalist Fluent UI Redesign (`src/ui/`)**: Consolidated the header into a single calm bar (`Backup Folder` + inline history chevron `▾`, `Browse...`, `Open`, Admin UAC badge, `?` Help, and unified `Settings ▾` menu with 8 languages, Dark/Light theme toggle, Manual GitHub Updates, Package Managers Status, and utility folders), streamlined the Backup tab to one toolbar (`Search` with inline clear `×`, `Filter ▾`, `Profiles ▾`, `+ Add Target`, `...`) plus bottom `Mode` / `Password` option pills, simplified the Restore tab to one snapshot header + search/select row + centered empty state + dynamic `Reinstall Apps...` pill, and unified Tab 3 (`Auto-Backup`) into one centered schedule card with Weekly weekday selector (`combo_adv_day`).
+- **Localization & Generic Paths (`src/i18n/`, `src/targets/`, `src/discovery.rs`, `src/win.rs`)**: Removed hardcoded drive letters (`C:`, `E:\Backup`), game-specific personal save paths, and legacy copy across all 8 UI languages, `build.rs`, `scripts/build-portable.ps1`, and repository docs; localized snapshot comparison reports (`compare_snapshots_report`) and encrypted manifest previews (`probe_encrypted_manifest_preview_lang`); fixed singular/plural count grammar in badges and summaries.
+- **Repository Hygiene**: Removed unnecessary `.github` community templates and `CODEOWNERS`, trimmed `CONTRIBUTING.md`, and eliminated duplicate Win32 helpers (`DoubleBufferDC`, `run_modal_message_loop`, `run_file_dialog`, `hosts_dir_path`) and dead code across `crypto.rs`, `updater.rs`, `schedule.rs`, `theme.rs`, and `build.rs`.
+
+### Fixed
+- **Safety, Concurrency & Cancellable Workers (`src/ui/actions.rs`, `src/ui/mod.rs`, `src/ui/modal.rs`, `src/ui/profiles.rs`, `src/runner.rs`, `src/updater.rs`)**: Eliminated re-entrant `&mut AppState` aliasing across nested Win32 modal/menu/file-dialog loops and `drain_worker_events`, wired `CancelToken` through AppData scan, Snapshot Encrypt/Unlock, GitHub update check, and Auto-Backup Run Now workers, fixed 3-state checkbox `Checked -> Partial` (`2 -> 3`) uncheck bugs on click and `Space`, added `120ms` search debouncing + `WM_DESTROY` timer cleanup + `!VK_MENU` `AltGr` shortcut guard, and fixed DPAPI schedule encryption status persistence plus modal DPI relayout and focus preservation.
+
 ## [3.1.1] - 2026-12-07
 
 ### Fixed

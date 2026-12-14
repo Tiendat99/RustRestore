@@ -34,7 +34,7 @@ fn app_manifest_xml(ver_quad: &str) -> String {
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
   <assemblyIdentity version="{ver_quad}" processorArchitecture="amd64" name="RustRestore.App" type="win32"/>
-  <description>Rust Restore - Windows C: Drive Backup and Restore</description>
+  <description>Rust Restore - Windows User Data Backup and Restore</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
@@ -65,7 +65,6 @@ fn app_manifest_xml(ver_quad: &str) -> String {
 
 struct IconFrame {
     size: u32,
-    rgba: Vec<u8>, // top-down RGBA
     payload: Vec<u8>,
     is_png: bool,
 }
@@ -83,7 +82,6 @@ fn build_icon_frames() -> Vec<IconFrame> {
             };
             IconFrame {
                 size: sz,
-                rgba,
                 payload,
                 is_png,
             }
@@ -190,7 +188,7 @@ fn sample_icon(u: f32, v: f32) -> [f32; 4] {
     col = blend(col, [0.65, 0.96, 0.85, cov(led_d)]);
 
     // Bidirectional Rust-orange sync / backup-restore arrows above drive
-    // Left-down arrow (Backup: C: -> Backup)
+    // Left-down arrow (Source -> Backup)
     let left_shaft = sd_segment(u, v, 0.36, 0.22, 0.36, 0.52) - 0.045;
     let left_head1 = sd_segment(u, v, 0.27, 0.43, 0.36, 0.54) - 0.042;
     let left_head2 = sd_segment(u, v, 0.45, 0.43, 0.36, 0.54) - 0.042;
@@ -324,39 +322,6 @@ fn adler32(data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
-#[allow(dead_code)]
-fn encode_ico(frames: &[IconFrame]) -> Vec<u8> {
-    let count = frames.len() as u16;
-    let mut header = Vec::new();
-    header.extend_from_slice(&0u16.to_le_bytes());
-    header.extend_from_slice(&1u16.to_le_bytes());
-    header.extend_from_slice(&count.to_le_bytes());
-
-    let mut offset = 6 + (frames.len() * 16) as u32;
-    let mut dir_entries = Vec::new();
-    let mut payloads = Vec::new();
-
-    for f in frames {
-        let dim = if f.size >= 256 { 0u8 } else { f.size as u8 };
-        dir_entries.push(dim);
-        dir_entries.push(dim);
-        dir_entries.push(0); // color count
-        dir_entries.push(0); // reserved
-        dir_entries.extend_from_slice(&1u16.to_le_bytes()); // planes
-        dir_entries.extend_from_slice(&32u16.to_le_bytes()); // bit count
-        dir_entries.extend_from_slice(&(f.payload.len() as u32).to_le_bytes());
-        dir_entries.extend_from_slice(&offset.to_le_bytes());
-        offset += f.payload.len() as u32;
-        payloads.extend_from_slice(&f.payload);
-    }
-
-    let mut out = Vec::with_capacity(header.len() + dir_entries.len() + payloads.len());
-    out.extend_from_slice(&header);
-    out.extend_from_slice(&dir_entries);
-    out.extend_from_slice(&payloads);
-    out
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
 // Pure-Rust Windows COFF .rsrc Object Builder (Icon + Version + Manifest)
 // ═══════════════════════════════════════════════════════════════════════════
@@ -395,7 +360,7 @@ fn build_version_info_resource(ver_quad: &str, ver: (u16, u16, u16)) -> Vec<u8> 
     let entries = [
         (
             "FileDescription",
-            "Rust Restore - Portable Windows C: Backup & Restore",
+            "Rust Restore - Portable Windows Backup & Restore",
         ),
         ("FileVersion", ver_quad),
         ("InternalName", "Rust Restore"),
@@ -476,7 +441,6 @@ fn build_rsrc_coff(frames: &[IconFrame], version_info: &[u8], manifest_xml: &[u8
         grp.extend_from_slice(&(f.payload.len() as u32).to_le_bytes());
         grp.extend_from_slice(&((idx + 1) as u16).to_le_bytes());
         let _ = f.is_png;
-        let _ = &f.rgba;
     }
 
     // Resource types in strict ascending numeric order: 3 (RT_ICON), 14 (RT_GROUP_ICON), 16 (RT_VERSION), 24 (RT_MANIFEST)

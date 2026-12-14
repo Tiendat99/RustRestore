@@ -18,7 +18,7 @@ use std::os::windows::process::CommandExt;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Cooperative cancellation token shared across UI, workers, filesystem, crypto, and updater.
+/// Cancel token shared across UI, workers, filesystem, crypto, and updater.
 #[derive(Clone, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
 
@@ -34,10 +34,32 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
+}
 
-    #[allow(dead_code)]
-    pub fn reset(&self) {
-        self.0.store(false, Ordering::SeqCst);
+/// RAII temporary directory cleaner removed on Drop.
+pub struct TempDirGuard(pub PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Replace characters disallowed in Windows filenames and trim trailing spaces/dots.
+pub fn safe_file_stem(name: &str) -> String {
+    let replaced: String = name
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = replaced.trim_end_matches([' ', '.']).trim_start();
+    if trimmed.is_empty() || is_windows_reserved_name(trimmed) {
+        "item".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -85,15 +107,10 @@ impl AppPackage {
     }
 }
 
-#[allow(dead_code)]
-pub fn strip_utf8_bom(s: &str) -> &str {
-    s.trim_start_matches('\u{FEFF}')
-}
-
 pub fn read_text_no_bom(path: &Path) -> std::io::Result<String> {
     let text = fs::read_to_string(path)?;
-    if text.starts_with('\u{FEFF}') {
-        Ok(text.trim_start_matches('\u{FEFF}').to_string())
+    if let Some(rest) = text.strip_prefix('\u{FEFF}') {
+        Ok(rest.to_string())
     } else {
         Ok(text)
     }
@@ -121,11 +138,40 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(e);
     }
 
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| format!("atomic rename to {}", path.display()));
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
     }
-    Ok(())
+
+    let mut last_err = None;
+    for attempt in 0..3u8 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < 2
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Other
+                    ) =>
+            {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e).with_context(|| format!("atomic rename to {}", path.display()));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("atomic rename failed")))
+    .with_context(|| format!("atomic rename to {}", path.display()))
 }
 
 /// Generate a collision-free temporary file/directory path under `std::env::temp_dir()`.
@@ -138,14 +184,54 @@ pub fn unique_temp_path(prefix: &str) -> PathBuf {
     env::temp_dir().join(format!("{prefix}_{}_{ts}_{seq}", std::process::id()))
 }
 
+pub fn windows_root_dir() -> PathBuf {
+    if let Some(sr) = env::var_os("SystemRoot").or_else(|| env::var_os("WINDIR")) {
+        let p = PathBuf::from(sr);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    let drive = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    PathBuf::from(format!("{}\\Windows", drive.trim_end_matches(['\\', '/'])))
+}
+
+/// Resolve the dynamic Windows hosts directory (`%SystemRoot%\System32\drivers\etc`).
+pub fn hosts_dir_path() -> PathBuf {
+    windows_root_dir()
+        .join("System32")
+        .join("drivers")
+        .join("etc")
+}
+
+/// Resolve the dynamic Windows hosts file (`%SystemRoot%\System32\drivers\etc\hosts`).
+pub fn hosts_file_path() -> PathBuf {
+    hosts_dir_path().join("hosts")
+}
+
+/// Return existing or standard Program Files roots resolved from environment variables.
+pub fn program_files_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for var in ["ProgramFiles(x86)", "ProgramW6432", "ProgramFiles"] {
+        if let Some(v) = env::var_os(var) {
+            let p = PathBuf::from(v);
+            if !p.as_os_str().is_empty()
+                && !out.iter().any(|e: &PathBuf| {
+                    e.to_string_lossy()
+                        .eq_ignore_ascii_case(&p.to_string_lossy())
+                })
+            {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 /// Resolve the system `powershell.exe` path explicitly to prevent binary hijacking from the app folder.
 pub fn powershell_exe_path() -> PathBuf {
     #[cfg(windows)]
     {
-        let root = env::var_os("SystemRoot")
-            .or_else(|| env::var_os("WINDIR"))
-            .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
-        let candidate = PathBuf::from(root)
+        let candidate = windows_root_dir()
             .join("System32")
             .join("WindowsPowerShell")
             .join("v1.0")
@@ -157,12 +243,14 @@ pub fn powershell_exe_path() -> PathBuf {
     PathBuf::from("powershell.exe")
 }
 
-/// Prefix deep Windows paths (> 240 chars) with `\\?\` or `\\?\UNC\` so Win32 file APIs handle >260 chars.
+/// Prefix deep Windows paths (> 240 UTF-16 code units) with `\\?\` or `\\?\UNC\` so Win32 file APIs handle >260 chars.
 pub fn to_long_path(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
+        use std::os::windows::ffi::OsStrExt;
+        let wide_len = path.as_os_str().encode_wide().count();
         let s = path.to_string_lossy();
-        if s.len() <= 240 || s.starts_with(r"\\?\") {
+        if wide_len <= 240 || s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
             return path.to_path_buf();
         }
         let norm = if s.contains('/') {
@@ -188,6 +276,8 @@ pub fn is_windows_reserved_name(seg: &str) -> bool {
     matches!(
         upper.as_str(),
         "CON"
+            | "CONIN$"
+            | "CONOUT$"
             | "PRN"
             | "AUX"
             | "NUL"
@@ -314,7 +404,7 @@ pub fn validate_custom_restore_path(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         bail!("Relative restore target rejected: {raw}");
     }
-    let mut has_normal = false;
+    let mut normal_depth = 0usize;
     let mut first_normal_lower: Option<String> = None;
     for comp in path.components() {
         match comp {
@@ -324,7 +414,7 @@ pub fn validate_custom_restore_path(path: &Path) -> Result<()> {
             },
             Component::RootDir => {}
             Component::Normal(os) => {
-                has_normal = true;
+                normal_depth += 1;
                 let seg = os
                     .to_str()
                     .with_context(|| format!("Non-UTF-8 segment in restore target: {raw}"))?;
@@ -338,25 +428,151 @@ pub fn validate_custom_restore_path(path: &Path) -> Result<()> {
             }
         }
     }
-    if !has_normal {
+    if normal_depth == 0 {
         bail!("Refusing to restore directly to drive root: {raw}");
     }
-    if matches!(first_normal_lower.as_deref(), Some("windows")) {
-        bail!("Refusing to restore directly into Windows directory: {raw}");
+    if matches!(
+        first_normal_lower.as_deref(),
+        Some("windows" | "program files" | "program files (x86)" | "programdata")
+    ) {
+        bail!("Refusing to restore into protected Windows/program directory: {raw}");
     }
-    if let Ok(sys_root) = env::var("SystemRoot").or_else(|_| env::var("WINDIR")) {
-        let sys_low = sys_root.trim_end_matches(['\\', '/']).to_ascii_lowercase();
-        let raw_low = raw
+    if normal_depth == 1 && matches!(first_normal_lower.as_deref(), Some("users")) {
+        bail!("Refusing to restore directly into Users root directory: {raw}");
+    }
+    let raw_low = raw
+        .trim_end_matches(['\\', '/'])
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let mut protected = vec![windows_root_dir(), program_data()];
+    protected.extend(program_files_dirs());
+    for root in protected {
+        let p_low = root
+            .to_string_lossy()
             .trim_end_matches(['\\', '/'])
             .replace('/', "\\")
             .to_ascii_lowercase();
-        if !sys_low.is_empty()
-            && (raw_low == sys_low || raw_low.starts_with(&format!("{sys_low}\\")))
-        {
-            bail!("Refusing to restore directly into SystemRoot: {raw}");
+        if !p_low.is_empty() && (raw_low == p_low || raw_low.starts_with(&format!("{p_low}\\"))) {
+            bail!("Refusing to restore directly into protected system path: {raw}");
         }
     }
     Ok(())
+}
+
+fn decode_console_bytes(bytes: &[u8]) -> String {
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.trim().to_string();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+        if let Ok(len) = i32::try_from(bytes.len()) {
+            if len > 0 {
+                // SAFETY: Queries wide buffer size using valid byte slice and CP_OEMCP.
+                let needed = unsafe {
+                    MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0)
+                };
+                if needed > 0 {
+                    let mut wide = vec![0u16; needed as usize];
+                    // SAFETY: `wide` is allocated to exact `needed` code units returned above.
+                    let written = unsafe {
+                        MultiByteToWideChar(
+                            CP_OEMCP,
+                            0,
+                            bytes.as_ptr(),
+                            len,
+                            wide.as_mut_ptr(),
+                            needed,
+                        )
+                    };
+                    if written > 0 {
+                        return String::from_utf16_lossy(&wide[..written as usize])
+                            .trim()
+                            .to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).trim().to_string()
+}
+
+fn read_pipe_bounded<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let room = max_bytes - out.len();
+                    out.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+struct ChildJobGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl ChildJobGuard {
+    fn attach(child: &std::process::Child) -> Option<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        // SAFETY: Standard Win32 Job Object setup tying child tree lifetime to handle close.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let _ = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            let proc_h = child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+            if AssignProcessToJobObject(job, proc_h) == 0 {
+                windows_sys::Win32::Foundation::CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+
+    fn terminate_tree(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        if !self.0.is_null() {
+            // SAFETY: Valid Job handle from `CreateJobObjectW`.
+            unsafe {
+                TerminateJobObject(self.0, 1);
+                CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ChildJobGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Valid Job handle cleaned up on Drop.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 /// Create a `Command` that never flashes a console window when launched from a Windows GUI app.
@@ -376,26 +592,24 @@ pub fn run_cmd_capture_timeout(
     timeout: Duration,
     cancel: Option<&CancelToken>,
 ) -> Result<(bool, Option<i32>, String, String)> {
+    const MAX_PIPE_BYTES: usize = 8 * 1024 * 1024;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().context("Failed to spawn subprocess")?;
+
+    #[cfg(windows)]
+    let mut job = ChildJobGuard::attach(&child);
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let out_handle = std::thread::spawn(move || -> Vec<u8> {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
+        stdout_pipe
+            .map(|r| read_pipe_bounded(r, MAX_PIPE_BYTES))
+            .unwrap_or_default()
     });
     let err_handle = std::thread::spawn(move || -> Vec<u8> {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
+        stderr_pipe
+            .map(|r| read_pipe_bounded(r, MAX_PIPE_BYTES))
+            .unwrap_or_default()
     });
 
     let start = Instant::now();
@@ -403,27 +617,31 @@ pub fn run_cmd_capture_timeout(
         if let Some(st) = child.try_wait().context("try_wait subprocess")? {
             break st;
         }
-        if cancel.is_some_and(CancelToken::is_cancelled) {
+        let abort_reason = if cancel.is_some_and(CancelToken::is_cancelled) {
+            Some("Operation cancelled".to_string())
+        } else if start.elapsed() >= timeout {
+            Some(format!("Subprocess timed out after {}s", timeout.as_secs()))
+        } else {
+            None
+        };
+        if let Some(reason) = abort_reason {
+            #[cfg(windows)]
+            if let Some(ref mut j) = job {
+                j.terminate_tree();
+            }
             let _ = child.kill();
             let _ = child.wait();
             let _ = out_handle.join();
             let _ = err_handle.join();
-            bail!("Operation cancelled");
-        }
-        if start.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            bail!("Subprocess timed out after {}s", timeout.as_secs());
+            bail!("{reason}");
         }
         std::thread::sleep(Duration::from_millis(25));
     };
 
     let out_bytes = out_handle.join().unwrap_or_default();
     let err_bytes = err_handle.join().unwrap_or_default();
-    let stdout = String::from_utf8_lossy(&out_bytes).trim().to_string();
-    let stderr = String::from_utf8_lossy(&err_bytes).trim().to_string();
+    let stdout = decode_console_bytes(&out_bytes);
+    let stderr = decode_console_bytes(&err_bytes);
     Ok((status.success(), status.code(), stdout, stderr))
 }
 
@@ -463,7 +681,14 @@ impl Drop for ComInitGuard {
 }
 
 #[cfg(windows)]
-unsafe fn browse_folder_modern(owner: isize, title: &str) -> Option<PathBuf> {
+enum FolderPick {
+    Selected(PathBuf),
+    Cancelled,
+    Unavailable,
+}
+
+#[cfg(windows)]
+unsafe fn browse_folder_modern(owner: isize, title: &str) -> FolderPick {
     use windows_sys::core::GUID;
     use windows_sys::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 
@@ -501,7 +726,7 @@ unsafe fn browse_folder_modern(owner: isize, title: &str) -> Option<PathBuf> {
             &mut dlg_raw,
         );
         if hr < 0 || dlg_raw.is_null() {
-            return None;
+            return FolderPick::Unavailable;
         }
 
         let dlg = dlg_raw as *mut ComPtr;
@@ -528,7 +753,7 @@ unsafe fn browse_folder_modern(owner: isize, title: &str) -> Option<PathBuf> {
         let title_w = to_wide(title);
         let _ = set_title(dlg_raw, title_w.as_ptr());
 
-        let mut out_path = None;
+        let mut res = FolderPick::Cancelled;
         if show(dlg_raw, owner) >= 0 {
             let mut item_raw: *mut c_void = std::ptr::null_mut();
             if get_result(dlg_raw, &mut item_raw) >= 0 && !item_raw.is_null() {
@@ -552,14 +777,14 @@ unsafe fn browse_folder_modern(owner: isize, title: &str) -> Option<PathBuf> {
                     let s = String::from_utf16_lossy(std::slice::from_raw_parts(pwstr, len));
                     CoTaskMemFree(pwstr as *const _);
                     if !s.is_empty() {
-                        out_path = Some(PathBuf::from(s));
+                        res = FolderPick::Selected(PathBuf::from(s));
                     }
                 }
                 irelease(item_raw);
             }
         }
         release(dlg_raw);
-        out_path
+        res
     }
 }
 
@@ -568,8 +793,10 @@ pub fn browse_folder(owner: isize, title: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     {
         // SAFETY: Runs on the calling STA GUI thread; COM pointers are released before return.
-        if let Some(p) = unsafe { browse_folder_modern(owner, title) } {
-            return Some(p);
+        match unsafe { browse_folder_modern(owner, title) } {
+            FolderPick::Selected(p) => return Some(p),
+            FolderPick::Cancelled => return None,
+            FolderPick::Unavailable => {}
         }
         use windows_sys::Win32::System::Com::CoTaskMemFree;
         use windows_sys::Win32::UI::Shell::{
@@ -619,7 +846,7 @@ pub fn browse_file_with_filter(
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::Controls::Dialogs::{
-            GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+            GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
         };
 
         // SAFETY: `OPENFILENAMEW` is zero-initialized with valid `lStructSize` and wide string buffers.
@@ -635,7 +862,7 @@ pub fn browse_file_with_filter(
             ofn.lpstrFile = file_buf.as_mut_ptr();
             ofn.nMaxFile = file_buf.len() as u32;
             ofn.lpstrTitle = title_w.as_ptr();
-            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
             if GetOpenFileNameW(&mut ofn) != 0 {
                 let s = from_wide_buf(&file_buf);
                 if !s.is_empty() {
@@ -685,9 +912,22 @@ pub fn is_admin() -> bool {
 }
 
 pub fn user_profile() -> PathBuf {
-    env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Default"))
+    if let Some(p) = env::var_os("USERPROFILE").map(PathBuf::from) {
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    if let (Some(hd), Some(hp)) = (env::var_os("HOMEDRIVE"), env::var_os("HOMEPATH")) {
+        let joined = PathBuf::from(format!("{}{}", hd.to_string_lossy(), hp.to_string_lossy()));
+        if !joined.as_os_str().is_empty() {
+            return joined;
+        }
+    }
+    let drive = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    PathBuf::from(format!(
+        "{}\\Users\\Default",
+        drive.trim_end_matches(['\\', '/'])
+    ))
 }
 
 pub fn appdata_roaming() -> PathBuf {
@@ -703,9 +943,17 @@ pub fn appdata_local() -> PathBuf {
 }
 
 pub fn program_data() -> PathBuf {
-    env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+    if let Some(v) = env::var_os("ProgramData") {
+        let p = PathBuf::from(v);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    let drive = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
+    PathBuf::from(format!(
+        "{}\\ProgramData",
+        drive.trim_end_matches(['\\', '/'])
+    ))
 }
 
 /// Query a `REG_SZ` or `REG_EXPAND_SZ` registry string via Win32 `RegGetValueW` (zero child processes).
@@ -959,18 +1207,19 @@ pub fn broadcast_setting_change(area: &str) {
 }
 
 /// Notify top-level Windows apps that user fonts changed (`AddFontResourceW` + `WM_FONTCHANGE`).
-pub fn register_font_file_live(font_path: &Path) {
+pub fn register_font_file_live(font_path: &Path) -> bool {
     #[cfg(windows)]
     {
         use windows_sys::Win32::Graphics::Gdi::AddFontResourceW;
         let pw = to_wide(&font_path.to_string_lossy());
         // SAFETY: `pw` is NUL-terminated UTF-16 font path.
-        unsafe {
-            AddFontResourceW(pw.as_ptr());
-        }
+        unsafe { AddFontResourceW(pw.as_ptr()) > 0 }
     }
     #[cfg(not(windows))]
-    let _ = font_path;
+    {
+        let _ = font_path;
+        false
+    }
 }
 
 pub fn broadcast_font_change() {
@@ -1088,11 +1337,7 @@ pub fn expand_env_vars(input: &str) -> String {
     out
 }
 
-/// Run a PowerShell script via a temporary UTF-8 BOM .ps1 file with default 120s timeout.
-pub fn run_ps(script: &str) -> Result<(bool, String)> {
-    run_ps_with_timeout(script, Duration::from_secs(120), None)
-}
-
+/// Run a PowerShell script via a temporary UTF-8 BOM .ps1 file with explicit timeout/cancel.
 pub fn run_ps_with_timeout(
     script: &str,
     timeout: Duration,
@@ -1147,6 +1392,35 @@ pub fn ps_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "''"))
 }
 
+#[cfg(windows)]
+fn for_each_process_entry(mut visit: impl FnMut(u32, &str)) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: Toolhelp process snapshot with properly sized `PROCESSENTRY32W` and `CloseHandle`.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return;
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                let proc_name = from_wide_buf(&pe.szExeFile);
+                visit(pe.th32ProcessID, &proc_name);
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+}
+
 /// Query running processes via Win32 Toolhelp snapshot (<1ms, zero child processes).
 pub fn find_running_processes(exe_names: &[&str]) -> Vec<String> {
     if exe_names.is_empty() {
@@ -1154,41 +1428,18 @@ pub fn find_running_processes(exe_names: &[&str]) -> Vec<String> {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-            TH32CS_SNAPPROCESS,
-        };
-
-        // SAFETY: Toolhelp process snapshot with properly sized `PROCESSENTRY32W` and `CloseHandle`.
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-                return Vec::new();
-            }
-            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            let mut found = Vec::new();
-            let mut seen = HashSet::new();
-
-            if Process32FirstW(snap, &mut pe) != 0 {
-                loop {
-                    let proc_name = from_wide_buf(&pe.szExeFile);
-                    for &target in exe_names {
-                        if proc_name.eq_ignore_ascii_case(target)
-                            && seen.insert(target.to_ascii_lowercase())
-                        {
-                            found.push(proc_name.clone());
-                        }
-                    }
-                    if Process32NextW(snap, &mut pe) == 0 {
-                        break;
-                    }
+        let mut found = Vec::new();
+        let mut seen = HashSet::new();
+        for_each_process_entry(|_, proc_name| {
+            for &target in exe_names {
+                if proc_name.eq_ignore_ascii_case(target)
+                    && seen.insert(target.to_ascii_lowercase())
+                {
+                    found.push(proc_name.to_string());
                 }
             }
-            CloseHandle(snap);
-            found
-        }
+        });
+        found
     }
     #[cfg(not(windows))]
     {
@@ -1209,50 +1460,29 @@ pub fn terminate_processes(exe_names: &[&str]) -> usize {
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-            TH32CS_SNAPPROCESS,
-        };
+        use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
             OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
             PROCESS_TERMINATE,
         };
 
-        // SAFETY: Toolhelp process snapshot + scoped `OpenProcess` handles closed cleanly on exit.
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-                return 0;
-            }
-            let mut pe: PROCESSENTRY32W = std::mem::zeroed();
-            pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-            let mut killed = 0usize;
-            if Process32FirstW(snap, &mut pe) != 0 {
-                loop {
-                    let proc_name = from_wide_buf(&pe.szExeFile);
-                    if exe_names.iter().any(|t| proc_name.eq_ignore_ascii_case(t)) {
-                        let proc_h = OpenProcess(
-                            PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
-                            0,
-                            pe.th32ProcessID,
-                        );
-                        if !proc_h.is_null() {
-                            if TerminateProcess(proc_h, 1) != 0 {
-                                WaitForSingleObject(proc_h, 2000);
-                                killed += 1;
-                            }
-                            CloseHandle(proc_h);
+        let mut killed = 0usize;
+        for_each_process_entry(|pid, proc_name| {
+            if exe_names.iter().any(|t| proc_name.eq_ignore_ascii_case(t)) {
+                // SAFETY: Opens target PID with terminate+sync permissions and closes handle immediately.
+                unsafe {
+                    let proc_h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+                    if !proc_h.is_null() {
+                        if TerminateProcess(proc_h, 1) != 0 {
+                            WaitForSingleObject(proc_h, 2000);
+                            killed += 1;
                         }
-                    }
-                    if Process32NextW(snap, &mut pe) == 0 {
-                        break;
+                        CloseHandle(proc_h);
                     }
                 }
             }
-            CloseHandle(snap);
-            killed
-        }
+        });
+        killed
     }
     #[cfg(not(windows))]
     {
@@ -1431,6 +1661,22 @@ pub mod wifi_native {
         }
     }
 
+    unsafe fn enum_interfaces_slice(
+        lib: &WlanLib,
+        client: HANDLE,
+    ) -> std::result::Result<(*mut WlanInterfaceInfoList, usize), u32> {
+        // SAFETY: Caller ensures `client` is an open `WlanOpenHandle` handle; frees returned list via `free_memory`.
+        unsafe {
+            let mut if_list: *mut WlanInterfaceInfoList = std::ptr::null_mut();
+            let erc = (lib.enum_interfaces)(client, std::ptr::null_mut(), &mut if_list);
+            if erc != 0 || if_list.is_null() {
+                return Err(erc);
+            }
+            let count = (*if_list).number_of_items as usize;
+            Ok((if_list, count))
+        }
+    }
+
     pub fn list_ssids() -> Option<Vec<String>> {
         let lib = WlanLib::load()?;
         // SAFETY: Standard Win32 Native WiFi API sequence; all handles and lists are freed on all paths.
@@ -1440,15 +1686,13 @@ pub mod wifi_native {
             if (lib.open_handle)(2, std::ptr::null_mut(), &mut neg_ver, &mut client) != 0 {
                 return None;
             }
-            let mut if_list: *mut WlanInterfaceInfoList = std::ptr::null_mut();
             let mut ssids = Vec::new();
             let mut seen = HashSet::new();
-            if (lib.enum_interfaces)(client, std::ptr::null_mut(), &mut if_list) == 0
-                && !if_list.is_null()
-            {
-                let count = (*if_list).number_of_items as usize;
-                let infos = std::slice::from_raw_parts((*if_list).interface_info.as_ptr(), count);
-                for iface in infos {
+            if let Ok((if_list, count)) = enum_interfaces_slice(&lib, client) {
+                let base_ptr =
+                    std::ptr::addr_of!((*if_list).interface_info).cast::<WlanInterfaceInfo>();
+                for i in 0..count {
+                    let iface = &*base_ptr.add(i);
                     let mut prof_list: *mut WlanProfileInfoList = std::ptr::null_mut();
                     if (lib.get_profile_list)(
                         client,
@@ -1459,9 +1703,10 @@ pub mod wifi_native {
                         && !prof_list.is_null()
                     {
                         let pcount = (*prof_list).number_of_items as usize;
-                        let profs =
-                            std::slice::from_raw_parts((*prof_list).profile_info.as_ptr(), pcount);
-                        for prof in profs {
+                        let pbase =
+                            std::ptr::addr_of!((*prof_list).profile_info).cast::<WlanProfileInfo>();
+                        for j in 0..pcount {
+                            let prof = &*pbase.add(j);
                             let name = from_wide_buf(&prof.profile_name);
                             if !name.is_empty() && seen.insert(name.clone()) {
                                 ssids.push(name);
@@ -1487,15 +1732,13 @@ pub mod wifi_native {
             if (lib.open_handle)(2, std::ptr::null_mut(), &mut neg_ver, &mut client) != 0 {
                 return None;
             }
-            let mut if_list: *mut WlanInterfaceInfoList = std::ptr::null_mut();
             let mut out = Vec::new();
             let mut seen = HashSet::new();
-            if (lib.enum_interfaces)(client, std::ptr::null_mut(), &mut if_list) == 0
-                && !if_list.is_null()
-            {
-                let count = (*if_list).number_of_items as usize;
-                let infos = std::slice::from_raw_parts((*if_list).interface_info.as_ptr(), count);
-                for iface in infos {
+            if let Ok((if_list, count)) = enum_interfaces_slice(&lib, client) {
+                let base_ptr =
+                    std::ptr::addr_of!((*if_list).interface_info).cast::<WlanInterfaceInfo>();
+                for i in 0..count {
+                    let iface = &*base_ptr.add(i);
                     let mut prof_list: *mut WlanProfileInfoList = std::ptr::null_mut();
                     if (lib.get_profile_list)(
                         client,
@@ -1506,9 +1749,10 @@ pub mod wifi_native {
                         && !prof_list.is_null()
                     {
                         let pcount = (*prof_list).number_of_items as usize;
-                        let profs =
-                            std::slice::from_raw_parts((*prof_list).profile_info.as_ptr(), pcount);
-                        for prof in profs {
+                        let pbase =
+                            std::ptr::addr_of!((*prof_list).profile_info).cast::<WlanProfileInfo>();
+                        for j in 0..pcount {
+                            let prof = &*pbase.add(j);
                             let name = from_wide_buf(&prof.profile_name);
                             if name.is_empty() || !seen.insert(name.clone()) {
                                 continue;
@@ -1566,19 +1810,26 @@ pub mod wifi_native {
             if rc != 0 {
                 bail!("WlanOpenHandle failed ({rc})");
             }
-            let mut if_list: *mut WlanInterfaceInfoList = std::ptr::null_mut();
-            let erc = (lib.enum_interfaces)(client, std::ptr::null_mut(), &mut if_list);
-            if erc != 0 || if_list.is_null() {
+            let (if_list, count) = match enum_interfaces_slice(&lib, client) {
+                Ok(v) => v,
+                Err(erc) => {
+                    (lib.close_handle)(client, std::ptr::null_mut());
+                    bail!("WlanEnumInterfaces failed ({erc})");
+                }
+            };
+            if count == 0 {
+                (lib.free_memory)(if_list.cast());
                 (lib.close_handle)(client, std::ptr::null_mut());
-                bail!("WlanEnumInterfaces failed ({erc})");
+                bail!("No wireless network adapters found");
             }
-            let count = (*if_list).number_of_items as usize;
-            let infos = std::slice::from_raw_parts((*if_list).interface_info.as_ptr(), count);
+            let base_ptr =
+                std::ptr::addr_of!((*if_list).interface_info).cast::<WlanInterfaceInfo>();
             let xml_w = to_wide(xml);
             let mut ok_count = 0usize;
             let mut last_err = 0u32;
             let mut last_reason = 0u32;
-            for iface in infos {
+            for i in 0..count {
+                let iface = &*base_ptr.add(i);
                 let mut reason = 0u32;
                 let src = set_profile(
                     client,
@@ -1788,14 +2039,16 @@ pub fn remap_user_path(original: &Path, old_username: &str) -> PathBuf {
         let after_drive = &orig_str[3..];
         let users_prefix = format!(r"Users\{}", old_username);
         let users_prefix_slash = format!("Users/{}", old_username);
-        let matched_len = if after_drive.len() >= users_prefix.len()
-            && (after_drive[..users_prefix.len()].eq_ignore_ascii_case(&users_prefix)
-                || after_drive[..users_prefix_slash.len()]
-                    .eq_ignore_ascii_case(&users_prefix_slash))
-        {
-            let next_ch = after_drive.as_bytes().get(users_prefix.len()).copied();
-            if next_ch.is_none() || next_ch == Some(b'\\') || next_ch == Some(b'/') {
-                Some(3 + users_prefix.len())
+        let matched_len = if let Some(cand) = after_drive.get(..users_prefix.len()) {
+            if cand.eq_ignore_ascii_case(&users_prefix)
+                || cand.eq_ignore_ascii_case(&users_prefix_slash)
+            {
+                let next_ch = after_drive.as_bytes().get(users_prefix.len()).copied();
+                if next_ch.is_none() || next_ch == Some(b'\\') || next_ch == Some(b'/') {
+                    Some(3 + users_prefix.len())
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -2191,6 +2444,20 @@ mod tests {
         assert!(validate_custom_restore_path(Path::new(r"C:\Windows\System32")).is_err());
         assert!(validate_custom_restore_path(Path::new(r"D:\Temp\CON\sub")).is_err());
         assert!(validate_custom_restore_path(Path::new(r"D:\Temp\..\Other")).is_err());
+
+        let unicode_outside = PathBuf::from(r"C:\Users\Đạt\Docs");
+        assert_eq!(
+            remap_user_path(&unicode_outside, "LongerUsername"),
+            unicode_outside
+        );
+        assert_eq!(
+            remap_user_path(Path::new(r"D:\Temp\CON\sub"), "OldUser"),
+            PathBuf::from(r"D:\Temp\CON\sub")
+        );
+        assert!(validate_custom_restore_path(Path::new(r"C:\Program Files\App")).is_err());
+        assert!(validate_custom_restore_path(Path::new(r"C:\ProgramData\App")).is_err());
+        assert!(validate_custom_restore_path(Path::new(r"C:\Users")).is_err());
+        assert!(validate_custom_restore_path(Path::new(r"C:\Users\Someone\Docs")).is_ok());
 
         let deep = format!("C:/{}", "a".repeat(250));
         let long_p = to_long_path(Path::new(&deep));

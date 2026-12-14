@@ -12,6 +12,9 @@ mod tree;
 mod tests;
 
 pub use catalog::{build_builtin_items, probe_all, probe_all_lang};
+#[cfg(test)]
+pub(crate) use common::create_pre_restore_dir_in;
+pub use dev::find_steam_dir;
 pub use tree::*;
 
 use std::collections::HashSet;
@@ -34,8 +37,8 @@ use crate::win::{
 
 use browsers::{backup_chromium_ctx, restore_chromium_opts};
 use common::{
-    backup_folder_pairs_ctx, pre_backup_dir_if_small, restore_folder_pairs_opts,
-    summarize_copy_stats_lang,
+    backup_folder_pairs_ctx, pre_backup_dir_if_small, pre_backup_file_if_exists,
+    restore_folder_pairs_opts, summarize_copy_stats_lang,
 };
 use dev::{
     backup_code_editor_ctx, backup_steam_ctx, backup_terminal_ps_ctx, restore_code_editor_opts,
@@ -292,7 +295,7 @@ pub fn execute_backup_with_options(
     execute_backup_with_options_lang(item, dest, mode, subkeys, Lang::En)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn execute_backup_with_options_lang(
     item: &BackupItem,
     dest: &Path,
@@ -362,23 +365,23 @@ pub fn execute_backup_with_ctx(
         }
 
         ItemStrategy::SteamConfig => backup_steam_ctx(dest, ctx, on_bytes),
-        ItemStrategy::AppsList => backup_apps_list_opts(dest, subkeys, lang),
-        ItemStrategy::StoreApps => backup_store_apps(dest, lang),
+        ItemStrategy::AppsList => backup_apps_list_opts(dest, subkeys, lang, ctx.cancel),
+        ItemStrategy::StoreApps => backup_store_apps(dest, lang, ctx.cancel),
         ItemStrategy::EnvVars => backup_env_vars(dest, lang),
         ItemStrategy::HostsFile => backup_hosts(dest, mode, lang),
-        ItemStrategy::RegistrySetup => backup_registry_opts(dest, subkeys, lang),
+        ItemStrategy::RegistrySetup => backup_registry_opts(dest, subkeys, lang, ctx.cancel),
         ItemStrategy::UserFonts => backup_fonts_ctx(dest, ctx, on_bytes),
-        ItemStrategy::ScheduledTasks => backup_scheduled_tasks(dest, lang),
-        ItemStrategy::SystemRef => backup_system_ref(dest, lang),
-        ItemStrategy::WiFiProfiles => backup_wifi_opts(dest, subkeys, lang),
-        ItemStrategy::NetworkRef => backup_network_ref(dest, lang),
+        ItemStrategy::ScheduledTasks => backup_scheduled_tasks(dest, lang, ctx.cancel),
+        ItemStrategy::SystemRef => backup_system_ref(dest, lang, ctx.cancel),
+        ItemStrategy::WiFiProfiles => backup_wifi_opts(dest, subkeys, lang, ctx.cancel),
+        ItemStrategy::NetworkRef => backup_network_ref(dest, lang, ctx.cancel),
         ItemStrategy::CodeEditor {
             name,
             user_dir,
             cli_cmd,
         } => backup_code_editor_ctx(name, user_dir, cli_cmd, dest, ctx, on_bytes),
         ItemStrategy::TerminalAndPs => backup_terminal_ps_ctx(dest, ctx, on_bytes),
-        ItemStrategy::ActivationInfo => backup_activation(dest, lang),
+        ItemStrategy::ActivationInfo => backup_activation(dest, lang, ctx.cancel),
     }
 }
 
@@ -412,7 +415,7 @@ pub fn execute_restore_with_options(
     execute_restore_with_options_lang(item, src, selected_packages, subkeys, Lang::En, log)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn execute_restore_with_options_lang(
     item: &BackupItem,
     src: &Path,
@@ -444,6 +447,20 @@ pub fn execute_restore_with_ctx(
         ItemStrategy::FolderPairs { pairs, .. } => {
             if item.id == "ssh" {
                 pre_backup_dir_if_small("ssh", &pairs[0].1, 25 * 1024 * 1024);
+            } else if item.id == "opera" {
+                if is_process_running("opera.exe") {
+                    return ItemOutcome::warn(fmt_process_running(lang, "opera.exe"));
+                }
+                for (sub, dst) in pairs {
+                    pre_backup_file_if_exists(
+                        &format!("opera_{sub}_bookmarks"),
+                        &dst.join("Bookmarks"),
+                    );
+                    pre_backup_file_if_exists(
+                        &format!("opera_{sub}_prefs"),
+                        &dst.join("Preferences"),
+                    );
+                }
             }
             restore_folder_pairs_opts(pairs, src, subkeys, lang, cancel)
         }
@@ -492,9 +509,9 @@ pub fn execute_restore_with_ctx(
         ItemStrategy::AppsList => restore_packages(selected_packages, lang, cancel, log),
         ItemStrategy::EnvVars => restore_env_vars(src, lang),
         ItemStrategy::HostsFile => restore_hosts(src, lang),
-        ItemStrategy::RegistrySetup => restore_registry_opts(src, subkeys, lang),
+        ItemStrategy::RegistrySetup => restore_registry_opts(src, subkeys, lang, cancel),
         ItemStrategy::UserFonts => restore_fonts_opts(src, subkeys, lang, cancel),
-        ItemStrategy::WiFiProfiles => restore_wifi_opts(src, subkeys, lang),
+        ItemStrategy::WiFiProfiles => restore_wifi_opts(src, subkeys, lang, cancel),
         ItemStrategy::CodeEditor {
             name,
             user_dir,
@@ -532,7 +549,7 @@ pub fn execute_dynamic_restore_with_subkeys(
     execute_dynamic_restore_with_subkeys_lang(entry, src, old_username, subkeys, Lang::En)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn execute_dynamic_restore_with_subkeys_lang(
     entry: &ManifestEntry,
     src: &Path,

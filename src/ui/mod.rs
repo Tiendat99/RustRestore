@@ -31,47 +31,49 @@ use windows_sys::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
-    VK_F1, VK_F5, VK_LEFT, VK_RIGHT,
+    GetKeyState, IsWindowEnabled, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_ESCAPE, VK_F1, VK_F5, VK_LEFT, VK_MENU, VK_RIGHT,
 };
 use windows_sys::Win32::UI::Shell::HDROP;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
     GetClientRect, GetCursorPos, GetMessageW, GetParent, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, IsDialogMessageW, LoadCursorW, MoveWindow, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CBN_SELCHANGE,
-    CB_GETCURSEL, CREATESTRUCTW, EN_CHANGE, EN_KILLFOCUS, GWLP_USERDATA, HWND_TOP, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, MB_ICONINFORMATION, MB_ICONWARNING, MINMAXINFO, MSG, SM_CXICON,
-    SM_CXSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_SHOWMAXIMIZED, WM_APP, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MEASUREITEM, WM_MOUSEMOVE,
-    WM_NOTIFY, WM_PAINT, WM_SETICON, WM_SIZE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    GetWindowRect, IsDialogMessageW, KillTimer, LoadCursorW, MoveWindow, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CBN_SELCHANGE, CB_GETCURSEL, CREATESTRUCTW, EN_CHANGE, EN_KILLFOCUS,
+    GWLP_USERDATA, HWND_TOP, ICON_BIG, ICON_SMALL, IDC_ARROW, MB_ICONWARNING, MINMAXINFO, MSG,
+    SM_CXICON, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_SHOWMAXIMIZED, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN,
+    WM_MEASUREITEM, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::discovery::clean_root_input;
 use crate::fs_ops::probe_path;
-use crate::i18n::{load_ui_prefs, tr, Lang, K};
+use crate::i18n::{load_ui_prefs, tr, K};
 use crate::runner::{
     normalize_backup_target_root, spawn_appdata_scan_worker, CustomChoice, WM_APP_WORKER,
 };
-use crate::schedule::AUTO_LOG_FILENAME;
 use crate::theme::{
     apply_listview_theme, draw_card_panel, draw_fluent_button, draw_rounded_frame,
     draw_toggle_switch, handle_header_customdraw, handle_listview_customdraw, paint_tab_control,
-    ButtonStyle, CellTone, Theme,
+    ButtonStyle, CellTone, DoubleBufferDC, Theme,
 };
 use crate::win::{browse_folder, is_admin, open_in_explorer, to_wide};
 
-use controls::{draw_fluent_combo_item, measure_fluent_combo_item, paint_input_frames};
+use controls::{
+    draw_fluent_combo_item, measure_fluent_combo_item, paint_input_frames, search_clear_rect,
+};
 use fluent_dlg::register_fluent_dialog_class;
 use layout::{delete_fonts, rebuild_fonts};
-use modal::{prompt_password_dialog, register_modal_class};
+use modal::register_modal_class;
 use state::*;
 use tree::{find_row_pos, is_chevron_click, node_at};
 use win32::{
     clamp_rect_to_work_area, enable_drag_drop, extract_drop_paths, get_window_text,
     is_hwnd_hovered, load_app_icon, lv_hittest_client_row, lv_is_checked, lv_select_row,
-    lv_set_checked, monitor_work_area, sc, set_enabled, set_window_text, show_msg,
+    lv_set_checked, monitor_work_area, pt_in_rect, sc, set_enabled, set_window_text, show_msg,
     track_mouse_leave, WM_DPICHANGED_MSG,
 };
 
@@ -137,8 +139,8 @@ pub fn run() -> Result<()> {
         register_fluent_dialog_class(hinst, icon_big, icon_small);
 
         let prefs = load_ui_prefs();
-        let initial_lang =
-            Lang::from_code(&prefs.language).unwrap_or_else(crate::i18n::detect_system_lang);
+        let initial_lang = crate::i18n::Lang::from_code(&prefs.language)
+            .unwrap_or_else(crate::i18n::detect_system_lang);
         let (tx, rx) = mpsc::channel();
         let zero_rect = RECT {
             left: 0,
@@ -146,7 +148,7 @@ pub fn run() -> Result<()> {
             right: 0,
             bottom: 0,
         };
-        let mut state = Box::new(AppState {
+        let state = Box::new(AppState {
             hwnd: std::ptr::null_mut(),
             hinst,
             icon_big,
@@ -158,7 +160,7 @@ pub fn run() -> Result<()> {
             lang: initial_lang,
             chk_imls: [0; 2],
             row_imls: [0; 2],
-            adv_cards: [zero_rect; 3],
+            adv_card: zero_rect,
             main_input_frames: Vec::new(),
             bk_input_frames: Vec::new(),
             rs_input_frames: Vec::new(),
@@ -176,6 +178,7 @@ pub fn run() -> Result<()> {
             log_drawer_open: prefs.log_drawer_open,
             has_unread_log_alert: false,
             busy: false,
+            draining_worker: false,
             suppress_lv_events: false,
             active_cancel: None,
             ctrl: std::mem::zeroed(),
@@ -185,6 +188,8 @@ pub fn run() -> Result<()> {
                 incremental: prefs.incremental,
                 mirror: prefs.mirror,
                 encrypt_enabled: prefs.encrypt_enabled,
+                dpapi_saved: false,
+                weekly_day: 0,
                 password: None,
                 tools_checked: false,
                 tools_status: None,
@@ -194,6 +199,7 @@ pub fn run() -> Result<()> {
             rx,
             log_text: String::new(),
         });
+        let ptr = Box::into_raw(state);
 
         let work = monitor_work_area(std::ptr::null_mut());
         let (pref_w, pref_h) = (
@@ -214,7 +220,7 @@ pub fn run() -> Result<()> {
 
         let title = to_wide(tr(initial_lang, K::MainWindowTitle));
         let create_ctx = CreateCtx {
-            state: &mut *state,
+            state: ptr,
             prefs: &prefs,
         };
         let hwnd = CreateWindowExW(
@@ -232,20 +238,24 @@ pub fn run() -> Result<()> {
             (&create_ctx as *const CreateCtx<'_>).cast(),
         );
         if hwnd.is_null() {
+            let _ = Box::from_raw(ptr);
+            DestroyIcon(icon_big);
+            DestroyIcon(icon_small);
             anyhow::bail!("CreateWindowExW failed: {}", GetLastError());
         }
 
         let dpi = GetDpiForWindow(hwnd);
         if dpi > 0 && dpi != 96 && prefs.window_w.is_none() {
-            state.dpi = dpi;
+            let st = &mut *ptr;
+            st.dpi = dpi;
             let work_now = monitor_work_area(hwnd);
             let (sw, sh) = clamp_rect_to_work_area(sc(1140, dpi), sc(760, dpi), work_now);
             let sx = work_now.left + ((work_now.right - work_now.left - sw) / 2);
             let sy = work_now.top + ((work_now.bottom - work_now.top - sh) / 2);
             MoveWindow(hwnd, sx, sy, sw, sh, 1);
-            rebuild_fonts(&mut state);
-            state.layout();
-            state.apply_theme();
+            rebuild_fonts(st);
+            st.layout();
+            st.apply_theme();
         }
 
         enable_drag_drop(hwnd, true);
@@ -260,17 +270,21 @@ pub fn run() -> Result<()> {
             },
         );
 
-        state.load_advanced_defaults();
-        state.update_tab_visibility();
-        state.append_log(tr(state.lang, K::StartupLogTip));
-        state.trigger_backup_scan();
-        state.trigger_snapshots_refresh();
-        state.trigger_schedule_status_refresh();
-        spawn_appdata_scan_worker(hwnd as isize, state.tx.clone(), false);
+        let tx_init = {
+            let st = &mut *ptr;
+            st.load_advanced_defaults();
+            st.update_tab_visibility();
+            st.append_log(tr(st.lang, K::StartupLogTip));
+            st.trigger_backup_scan();
+            st.trigger_snapshots_refresh();
+            st.trigger_schedule_status_refresh();
+            st.tx.clone()
+        };
+        spawn_appdata_scan_worker(hwnd as isize, tx_init, false, None);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if handle_global_shortcut(&mut state, &msg) {
+            if handle_global_shortcut(ptr, &msg) {
                 continue;
             }
             if IsDialogMessageW(hwnd, &msg) == 0 {
@@ -278,128 +292,113 @@ pub fn run() -> Result<()> {
                 DispatchMessageW(&msg);
             }
         }
+        let state = Box::from_raw(ptr);
         for iml in state.chk_imls.into_iter().chain(state.row_imls) {
             if iml != 0 {
                 ImageList_Destroy(iml);
             }
         }
         delete_fonts(&state);
+        DestroyIcon(icon_big);
+        DestroyIcon(icon_small);
     }
     Ok(())
 }
 
-unsafe fn handle_global_shortcut(state: &mut AppState, msg: &MSG) -> bool {
+unsafe fn handle_global_shortcut(ptr: *mut AppState, msg: &MSG) -> bool {
     if msg.message != WM_KEYDOWN_MSG {
         return false;
     }
     let vk = msg.wParam as u16;
-    // SAFETY: Queries key state and dispatches non-destructive navigation/action shortcuts on GUI thread.
+    // SAFETY: Queries key state and dispatches non-destructive shortcuts without aliasing `AppState`.
     unsafe {
         let ctrl_down = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
-        if ctrl_down {
+        let alt_down = (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
+        if ctrl_down && !alt_down {
             match vk {
                 0x46 /* Ctrl+F */ => {
-                    match state.active_tab {
-                        0 => {
-                            SetFocus(state.ctrl.edit_bk_search);
-                        }
-                        1 => {
-                            SetFocus(state.ctrl.edit_rs_search);
-                        }
-                        _ => {
-                            SetFocus(state.ctrl.edit_root);
-                        }
-                    }
+                    let st = &*ptr;
+                    let target = match st.active_tab {
+                        0 => st.ctrl.edit_bk_search,
+                        1 => st.ctrl.edit_rs_search,
+                        _ => st.ctrl.edit_root,
+                    };
+                    SetFocus(target);
                     return true;
                 }
                 0x31..=0x33 /* Ctrl+1..Ctrl+3 */ => {
-                    let target = (vk - 0x31) as i32;
-                    SendMessageW(state.ctrl.tab, TCM_SETCURSEL, target as WPARAM, 0);
-                    switch_to_tab(state, target);
+                    let (busy, tab) = {
+                        let st = &*ptr;
+                        (st.busy, st.ctrl.tab)
+                    };
+                    if !busy {
+                        let target = (vk - 0x31) as i32;
+                        SendMessageW(tab, TCM_SETCURSEL, target as WPARAM, 0);
+                        switch_to_tab(ptr, target);
+                    }
                     return true;
                 }
                 0x4C /* Ctrl+L */ => {
-                    state.clear_log();
+                    (&mut *ptr).clear_log();
                     return true;
                 }
                 0x4A /* Ctrl+J */ => {
-                    state.toggle_log_drawer();
+                    (&mut *ptr).toggle_log_drawer();
                     return true;
                 }
                 _ => {}
             }
         } else if vk == VK_F5 {
-            if !state.busy {
-                match state.active_tab {
-                    0 => state.trigger_backup_scan(),
-                    1 => state.refresh_snapshots(),
-                    _ => state.refresh_schedule_status(),
+            let st = &*ptr;
+            if !st.busy {
+                match st.active_tab {
+                    0 => st.trigger_backup_scan(),
+                    1 => (&mut *ptr).refresh_snapshots(),
+                    _ => st.refresh_schedule_status(),
                 }
             }
             return true;
         } else if vk == VK_F1 {
-            state.show_help_about();
+            AppState::show_help_about(ptr);
             return true;
-        } else if vk == VK_ESCAPE && state.busy {
-            if let Some(tok) = &state.active_cancel {
-                tok.cancel();
-                set_enabled(state.ctrl.btn_cancel, false);
-                set_window_text(state.ctrl.lbl_status, tr(state.lang, K::StatusCancelling));
-                return true;
+        } else if vk == VK_ESCAPE {
+            let st = &*ptr;
+            if st.busy {
+                if let Some(tok) = &st.active_cancel {
+                    tok.cancel();
+                    set_enabled(st.ctrl.btn_cancel, false);
+                    set_window_text(st.ctrl.lbl_status, tr(st.lang, K::StatusCancelling));
+                    return true;
+                }
             }
         }
     }
     false
 }
 
-fn chip_style(active: bool) -> ButtonStyle {
-    if active {
-        ButtonStyle::PillSelected
-    } else {
-        ButtonStyle::Ghost
-    }
-}
-
-unsafe fn set_backup_filter(state: &mut AppState, filter: BackupFilter) {
-    if state.backup.filter == filter {
-        return;
-    }
-    state.backup.filter = filter;
-    // SAFETY: Invalidates owner-drawn filter chips and rebuilds Backup ListView rows.
+unsafe fn switch_to_tab(ptr: *mut AppState, tab_idx: i32) {
+    let clamped = tab_idx.clamp(0, 2);
+    // SAFETY: Shows active tab page and lazily triggers snapshot/tool scans on GUI thread.
     unsafe {
-        for btn in [
-            state.ctrl.btn_bk_flt_all,
-            state.ctrl.btn_bk_flt_found,
-            state.ctrl.btn_bk_flt_selected,
-            state.ctrl.btn_bk_flt_browsers,
-            state.ctrl.btn_bk_flt_dev,
-            state.ctrl.btn_bk_flt_system,
-            state.ctrl.btn_bk_flt_extra,
-        ] {
-            InvalidateRect(btn, std::ptr::null(), 0);
+        {
+            let st = &mut *ptr;
+            st.active_tab = clamped;
+            st.update_tab_visibility();
         }
-        state.rebuild_backup_tree();
-    }
-}
-
-unsafe fn switch_to_tab(state: &mut AppState, tab_idx: i32) {
-    state.active_tab = tab_idx.clamp(0, 2);
-    // SAFETY: Shows active tab page and lazily triggers snapshot/tool scans.
-    unsafe {
-        state.update_tab_visibility();
-        if state.active_tab == 1 {
-            state.refresh_snapshots();
-        } else if state.active_tab == 2 {
-            state.refresh_schedule_status();
-            if !state.adv.tools_checked {
-                state.refresh_tools_status();
+        if clamped == 1 {
+            (&mut *ptr).refresh_snapshots();
+        } else if clamped == 2 {
+            let st = &mut *ptr;
+            st.refresh_schedule_status();
+            if !st.adv.tools_checked {
+                st.refresh_tools_status();
             }
-            state.update_advanced_buttons();
+            st.update_advanced_buttons();
         }
     }
 }
 
-unsafe fn parse_lv_check_toggle(code: u32, lparam: LPARAM) -> Option<(usize, bool)> {
+unsafe fn parse_lv_check_toggle(code: u32, lparam: LPARAM) -> Option<(usize, bool, bool)> {
     if code == LVN_ITEMCHANGED {
         // SAFETY: Valid `NMLISTVIEW` payload from `WM_NOTIFY` on `SysListView32`.
         let nmlv = unsafe { &*(lparam as *const NMLISTVIEW) };
@@ -407,7 +406,12 @@ unsafe fn parse_lv_check_toggle(code: u32, lparam: LPARAM) -> Option<(usize, boo
             && ((nmlv.uNewState ^ nmlv.uOldState) & LVIS_STATEIMAGEMASK) != 0
             && nmlv.iItem >= 0
         {
-            return Some((nmlv.iItem as usize, ((nmlv.uNewState >> 12) & 0xF) == 2));
+            let old_img = (nmlv.uOldState >> 12) & 0xF;
+            let new_img = (nmlv.uNewState >> 12) & 0xF;
+            if old_img == 2 && new_img == 3 {
+                return Some((nmlv.iItem as usize, false, true));
+            }
+            return Some((nmlv.iItem as usize, new_img == 2, false));
         }
     }
     None
@@ -562,58 +566,99 @@ unsafe extern "system" fn tab_page_wnd_proc(
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let state = &*ptr;
-
         match msg {
-            WM_ERASEBKGND => {
-                if hwnd != state.ctrl.page_adv {
-                    let mut rc: RECT = std::mem::zeroed();
-                    GetClientRect(hwnd, &mut rc);
-                    FillRect(wparam as HDC, &rc, state.theme.br_surface);
-                }
-                1
-            }
+            WM_ERASEBKGND => 1,
             WM_PAINT => {
+                let state = &*ptr;
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut rc);
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
+                let dbuf = DoubleBufferDC::new(hdc, rc.right - rc.left, rc.bottom - rc.top);
                 if hwnd == state.ctrl.page_adv {
-                    FillRect(hdc, &ps.rcPaint, state.theme.br_main);
-                    for card in &state.adv_cards {
-                        if card.right > card.left && card.bottom > card.top {
-                            draw_card_panel(hdc, card, &state.theme, state.dpi);
-                        }
+                    FillRect(dbuf.hdc, &rc, state.theme.br_main);
+                    if state.adv_card.right > state.adv_card.left
+                        && state.adv_card.bottom > state.adv_card.top
+                    {
+                        draw_card_panel(dbuf.hdc, &state.adv_card, &state.theme, state.dpi);
                     }
-                    paint_input_frames(hdc, &state.adv_input_frames, &state.theme, state.dpi);
+                    paint_input_frames(dbuf.hdc, &state.adv_input_frames, &state.theme, state.dpi);
                 } else if hwnd == state.ctrl.page_bk {
-                    FillRect(hdc, &ps.rcPaint, state.theme.br_surface);
-                    paint_input_frames(hdc, &state.bk_input_frames, &state.theme, state.dpi);
+                    FillRect(dbuf.hdc, &rc, state.theme.br_surface);
+                    paint_input_frames(dbuf.hdc, &state.bk_input_frames, &state.theme, state.dpi);
                 } else {
-                    FillRect(hdc, &ps.rcPaint, state.theme.br_surface);
-                    paint_input_frames(hdc, &state.rs_input_frames, &state.theme, state.dpi);
+                    FillRect(dbuf.hdc, &rc, state.theme.br_surface);
+                    paint_input_frames(dbuf.hdc, &state.rs_input_frames, &state.theme, state.dpi);
                 }
+                dbuf.present();
                 EndPaint(hwnd, &ps);
                 0
             }
+            WM_LBUTTONDOWN => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let hit_edit = {
+                    let st = &*ptr;
+                    let frames = if hwnd == st.ctrl.page_bk {
+                        &st.bk_input_frames
+                    } else if hwnd == st.ctrl.page_rs {
+                        &st.rs_input_frames
+                    } else {
+                        &st.adv_input_frames
+                    };
+                    frames
+                        .iter()
+                        .find(|f| {
+                            f.is_search
+                                && !get_window_text(f.edit).is_empty()
+                                && pt_in_rect(&search_clear_rect(&f.rect, st.dpi), x, y)
+                        })
+                        .map(|f| (f.edit, st.ctrl.edit_bk_search))
+                };
+                if let Some((edit, bk_edit)) = hit_edit {
+                    let main_hwnd = GetParent(hwnd);
+                    set_window_text(edit, "");
+                    if edit == bk_edit {
+                        KillTimer(main_hwnd, TIMER_BK_SEARCH);
+                        (&mut *ptr).rebuild_backup_tree();
+                    } else {
+                        KillTimer(main_hwnd, TIMER_RS_SEARCH);
+                        (&mut *ptr).rebuild_restore_tree();
+                    }
+                    SetFocus(edit);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    0
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
             WM_MEASUREITEM => {
+                let state = &*ptr;
                 let mis = &mut *(lparam as *mut MEASUREITEMSTRUCT);
                 measure_fluent_combo_item(mis, state.dpi);
                 1
             }
             WM_CTLCOLORSTATIC => {
+                let state = &*ptr;
                 let ctl = lparam as HWND;
                 let hdc = wparam as HDC;
+                if ctl == state.ctrl.edit_adv_time && IsWindowEnabled(ctl) == 0 {
+                    SetBkColor(hdc, state.theme.bg_input);
+                    SetTextColor(hdc, state.theme.fg_muted);
+                    return state.theme.br_input as LRESULT;
+                }
                 SetBkMode(hdc, TRANSPARENT as i32);
-                let col = if ctl == state.ctrl.lbl_adv_hdr_sec
-                    || ctl == state.ctrl.lbl_adv_hdr_sched
-                    || ctl == state.ctrl.lbl_adv_hdr_tools
-                    || ctl == state.ctrl.lbl_adv_sched_stat
-                {
+                let col = if ctl == state.ctrl.lbl_adv_hdr || ctl == state.ctrl.lbl_adv_sched_stat {
                     state.theme.fg_accent
-                } else if ctl == state.ctrl.lbl_rs_snap_meta || ctl == state.ctrl.lbl_adv_sync_info
+                } else if ctl == state.ctrl.lbl_rs_snap_meta
+                    || ctl == state.ctrl.lbl_adv_sync_info
+                    || ctl == state.ctrl.lbl_rs_empty_hint
                 {
                     state.theme.fg_muted
                 } else if ctl == state.ctrl.lbl_adv_pw_stat {
-                    if state.adv.encrypt_enabled && state.adv.password.is_some() {
+                    if state.adv.encrypt_enabled
+                        && (state.adv.password.is_some() || state.adv.dpapi_saved)
+                    {
                         state.theme.fg_green
                     } else if state.adv.encrypt_enabled {
                         state.theme.fg_amber
@@ -627,12 +672,14 @@ unsafe extern "system" fn tab_page_wnd_proc(
                 state.theme.br_surface as LRESULT
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                let state = &*ptr;
                 let hdc = wparam as HDC;
                 SetBkColor(hdc, state.theme.bg_input);
                 SetTextColor(hdc, state.theme.fg_text);
                 state.theme.br_input as LRESULT
             }
             WM_CTLCOLORBTN => {
+                let state = &*ptr;
                 let hdc = wparam as HDC;
                 SetBkColor(hdc, state.theme.bg_surface);
                 SetTextColor(hdc, state.theme.fg_text);
@@ -668,24 +715,24 @@ unsafe extern "system" fn main_wnd_proc(
         if ptr.is_null() {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        let state = &mut *ptr;
 
         match msg {
             WM_GETMINMAXINFO => {
+                let dpi = (*ptr).dpi;
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
                 let work = monitor_work_area(hwnd);
-                let (min_w, min_h) =
-                    clamp_rect_to_work_area(sc(860, state.dpi), sc(580, state.dpi), work);
+                let (min_w, min_h) = clamp_rect_to_work_area(sc(860, dpi), sc(580, dpi), work);
                 mmi.ptMinTrackSize = POINT { x: min_w, y: min_h };
                 0
             }
             WM_SIZE => {
-                state.layout();
+                (&mut *ptr).layout();
                 0
             }
             WM_DPICHANGED_MSG => {
                 let new_dpi = (wparam & 0xFFFF) as u32;
                 if new_dpi >= 72 {
+                    let state = &mut *ptr;
                     state.dpi = new_dpi;
                     rebuild_fonts(state);
                     let mut iml0 = state.chk_imls[0];
@@ -726,6 +773,7 @@ unsafe extern "system" fn main_wnd_proc(
                 0
             }
             WM_DROPFILES_MSG => {
+                let state = &mut *ptr;
                 if !state.busy {
                     let paths = extract_drop_paths(wparam as HDROP);
                     if !paths.is_empty() {
@@ -783,23 +831,22 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 0
             }
-            WM_ERASEBKGND => {
+            WM_ERASEBKGND => 1,
+            WM_PAINT => {
+                let state = &*ptr;
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
-                FillRect(wparam as HDC, &rc, state.theme.br_main);
-                1
-            }
-            WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                FillRect(hdc, &ps.rcPaint, state.theme.br_main);
-                paint_input_frames(hdc, &state.main_input_frames, &state.theme, state.dpi);
+                let dbuf = DoubleBufferDC::new(hdc, rc.right - rc.left, rc.bottom - rc.top);
+                FillRect(dbuf.hdc, &rc, state.theme.br_main);
+                paint_input_frames(dbuf.hdc, &state.main_input_frames, &state.theme, state.dpi);
                 if state.log_drawer_open
                     && state.log_card_rect.right > state.log_card_rect.left
                     && state.log_card_rect.bottom > state.log_card_rect.top
                 {
                     draw_rounded_frame(
-                        hdc,
+                        dbuf.hdc,
                         &state.log_card_rect,
                         state.theme.bg_input,
                         state.theme.border,
@@ -807,15 +854,17 @@ unsafe extern "system" fn main_wnd_proc(
                         sc(6, state.dpi),
                     );
                 }
+                dbuf.present();
                 EndPaint(hwnd, &ps);
                 0
             }
             WM_MEASUREITEM => {
                 let mis = &mut *(lparam as *mut MEASUREITEMSTRUCT);
-                measure_fluent_combo_item(mis, state.dpi);
+                measure_fluent_combo_item(mis, (*ptr).dpi);
                 1
             }
             WM_CTLCOLORSTATIC => {
+                let state = &*ptr;
                 let ctl = lparam as HWND;
                 let hdc = wparam as HDC;
                 if ctl == state.ctrl.edit_log {
@@ -837,24 +886,28 @@ unsafe extern "system" fn main_wnd_proc(
                 state.theme.br_main as LRESULT
             }
             WM_CTLCOLOREDIT => {
+                let state = &*ptr;
                 let hdc = wparam as HDC;
                 SetBkColor(hdc, state.theme.bg_input);
                 SetTextColor(hdc, state.theme.fg_text);
                 state.theme.br_input as LRESULT
             }
             WM_CTLCOLORLISTBOX => {
+                let state = &*ptr;
                 let hdc = wparam as HDC;
                 SetBkColor(hdc, state.theme.bg_surface);
                 SetTextColor(hdc, state.theme.fg_text);
                 state.theme.br_surface as LRESULT
             }
             WM_CTLCOLORBTN => {
+                let state = &*ptr;
                 let hdc = wparam as HDC;
                 SetBkColor(hdc, state.theme.bg_main);
                 SetTextColor(hdc, state.theme.fg_text);
                 state.theme.br_main as LRESULT
             }
             WM_DRAWITEM => {
+                let state = &*ptr;
                 let dis = &*(lparam as *const DRAWITEMSTRUCT);
                 if dis.CtlType == 3
                 /* ODT_COMBOBOX */
@@ -882,29 +935,33 @@ unsafe extern "system" fn main_wnd_proc(
                 } else {
                     let style = match id {
                         ID_BK_RUN | ID_RS_RUN | ID_ADV_SCHED_SAVE => ButtonStyle::Primary,
-                        ID_ADV_DEL_SNAP | ID_CANCEL => ButtonStyle::Danger,
-                        ID_BK_FLT_ALL => chip_style(state.backup.filter == BackupFilter::All),
-                        ID_BK_FLT_FOUND => chip_style(state.backup.filter == BackupFilter::Found),
-                        ID_BK_FLT_SELECTED => {
-                            chip_style(state.backup.filter == BackupFilter::Selected)
-                        }
-                        ID_BK_FLT_BROWSERS => {
-                            chip_style(state.backup.filter == BackupFilter::Browsers)
-                        }
-                        ID_BK_FLT_DEV => chip_style(state.backup.filter == BackupFilter::Dev),
-                        ID_BK_FLT_SYSTEM => chip_style(state.backup.filter == BackupFilter::System),
-                        ID_BK_FLT_EXTRA => chip_style(state.backup.filter == BackupFilter::Extra),
-                        ID_BK_HIDE_MISSING => {
-                            if state.backup.hide_missing {
+                        ID_ADV_SCHED_DEL | ID_CANCEL => ButtonStyle::Danger,
+                        ID_BK_FLT_MENU => {
+                            if state.backup.filter != BackupFilter::All || state.backup.hide_missing
+                            {
                                 ButtonStyle::PillSelected
                             } else {
                                 ButtonStyle::Secondary
                             }
                         }
-                        ID_HELP_BTN | ID_UPDATE_CHECK | ID_THEME_TOGGLE | ID_LOG_COPY
-                        | ID_LOG_CLEAR | ID_LOG_SAVE | ID_BK_SEARCH_CLR | ID_RS_SEARCH_CLR => {
-                            ButtonStyle::Ghost
+                        ID_BK_MODE_MENU => {
+                            if state.adv.incremental {
+                                ButtonStyle::PillSelected
+                            } else {
+                                ButtonStyle::Secondary
+                            }
                         }
+                        ID_BK_PW_BTN => {
+                            if !state.adv.encrypt_enabled {
+                                ButtonStyle::Secondary
+                            } else if state.adv.password.is_some() || state.adv.dpapi_saved {
+                                ButtonStyle::BadgeGreen
+                            } else {
+                                ButtonStyle::BadgeAmber
+                            }
+                        }
+                        ID_SETTINGS_BTN | ID_HELP_BTN | ID_LOG_COPY | ID_LOG_CLEAR
+                        | ID_LOG_SAVE => ButtonStyle::Ghost,
                         ID_PRIV_BTN => {
                             if state.is_admin {
                                 ButtonStyle::BadgeGreen
@@ -919,24 +976,11 @@ unsafe extern "system" fn main_wnd_proc(
                                 ButtonStyle::Secondary
                             }
                         }
-                        ID_RS_ENC_DEC => {
-                            if state
-                                .restore
-                                .snapshots
-                                .get(state.restore.active)
-                                .is_some_and(|s| s.encrypted)
-                            {
-                                ButtonStyle::BadgeAmber
-                            } else {
-                                ButtonStyle::Secondary
-                            }
-                        }
                         _ => ButtonStyle::Secondary,
                     };
                     let outer_bg = if id == ID_PRIV_BTN
                         || id == ID_HELP_BTN
-                        || id == ID_UPDATE_CHECK
-                        || id == ID_THEME_TOGGLE
+                        || id == ID_SETTINGS_BTN
                         || id == ID_ROOT_HISTORY
                         || id == ID_ROOT_BROWSE
                         || id == ID_ROOT_OPEN
@@ -947,8 +991,6 @@ unsafe extern "system" fn main_wnd_proc(
                         || id == ID_LOG_SAVE
                     {
                         state.theme.bg_main
-                    } else if id == ID_BK_SEARCH_CLR || id == ID_RS_SEARCH_CLR {
-                        state.theme.bg_input
                     } else {
                         state.theme.bg_surface
                     };
@@ -964,62 +1006,64 @@ unsafe extern "system" fn main_wnd_proc(
                 1
             }
             WM_APP_WORKER => {
-                state.drain_worker_events();
+                AppState::drain_worker_events(ptr);
+                0
+            }
+            WM_TIMER => {
+                if wparam == TIMER_BK_SEARCH {
+                    KillTimer(hwnd, TIMER_BK_SEARCH);
+                    (&mut *ptr).rebuild_backup_tree();
+                } else if wparam == TIMER_RS_SEARCH {
+                    KillTimer(hwnd, TIMER_RS_SEARCH);
+                    (&mut *ptr).rebuild_restore_tree();
+                }
                 0
             }
             WM_COMMAND => {
                 let (id, code) = ((wparam & 0xFFFF) as i32, ((wparam >> 16) & 0xFFFF) as u32);
                 match id {
                     ID_CANCEL => {
-                        if let Some(tok) = &state.active_cancel {
+                        let st = &*ptr;
+                        if let Some(tok) = &st.active_cancel {
                             tok.cancel();
-                            set_enabled(state.ctrl.btn_cancel, false);
-                            set_window_text(
-                                state.ctrl.lbl_status,
-                                tr(state.lang, K::StatusCancelling),
-                            );
+                            set_enabled(st.ctrl.btn_cancel, false);
+                            set_window_text(st.ctrl.lbl_status, tr(st.lang, K::StatusCancelling));
                         }
                     }
-                    ID_PRIV_BTN => state.prompt_relaunch_admin(),
-                    ID_LOG_TOGGLE => state.toggle_log_drawer(),
-                    ID_HELP_BTN => state.show_help_about(),
-                    ID_UPDATE_CHECK => state.check_for_updates(),
-                    ID_THEME_TOGGLE => {
-                        state.theme = Theme::new(!state.theme.dark);
-                        state.apply_theme();
-                    }
-                    ID_LANG_COMBO if code == CBN_SELCHANGE => {
-                        let idx = SendMessageW(state.ctrl.combo_lang, CB_GETCURSEL, 0, 0);
-                        if idx >= 0 {
-                            let new_lang = Lang::from_index(idx as usize);
-                            if new_lang != state.lang {
-                                state.switch_language(new_lang);
-                            }
-                        }
-                    }
+                    ID_PRIV_BTN => AppState::prompt_relaunch_admin(ptr),
+                    ID_LOG_TOGGLE => (&mut *ptr).toggle_log_drawer(),
+                    ID_HELP_BTN => AppState::show_help_about(ptr),
+                    ID_SETTINGS_BTN => AppState::show_settings_menu(ptr),
                     ID_ROOT_EDIT if code == EN_KILLFOCUS => {
-                        if !state.busy && state.active_tab >= 1 {
+                        let st = &*ptr;
+                        if !st.busy && st.active_tab >= 1 {
                             let current = normalize_backup_target_root(clean_root_input(
-                                &get_window_text(state.ctrl.edit_root),
+                                &get_window_text(st.ctrl.edit_root),
                             ));
-                            if current.to_string_lossy() != state.restore.last_root {
-                                state.refresh_snapshots();
+                            if current.to_string_lossy() != st.restore.last_root {
+                                (&mut *ptr).refresh_snapshots();
                             }
                         }
                     }
-                    ID_ROOT_HISTORY => state.show_recent_roots_menu(),
+                    ID_ROOT_HISTORY => AppState::show_recent_roots_menu(ptr),
                     ID_ROOT_BROWSE => {
+                        let (lang, edit_root) = {
+                            let st = &*ptr;
+                            (st.lang, st.ctrl.edit_root)
+                        };
                         if let Some(dir) =
-                            browse_folder(hwnd as isize, tr(state.lang, K::SelectBackupRootTitle))
+                            browse_folder(hwnd as isize, tr(lang, K::SelectBackupRootTitle))
                         {
                             let s = dir.to_string_lossy().to_string();
-                            set_window_text(state.ctrl.edit_root, &s);
-                            state.record_recent_root(&s);
-                            state.refresh_snapshots();
+                            set_window_text(edit_root, &s);
+                            let st = &mut *ptr;
+                            st.record_recent_root(&s);
+                            st.refresh_snapshots();
                         }
                     }
                     ID_ROOT_OPEN => {
-                        let root = clean_root_input(&get_window_text(state.ctrl.edit_root));
+                        let edit_root = (*ptr).ctrl.edit_root;
+                        let root = clean_root_input(&get_window_text(edit_root));
                         if !root.as_os_str().is_empty() {
                             if !root.exists() {
                                 let _ = fs::create_dir_all(&root);
@@ -1028,142 +1072,83 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                     }
                     ID_BK_SEARCH if code == EN_CHANGE => {
-                        state.update_search_clear_buttons();
-                        state.rebuild_backup_tree();
+                        let page_bk = (*ptr).ctrl.page_bk;
+                        InvalidateRect(page_bk, std::ptr::null(), 0);
+                        KillTimer(hwnd, TIMER_BK_SEARCH);
+                        SetTimer(hwnd, TIMER_BK_SEARCH, 120, None);
                     }
-                    ID_BK_SEARCH_CLR => {
-                        set_window_text(state.ctrl.edit_bk_search, "");
-                        state.update_search_clear_buttons();
-                        state.rebuild_backup_tree();
-                        SetFocus(state.ctrl.edit_bk_search);
-                    }
-                    ID_BK_FLT_ALL => set_backup_filter(state, BackupFilter::All),
-                    ID_BK_FLT_FOUND => set_backup_filter(state, BackupFilter::Found),
-                    ID_BK_FLT_SELECTED => set_backup_filter(state, BackupFilter::Selected),
-                    ID_BK_FLT_BROWSERS => set_backup_filter(state, BackupFilter::Browsers),
-                    ID_BK_FLT_DEV => set_backup_filter(state, BackupFilter::Dev),
-                    ID_BK_FLT_SYSTEM => set_backup_filter(state, BackupFilter::System),
-                    ID_BK_FLT_EXTRA => set_backup_filter(state, BackupFilter::Extra),
-                    ID_BK_HIDE_MISSING => {
-                        state.backup.hide_missing = !state.backup.hide_missing;
-                        InvalidateRect(state.ctrl.btn_bk_hide_missing, std::ptr::null(), 0);
-                        state.rebuild_backup_tree();
-                    }
-                    ID_BK_REC => state.set_all_backup_checks(2),
-                    ID_BK_ALL => state.set_all_backup_checks(1),
-                    ID_BK_NONE => state.set_all_backup_checks(0),
-                    ID_BK_RESCAN => state.trigger_backup_scan(),
-                    ID_BK_EXPAND => state.toggle_all_backup_expand(),
-                    ID_BK_APPDATA => state.open_appdata_picker(),
-                    ID_BK_CUSTOM => state.open_custom_paths_picker(),
-                    ID_BK_PROFILES => state.show_profiles_menu(),
-                    ID_BK_DRY_RUN => state.run_dry_run_preview(),
-                    ID_BK_RUN => state.start_backup(None),
+                    ID_BK_FLT_MENU => AppState::show_backup_filter_menu(ptr),
+                    ID_BK_PROFILES => AppState::show_profiles_menu(ptr),
+                    ID_BK_ADD_MENU => AppState::show_backup_add_menu(ptr),
+                    ID_BK_MORE_MENU => AppState::show_backup_more_menu(ptr),
+                    ID_BK_MODE_MENU => AppState::show_backup_mode_menu(ptr),
+                    ID_BK_PW_BTN => AppState::toggle_or_set_backup_password(ptr),
+                    ID_BK_DRY_RUN => AppState::run_dry_run_preview(ptr),
+                    ID_BK_RUN => AppState::start_backup(ptr, None),
                     ID_RS_COMBO if code == CBN_SELCHANGE => {
-                        let idx = SendMessageW(state.ctrl.combo_rs_snap, CB_GETCURSEL, 0, 0);
+                        let st = &mut *ptr;
+                        let idx = SendMessageW(st.ctrl.combo_rs_snap, CB_GETCURSEL, 0, 0);
                         if idx >= 0 {
-                            state.restore.active = idx as usize;
-                            state.load_active_snapshot_rows();
+                            st.restore.active = idx as usize;
+                            st.load_active_snapshot_rows();
                         }
                     }
                     ID_RS_SEARCH if code == EN_CHANGE => {
-                        state.update_search_clear_buttons();
-                        state.rebuild_restore_tree();
+                        let page_rs = (*ptr).ctrl.page_rs;
+                        InvalidateRect(page_rs, std::ptr::null(), 0);
+                        KillTimer(hwnd, TIMER_RS_SEARCH);
+                        SetTimer(hwnd, TIMER_RS_SEARCH, 120, None);
                     }
-                    ID_RS_SEARCH_CLR => {
-                        set_window_text(state.ctrl.edit_rs_search, "");
-                        state.update_search_clear_buttons();
-                        state.rebuild_restore_tree();
-                        SetFocus(state.ctrl.edit_rs_search);
+                    ID_RS_REFRESH => (&mut *ptr).refresh_snapshots(),
+                    ID_RS_SNAP_MENU => AppState::show_restore_snapshot_menu(ptr),
+                    ID_RS_SELECT_MENU => AppState::show_restore_select_menu(ptr),
+                    ID_RS_WINGET => AppState::open_packages_picker(ptr),
+                    ID_RS_RUN => AppState::start_restore(ptr, None),
+                    ID_ADV_FREQ if code == CBN_SELCHANGE => {
+                        let st = &mut *ptr;
+                        st.update_schedule_time_visibility();
+                        st.layout();
                     }
-                    ID_RS_REFRESH => state.refresh_snapshots(),
-                    ID_RS_OPEN_SNAP => {
-                        if let Some(snap) = state.restore.snapshots.get(state.restore.active) {
-                            if snap.snapshot_dir.exists() {
-                                open_in_explorer(&snap.snapshot_dir);
-                            }
+                    ID_ADV_DAY if code == CBN_SELCHANGE => {
+                        let st = &mut *ptr;
+                        let idx = SendMessageW(st.ctrl.combo_adv_day, CB_GETCURSEL, 0, 0);
+                        if idx >= 0 {
+                            st.adv.weekly_day = (idx as u8).min(6);
                         }
                     }
-                    ID_RS_ENC_DEC => {
-                        if let Some(snap) = state.restore.snapshots.get(state.restore.active) {
-                            let enc = !snap.encrypted;
-                            state.encrypt_or_unlock_selected_snapshot(enc);
-                        }
-                    }
-                    ID_RS_PRE_BACKUP => {
-                        let pre_dir = crate::win::appdata_local()
-                            .join("RustRestore")
-                            .join("PreRestoreBackup");
-                        let _ = fs::create_dir_all(&pre_dir);
-                        open_in_explorer(&pre_dir);
-                    }
-                    ID_RS_RESTORABLE => state.set_all_restore_checks(2),
-                    ID_RS_ALL => state.set_all_restore_checks(1),
-                    ID_RS_NONE => state.set_all_restore_checks(0),
-                    ID_RS_EXPAND => state.toggle_all_restore_expand(),
-                    ID_RS_VERIFY => state.verify_selected_snapshot(),
-                    ID_RS_COMPARE => state.compare_snapshots(),
-                    ID_RS_WINGET => state.open_packages_picker(),
-                    ID_RS_RUN => state.start_restore(None),
-                    ID_ADV_MODE if code == CBN_SELCHANGE => {
-                        let idx = SendMessageW(state.ctrl.combo_adv_mode, CB_GETCURSEL, 0, 0);
-                        state.adv.incremental = idx == 1;
-                        state.update_backup_summary();
+                    ID_ADV_AUTO_MODE if code == CBN_SELCHANGE => {
+                        let st = &mut *ptr;
+                        let idx = SendMessageW(st.ctrl.combo_adv_amode, CB_GETCURSEL, 0, 0);
+                        st.adv.incremental = idx == 0;
+                        st.update_backup_summary();
+                        st.layout();
                     }
                     ID_ADV_MIRROR_CHK => {
-                        state.adv.mirror = !state.adv.mirror;
-                        InvalidateRect(state.ctrl.chk_adv_mirror, std::ptr::null(), 1);
+                        let st = &mut *ptr;
+                        st.adv.mirror = !st.adv.mirror;
+                        InvalidateRect(st.ctrl.chk_adv_mirror, std::ptr::null(), 1);
                     }
                     ID_ADV_ENC_CHK => {
-                        let chk = !state.adv.encrypt_enabled;
-                        state.adv.encrypt_enabled = chk;
+                        let st = &mut *ptr;
+                        let chk = !st.adv.encrypt_enabled;
+                        st.adv.encrypt_enabled = chk;
                         if !chk {
-                            state.wipe_secrets();
+                            st.adv.dpapi_saved = false;
+                            st.wipe_secrets();
                         }
-                        InvalidateRect(state.ctrl.chk_adv_enc, std::ptr::null(), 1);
-                        state.update_advanced_buttons();
-                        state.update_backup_summary();
+                        InvalidateRect(st.ctrl.chk_adv_enc, std::ptr::null(), 1);
+                        st.update_advanced_buttons();
+                        st.update_backup_summary();
+                        st.layout();
                     }
-                    ID_ADV_SET_PW => {
-                        let lang = state.lang;
-                        if let Some(pw) = prompt_password_dialog(
-                            state.chrome(),
-                            tr(lang, K::TitleSetPw),
-                            tr(lang, K::PromptSetPw),
-                            true,
-                        ) {
-                            state.adv.password = Some(pw);
-                            state.update_advanced_buttons();
-                        }
-                    }
-                    ID_ADV_ENC_SNAP => state.encrypt_or_unlock_selected_snapshot(true),
-                    ID_ADV_DEC_SNAP => state.encrypt_or_unlock_selected_snapshot(false),
-                    ID_ADV_DEL_SNAP => state.delete_selected_snapshot(),
-                    ID_ADV_SCHED_SAVE => state.save_and_enable_schedule(),
-                    ID_ADV_SCHED_RUN => state.run_auto_backup_now(),
-                    ID_ADV_SCHED_DEL => state.disable_schedule(),
-                    ID_ADV_SYNC_SEL => state.sync_auto_backup_from_tab(),
-                    ID_ADV_TOOLS_REF => state.refresh_tools_status(),
-                    ID_ADV_OPEN_LOG => {
-                        let raw = clean_root_input(&get_window_text(state.ctrl.edit_root));
-                        let root = normalize_backup_target_root(raw);
-                        let log_p = root.join(AUTO_LOG_FILENAME);
-                        if log_p.exists() {
-                            open_in_explorer(&log_p);
-                        } else if root.exists() {
-                            open_in_explorer(&root);
-                        } else {
-                            show_msg(
-                                state.chrome(),
-                                tr(state.lang, K::TitleAutoLog),
-                                tr(state.lang, K::MsgAutoLogMissing),
-                                MB_ICONINFORMATION,
-                            );
-                        }
-                    }
-                    ID_LOG_COPY => state.copy_log_to_clipboard(),
-                    ID_LOG_CLEAR => state.clear_log(),
-                    ID_LOG_SAVE => state.save_log_to_file(),
+                    ID_ADV_SCHED_SAVE => AppState::save_and_enable_schedule(ptr),
+                    ID_ADV_SCHED_RUN => AppState::run_auto_backup_now(ptr),
+                    ID_ADV_SCHED_DEL => AppState::disable_schedule(ptr),
+                    ID_ADV_SYNC_SEL => AppState::sync_auto_backup_from_tab(ptr),
+                    ID_ADV_OPEN_LOG => AppState::open_auto_backup_log(ptr),
+                    ID_LOG_COPY => (&mut *ptr).copy_log_to_clipboard(),
+                    ID_LOG_CLEAR => (&mut *ptr).clear_log(),
+                    ID_LOG_SAVE => AppState::save_log_to_file(ptr),
                     _ => {}
                 }
                 0
@@ -1171,6 +1156,7 @@ unsafe extern "system" fn main_wnd_proc(
             WM_NOTIFY => {
                 let hdr = &*(lparam as *const NMHDR);
                 if hdr.idFrom == ID_BK_LIST as usize && hdr.code == NM_CUSTOMDRAW {
+                    let state = &*ptr;
                     return handle_listview_customdraw(
                         state.ctrl.lv_backup,
                         lparam,
@@ -1190,6 +1176,7 @@ unsafe extern "system" fn main_wnd_proc(
                     );
                 }
                 if hdr.idFrom == ID_RS_LIST as usize && hdr.code == NM_CUSTOMDRAW {
+                    let state = &*ptr;
                     return handle_listview_customdraw(
                         state.ctrl.lv_restore,
                         lparam,
@@ -1208,25 +1195,25 @@ unsafe extern "system" fn main_wnd_proc(
                         },
                     );
                 }
+                let suppress = (*ptr).suppress_lv_events;
                 if hdr.idFrom == ID_TAB_MODE as usize && hdr.code == TCN_SELCHANGE {
-                    let next_tab = SendMessageW(state.ctrl.tab, TCM_GETCURSEL, 0, 0) as i32;
-                    switch_to_tab(state, next_tab);
-                } else if hdr.idFrom == ID_BK_LIST as usize && !state.suppress_lv_events {
+                    let next_tab = SendMessageW((*ptr).ctrl.tab, TCM_GETCURSEL, 0, 0) as i32;
+                    switch_to_tab(ptr, next_tab);
+                } else if hdr.idFrom == ID_BK_LIST as usize && !suppress {
                     if hdr.code == NM_CLICK {
                         let nmia = &*(lparam as *const NMITEMACTIVATE);
-                        if is_chevron_click(
-                            state.ctrl.lv_backup,
-                            nmia.iItem,
-                            nmia.iSubItem,
-                            nmia.ptAction,
-                            state.dpi,
-                        ) {
-                            state.toggle_backup_expand(nmia.iItem as usize);
+                        let (lv, dpi) = {
+                            let st = &*ptr;
+                            (st.ctrl.lv_backup, st.dpi)
+                        };
+                        if is_chevron_click(lv, nmia.iItem, nmia.iSubItem, nmia.ptAction, dpi) {
+                            (&mut *ptr).toggle_backup_expand(nmia.iItem as usize);
                         }
                     } else if hdr.code == NM_DBLCLK {
                         let nmlv = &*(lparam as *const NMLISTVIEW);
                         if nmlv.iItem >= 0 {
                             let lv_row = nmlv.iItem as usize;
+                            let state = &mut *ptr;
                             if !state.toggle_backup_expand(lv_row) {
                                 let next = !lv_is_checked(state.ctrl.lv_backup, lv_row);
                                 lv_set_checked(state.ctrl.lv_backup, lv_row, next);
@@ -1234,6 +1221,7 @@ unsafe extern "system" fn main_wnd_proc(
                             }
                         }
                     } else if hdr.code == LVN_KEYDOWN {
+                        let state = &mut *ptr;
                         let kd = &*(lparam as *const NMLVKEYDOWN);
                         if let Some(lv_row) = win32::lv_selected_row(state.ctrl.lv_backup) {
                             if let Some(row) = state.backup.rows.get(lv_row).cloned() {
@@ -1307,28 +1295,36 @@ unsafe extern "system" fn main_wnd_proc(
                     } else if hdr.code == NM_RCLICK {
                         let mut pt: POINT = std::mem::zeroed();
                         GetCursorPos(&mut pt);
-                        if let Some(lv_row) = win32::lv_hit_row(state.ctrl.lv_backup, pt) {
-                            state.show_backup_context_menu(lv_row, pt);
+                        let lv = (*ptr).ctrl.lv_backup;
+                        if let Some(lv_row) = win32::lv_hit_row(lv, pt) {
+                            AppState::show_backup_context_menu(ptr, lv_row, pt);
                         }
-                    } else if let Some((lv_row, chk)) = parse_lv_check_toggle(hdr.code, lparam) {
+                    } else if let Some((lv_row, chk, was_partial)) =
+                        parse_lv_check_toggle(hdr.code, lparam)
+                    {
+                        let state = &mut *ptr;
+                        if was_partial {
+                            state.suppress_lv_events = true;
+                            lv_set_checked(state.ctrl.lv_backup, lv_row, false);
+                            state.suppress_lv_events = false;
+                        }
                         state.on_backup_row_checked(lv_row, chk);
                     }
-                } else if hdr.idFrom == ID_RS_LIST as usize && !state.suppress_lv_events {
+                } else if hdr.idFrom == ID_RS_LIST as usize && !suppress {
                     if hdr.code == NM_CLICK {
                         let nmia = &*(lparam as *const NMITEMACTIVATE);
-                        if is_chevron_click(
-                            state.ctrl.lv_restore,
-                            nmia.iItem,
-                            nmia.iSubItem,
-                            nmia.ptAction,
-                            state.dpi,
-                        ) {
-                            state.toggle_restore_expand(nmia.iItem as usize);
+                        let (lv, dpi) = {
+                            let st = &*ptr;
+                            (st.ctrl.lv_restore, st.dpi)
+                        };
+                        if is_chevron_click(lv, nmia.iItem, nmia.iSubItem, nmia.ptAction, dpi) {
+                            (&mut *ptr).toggle_restore_expand(nmia.iItem as usize);
                         }
                     } else if hdr.code == NM_DBLCLK {
                         let nmlv = &*(lparam as *const NMLISTVIEW);
                         if nmlv.iItem >= 0 {
                             let lv_row = nmlv.iItem as usize;
+                            let state = &mut *ptr;
                             if !state.toggle_restore_expand(lv_row) {
                                 let next = !lv_is_checked(state.ctrl.lv_restore, lv_row);
                                 lv_set_checked(state.ctrl.lv_restore, lv_row, next);
@@ -1336,6 +1332,7 @@ unsafe extern "system" fn main_wnd_proc(
                             }
                         }
                     } else if hdr.code == LVN_KEYDOWN {
+                        let state = &mut *ptr;
                         let kd = &*(lparam as *const NMLVKEYDOWN);
                         if let Some(lv_row) = win32::lv_selected_row(state.ctrl.lv_restore) {
                             if let Some(row) = state.restore.rows.get(lv_row).cloned() {
@@ -1391,31 +1388,49 @@ unsafe extern "system" fn main_wnd_proc(
                     } else if hdr.code == NM_RCLICK {
                         let mut pt: POINT = std::mem::zeroed();
                         GetCursorPos(&mut pt);
-                        if let Some(lv_row) = win32::lv_hit_row(state.ctrl.lv_restore, pt) {
-                            state.show_restore_context_menu(lv_row, pt);
+                        let lv = (*ptr).ctrl.lv_restore;
+                        if let Some(lv_row) = win32::lv_hit_row(lv, pt) {
+                            AppState::show_restore_context_menu(ptr, lv_row, pt);
                         }
-                    } else if let Some((lv_row, chk)) = parse_lv_check_toggle(hdr.code, lparam) {
+                    } else if let Some((lv_row, chk, was_partial)) =
+                        parse_lv_check_toggle(hdr.code, lparam)
+                    {
+                        let state = &mut *ptr;
+                        if was_partial {
+                            state.suppress_lv_events = true;
+                            lv_set_checked(state.ctrl.lv_restore, lv_row, false);
+                            state.suppress_lv_events = false;
+                        }
                         state.on_restore_row_checked(lv_row, chk);
                     }
                 }
                 0
             }
             WM_CLOSE => {
-                if state.busy {
+                let (busy, chrome, lang) = {
+                    let st = &*ptr;
+                    (st.busy, st.chrome(), st.lang)
+                };
+                if busy {
                     show_msg(
-                        state.chrome(),
-                        tr(state.lang, K::MainWindowTitle),
-                        tr(state.lang, K::OpRunningMsg),
+                        chrome,
+                        tr(lang, K::MainWindowTitle),
+                        tr(lang, K::OpRunningMsg),
                         MB_ICONWARNING,
                     );
                     return 0;
                 }
-                state.persist_ui_prefs();
-                state.wipe_secrets();
+                {
+                    let st = &mut *ptr;
+                    st.persist_ui_prefs();
+                    st.wipe_secrets();
+                }
                 DestroyWindow(hwnd);
                 0
             }
             WM_DESTROY => {
+                KillTimer(hwnd, TIMER_BK_SEARCH);
+                KillTimer(hwnd, TIMER_RS_SEARCH);
                 PostQuitMessage(0);
                 0
             }
@@ -1873,5 +1888,41 @@ mod tests {
 
             DestroyWindow(root);
         }
+    }
+
+    #[test]
+    fn ui_v32_filters_controls_and_weekdays_are_consistent() {
+        let all_filters = [
+            BackupFilter::All,
+            BackupFilter::Found,
+            BackupFilter::Selected,
+            BackupFilter::Browsers,
+            BackupFilter::Dev,
+            BackupFilter::System,
+            BackupFilter::Extra,
+        ];
+        for lang in crate::i18n::Lang::ALL {
+            let labels: HashSet<&str> = all_filters
+                .iter()
+                .map(|f| tr(lang, f.label_key()))
+                .collect();
+            assert_eq!(labels.len(), all_filters.len());
+            assert!(labels.iter().all(|s| !s.trim().is_empty()));
+            let days: HashSet<&str> = (0..7u8)
+                .map(|d| crate::i18n::weekday_label(lang, d))
+                .collect();
+            assert_eq!(days.len(), 7);
+            assert_eq!(
+                crate::i18n::weekday_label(lang, 7),
+                crate::i18n::weekday_label(lang, 0)
+            );
+        }
+
+        // SAFETY: Zeroed HWNDs only check list sizes and non-overlapping ownership without calling Win32 APIs.
+        let ctrl: Controls = unsafe { std::mem::zeroed() };
+        assert!(!ctrl.interactive_controls().is_empty());
+        assert!(!ctrl.push_buttons().is_empty());
+        assert!(!ctrl.hoverable_buttons().is_empty());
+        assert!(!ctrl.all_text_controls().is_empty());
     }
 }

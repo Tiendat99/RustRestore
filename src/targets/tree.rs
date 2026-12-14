@@ -597,6 +597,9 @@ pub fn collect_tree_selection(nodes: &[TreeNode]) -> Option<HashSet<String>> {
             collect_unchecked_rel_exclusions(node, &mut out);
         }
     }
+    if nodes.iter().any(|n| n.key.starts_with("part::")) {
+        out.insert("__chromium_parts_active".to_string());
+    }
     Some(out)
 }
 
@@ -632,6 +635,9 @@ pub fn has_restore_subitems(entry: &ManifestEntry, snap_item_dir: &Path, encrypt
     if encrypted || !entry.restorable || !snap_item_dir.is_dir() {
         return false;
     }
+    if matches!(entry.id.as_str(), "apps_list" | "env_vars" | "hosts") {
+        return false;
+    }
     let target = if entry.id == "wifi" && snap_item_dir.join("profiles").is_dir() {
         snap_item_dir.join("profiles")
     } else if entry.id == "fonts" && snap_item_dir.join("Files").is_dir() {
@@ -655,7 +661,7 @@ pub fn probe_restore_children_lang(
     snap_item_dir: &Path,
     lang: Lang,
 ) -> Vec<TreeNode> {
-    if !snap_item_dir.exists() {
+    if !snap_item_dir.exists() || matches!(entry.id.as_str(), "apps_list" | "env_vars" | "hosts") {
         return Vec::new();
     }
     if entry.id == "wifi" {
@@ -680,7 +686,7 @@ pub fn probe_restore_children_lang(
 pub fn probe_encrypted_manifest_preview_lang(
     entry: &ManifestEntry,
     snap_username: &str,
-    _lang: Lang,
+    lang: Lang,
 ) -> Vec<TreeNode> {
     let dest_hint = entry
         .original_path
@@ -693,13 +699,23 @@ pub fn probe_encrypted_manifest_preview_lang(
         .or_else(|| entry.target_name.clone())
         .unwrap_or_else(|| entry.category.clone());
     let mut out = vec![
-        TreeNode::leaf("preview::subdir", "Snapshot Archive Path", &entry.subdir, 1),
-        TreeNode::leaf("preview::target", "Target Scope", dest_hint, 1),
+        TreeNode::leaf(
+            "preview::subdir",
+            tr(lang, K::PreviewArchiveFolder),
+            &entry.subdir,
+            1,
+        ),
+        TreeNode::leaf(
+            "preview::target",
+            tr(lang, K::PreviewTargetPath),
+            dest_hint,
+            1,
+        ),
     ];
     if !entry.restore_note.trim().is_empty() {
         out.push(TreeNode::leaf(
             "preview::action",
-            "Restore Action",
+            tr(lang, K::PreviewRestoreAction),
             &entry.restore_note,
             1,
         ));

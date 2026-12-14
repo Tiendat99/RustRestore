@@ -6,32 +6,6 @@ use super::translations::tr;
 // Parameterized Formatters
 // ═══════════════════════════════════════════════════════════════════════════
 
-pub fn fmt_appdata_btn(lang: Lang, count: usize) -> String {
-    match lang {
-        Lang::En => format!("+ AppData ({count})..."),
-        Lang::Vi => format!("+ AppData ({count})..."),
-        Lang::Zh => format!("+ 应用数据 ({count})..."),
-        Lang::Ja => format!("+ AppData ({count})..."),
-        Lang::Ko => format!("+ AppData ({count})..."),
-        Lang::Es => format!("+ AppData ({count})..."),
-        Lang::Fr => format!("+ AppData ({count})..."),
-        Lang::De => format!("+ AppData ({count})..."),
-    }
-}
-
-pub fn fmt_custom_btn(lang: Lang, count: usize) -> String {
-    match lang {
-        Lang::En => format!("+ Custom Paths ({count})..."),
-        Lang::Vi => format!("+ Đường dẫn riêng ({count})..."),
-        Lang::Zh => format!("+ 自定义路径 ({count})..."),
-        Lang::Ja => format!("+ カスタムパス ({count})..."),
-        Lang::Ko => format!("+ 사용자 경로 ({count})..."),
-        Lang::Es => format!("+ Rutas propias ({count})..."),
-        Lang::Fr => format!("+ Chemins perso ({count})..."),
-        Lang::De => format!("+ Eigene Pfade ({count})..."),
-    }
-}
-
 pub fn fmt_reinstall_btn(lang: Lang, selected: usize, total: usize) -> String {
     match lang {
         Lang::En => format!("Reinstall Apps ({selected}/{total})..."),
@@ -296,15 +270,40 @@ pub fn fmt_scope_partial_subitems(lang: Lang, base: &str) -> String {
 
 pub fn fmt_badge_files(lang: Lang, files: usize, truncated: bool, size: &str) -> String {
     let plus = if truncated { "+" } else { "" };
+    let one = files == 1 && !truncated;
     match lang {
-        Lang::En => format!("{files}{plus} files, {plus}{size}"),
+        Lang::En => {
+            if one {
+                format!("1 file, {size}")
+            } else {
+                format!("{files}{plus} files, {plus}{size}")
+            }
+        }
         Lang::Vi => format!("{files}{plus} tệp, {plus}{size}"),
         Lang::Zh => format!("{files}{plus} 个文件, {plus}{size}"),
         Lang::Ja => format!("{files}{plus} 件, {plus}{size}"),
         Lang::Ko => format!("{files}{plus}개 파일, {plus}{size}"),
-        Lang::Es => format!("{files}{plus} arch., {plus}{size}"),
-        Lang::Fr => format!("{files}{plus} fich., {plus}{size}"),
-        Lang::De => format!("{files}{plus} Dat., {plus}{size}"),
+        Lang::Es => {
+            if one {
+                format!("1 archivo, {size}")
+            } else {
+                format!("{files}{plus} arch., {plus}{size}")
+            }
+        }
+        Lang::Fr => {
+            if one {
+                format!("1 fichier, {size}")
+            } else {
+                format!("{files}{plus} fich., {plus}{size}")
+            }
+        }
+        Lang::De => {
+            if one {
+                format!("1 Datei, {size}")
+            } else {
+                format!("{files}{plus} Dat., {plus}{size}")
+            }
+        }
     }
 }
 
@@ -505,14 +504,14 @@ pub fn fmt_log_starting_restore(lang: Lang, count: usize, dir: &str) -> String {
 
 pub fn fmt_edit_target_prompt(lang: Lang, label: &str) -> String {
     match lang {
-        Lang::En => format!("Target path on C: for '{label}':"),
-        Lang::Vi => format!("Đường dẫn đích trên C: cho '{label}':"),
-        Lang::Zh => format!("“{label}”在 C 盘的目标路径:"),
-        Lang::Ja => format!("'{label}' の C: 上の復元先パス:"),
-        Lang::Ko => format!("'{label}'의 C: 대상 경로:"),
-        Lang::Es => format!("Ruta de destino en C: para '{label}':"),
-        Lang::Fr => format!("Chemin cible sur C: pour « {label} » :"),
-        Lang::De => format!("Zielpfad auf C: für '{label}':"),
+        Lang::En => format!("Restore target path for '{label}':"),
+        Lang::Vi => format!("Đường dẫn khôi phục cho '{label}':"),
+        Lang::Zh => format!("“{label}”的恢复目标路径:"),
+        Lang::Ja => format!("'{label}' の復元先パス:"),
+        Lang::Ko => format!("'{label}'의 복원 대상 경로:"),
+        Lang::Es => format!("Ruta de destino para '{label}':"),
+        Lang::Fr => format!("Chemin cible pour « {label} » :"),
+        Lang::De => format!("Zielpfad für '{label}':"),
     }
 }
 
@@ -532,28 +531,28 @@ pub fn fmt_log_updated_target(lang: Lang, path: &str) -> String {
 pub fn fmt_confirm_delete_item(lang: Lang, item_name: &str) -> String {
     match lang {
         Lang::En => format!(
-            "Permanently delete '{item_name}' from this snapshot?\n\nThis removes its backed-up files on disk and updates backup_manifest.json."
+            "Permanently delete '{item_name}' from this snapshot?\n\nThis removes its backed-up files on disk and updates the backup index."
         ),
         Lang::Vi => format!(
-            "Xóa vĩnh viễn '{item_name}' khỏi bản sao lưu này?\n\nThao tác sẽ xóa các tệp đã sao lưu trên ổ đĩa và cập nhật backup_manifest.json."
+            "Xóa vĩnh viễn '{item_name}' khỏi bản sao lưu này?\n\nThao tác sẽ xóa các tệp đã sao lưu trên ổ đĩa và cập nhật mục lục sao lưu."
         ),
         Lang::Zh => format!(
-            "确定从此快照永久删除“{item_name}”吗？\n\n这会删除磁盘上的备份文件并更新 backup_manifest.json。"
+            "确定从此快照永久删除“{item_name}”吗？\n\n这会删除磁盘上的备份文件并更新备份索引。"
         ),
         Lang::Ja => format!(
-            "このスナップショットから '{item_name}' を完全に削除しますか?\n\nディスク上のファイルが削除され、backup_manifest.json が更新されます。"
+            "このスナップショットから '{item_name}' を完全に削除しますか?\n\nディスク上のファイルが削除され、バックアップ索引が更新されます。"
         ),
         Lang::Ko => format!(
-            "이 스냅샷에서 '{item_name}'을(를) 영구 삭제할까요?\n\n디스크의 백업 파일이 삭제되고 backup_manifest.json이 업데이트됩니다."
+            "이 스냅샷에서 '{item_name}'을(를) 영구 삭제할까요?\n\n디스크의 백업 파일이 삭제되고 백업 색인이 업데이트됩니다."
         ),
         Lang::Es => format!(
-            "¿Eliminar permanentemente '{item_name}' de esta copia?\n\nSe borrarán sus archivos del disco y se actualizará backup_manifest.json."
+            "¿Eliminar permanentemente '{item_name}' de esta copia?\n\nSe borrarán sus archivos del disco y se actualizará el índice."
         ),
         Lang::Fr => format!(
-            "Supprimer définitivement « {item_name} » de cet instantané ?\n\nCela supprime les fichiers du disque et met à jour backup_manifest.json."
+            "Supprimer définitivement « {item_name} » de cet instantané ?\n\nCela supprime les fichiers du disque et met à jour l'index."
         ),
         Lang::De => format!(
-            "'{item_name}' dauerhaft aus diesem Schnappschuss löschen?\n\nDateien auf der Festplatte werden entfernt und backup_manifest.json aktualisiert."
+            "'{item_name}' dauerhaft aus diesem Schnappschuss löschen?\n\nDateien auf der Festplatte werden entfernt und der Sicherungsindex aktualisiert."
         ),
     }
 }
@@ -1034,35 +1033,35 @@ pub fn fmt_restore_warning_text(
 ) -> String {
     let mut warn = match lang {
         Lang::En => format!(
-            "Apply {count} selected item(s) from '{snap_name}' back onto drive C:?\n\n\
+            "Apply {count} selected item(s) from '{snap_name}' back to this PC?\n\n\
              WARNING: Existing files/settings at target locations will be overwritten."
         ),
         Lang::Vi => format!(
-            "Áp dụng {count} mục đã chọn từ '{snap_name}' về ổ C:?\n\n\
+            "Áp dụng {count} mục đã chọn từ '{snap_name}' về máy tính này?\n\n\
              CẢNH BÁO: Các tệp và cài đặt hiện có tại đích sẽ bị ghi đè."
         ),
         Lang::Zh => format!(
-            "将“{snap_name}”中选中的 {count} 项恢复到 C 盘吗？\n\n\
+            "将“{snap_name}”中选中的 {count} 项恢复到此电脑吗？\n\n\
              警告: 目标位置的现有文件和设置将被覆盖。"
         ),
         Lang::Ja => format!(
-            "'{snap_name}' から選択した {count} 項目を C: に適用しますか?\n\n\
+            "'{snap_name}' から選択した {count} 項目をこの PC に適用しますか?\n\n\
              警告: 復元先の既存ファイル・設定は上書きされます。"
         ),
         Lang::Ko => format!(
-            "'{snap_name}'에서 선택한 {count}개 항목을 C: 드라이브에 복원할까요?\n\n\
+            "'{snap_name}'에서 선택한 {count}개 항목을 이 PC에 복원할까요?\n\n\
              경고: 대상 위치의 기존 파일 및 설정을 덮어씁니다."
         ),
         Lang::Es => format!(
-            "¿Aplicar {count} elemento(s) de '{snap_name}' en la unidad C:?\n\n\
+            "¿Aplicar {count} elemento(s) de '{snap_name}' en este equipo?\n\n\
              ADVERTENCIA: Se sobrescribirán los archivos y ajustes existentes."
         ),
         Lang::Fr => format!(
-            "Appliquer {count} élément(s) de « {snap_name} » sur le lecteur C: ?\n\n\
+            "Appliquer {count} élément(s) de « {snap_name} » sur ce PC ?\n\n\
              ATTENTION : Les fichiers et réglages existants seront écrasés."
         ),
         Lang::De => format!(
-            "{count} ausgewählte(s) Element(e) aus '{snap_name}' auf Laufwerk C: anwenden?\n\n\
+            "{count} ausgewählte(s) Element(e) aus '{snap_name}' auf diesem PC anwenden?\n\n\
              WARNUNG: Vorhandene Dateien und Einstellungen werden überschrieben."
         ),
     };
@@ -1103,25 +1102,49 @@ pub fn fmt_copy_summary(
 ) -> (bool, String) {
     let summary = if unchanged > 0 {
         match lang {
-            Lang::En => format!("{prefix} ({files} files, {size}; {unchanged} unchanged)"),
+            Lang::En => {
+                let u = if files == 1 { "file" } else { "files" };
+                format!("{prefix} ({files} {u}, {size}; {unchanged} unchanged)")
+            }
             Lang::Vi => format!("{prefix} ({files} tệp, {size}; {unchanged} không đổi)"),
             Lang::Zh => format!("{prefix} ({files} 个文件, {size}; {unchanged} 个未更改)"),
             Lang::Ja => format!("{prefix} ({files} 件, {size}; {unchanged} 件変更なし)"),
             Lang::Ko => format!("{prefix} ({files}개 파일, {size}; {unchanged}개 변경 없음)"),
-            Lang::Es => format!("{prefix} ({files} arch., {size}; {unchanged} sin cambios)"),
-            Lang::Fr => format!("{prefix} ({files} fich., {size} ; {unchanged} inchangés)"),
-            Lang::De => format!("{prefix} ({files} Dat., {size}; {unchanged} unverändert)"),
+            Lang::Es => {
+                let u = if files == 1 { "archivo" } else { "arch." };
+                format!("{prefix} ({files} {u}, {size}; {unchanged} sin cambios)")
+            }
+            Lang::Fr => {
+                let u = if files == 1 { "fichier" } else { "fich." };
+                format!("{prefix} ({files} {u}, {size} ; {unchanged} inchangés)")
+            }
+            Lang::De => {
+                let u = if files == 1 { "Datei" } else { "Dat." };
+                format!("{prefix} ({files} {u}, {size}; {unchanged} unverändert)")
+            }
         }
     } else {
         match lang {
-            Lang::En => format!("{prefix} ({files} files, {size})"),
+            Lang::En => {
+                let u = if files == 1 { "file" } else { "files" };
+                format!("{prefix} ({files} {u}, {size})")
+            }
             Lang::Vi => format!("{prefix} ({files} tệp, {size})"),
             Lang::Zh => format!("{prefix} ({files} 个文件, {size})"),
             Lang::Ja => format!("{prefix} ({files} 件, {size})"),
             Lang::Ko => format!("{prefix} ({files}개 파일, {size})"),
-            Lang::Es => format!("{prefix} ({files} arch., {size})"),
-            Lang::Fr => format!("{prefix} ({files} fich., {size})"),
-            Lang::De => format!("{prefix} ({files} Dat., {size})"),
+            Lang::Es => {
+                let u = if files == 1 { "archivo" } else { "arch." };
+                format!("{prefix} ({files} {u}, {size})")
+            }
+            Lang::Fr => {
+                let u = if files == 1 { "fichier" } else { "fich." };
+                format!("{prefix} ({files} {u}, {size})")
+            }
+            Lang::De => {
+                let u = if files == 1 { "Datei" } else { "Dat." };
+                format!("{prefix} ({files} {u}, {size})")
+            }
         }
     };
 
@@ -1131,7 +1154,10 @@ pub fn fmt_copy_summary(
         let err_count = errors.len();
         let first = &errors[0];
         let full = match lang {
-            Lang::En => format!("{summary} [{err_count} errors, e.g. {first}]"),
+            Lang::En => format!(
+                "{summary} [{err_count} {}, e.g. {first}]",
+                if err_count == 1 { "error" } else { "errors" }
+            ),
             Lang::Vi => format!("{summary} [{err_count} lỗi, vd. {first}]"),
             Lang::Zh => format!("{summary} [{err_count} 个错误, 例如 {first}]"),
             Lang::Ja => format!("{summary} [{err_count} 件のエラー, 例: {first}]"),
@@ -1792,5 +1818,146 @@ pub fn fmt_verify_snap_ok(lang: Lang, name: &str, files: usize, bytes: &str) -> 
         Lang::Es => format!("'{name}' verificado: {files} archivo(s) ({bytes}) intactos."),
         Lang::Fr => format!("'{name}' vérifié : {files} fichier(s) ({bytes}) intacts."),
         Lang::De => format!("'{name}' geprüft OK: {files} Datei(en) ({bytes}) intakt."),
+    }
+}
+
+pub fn fmt_cmp_snap_line(
+    lang: Lang,
+    tag: char,
+    name: &str,
+    created: &str,
+    size: &str,
+    items: usize,
+    pkgs: usize,
+) -> String {
+    match lang {
+        Lang::En => format!("[{tag}] {name} ({created}, {size}, {items} items, {pkgs} pkgs)"),
+        Lang::Vi => format!("[{tag}] {name} ({created}, {size}, {items} mục, {pkgs} gói)"),
+        Lang::Zh => format!("[{tag}] {name} ({created}, {size}, {items} 项, {pkgs} 个包)"),
+        Lang::Ja => format!("[{tag}] {name} ({created}, {size}, {items} 件, {pkgs} パッケージ)"),
+        Lang::Ko => format!("[{tag}] {name} ({created}, {size}, {items}개 항목, {pkgs}개 패키지)"),
+        Lang::Es => format!("[{tag}] {name} ({created}, {size}, {items} elem., {pkgs} paq.)"),
+        Lang::Fr => format!("[{tag}] {name} ({created}, {size}, {items} élém., {pkgs} paq.)"),
+        Lang::De => format!("[{tag}] {name} ({created}, {size}, {items} Elem., {pkgs} Pak.)"),
+    }
+}
+
+pub fn fmt_cmp_summary_line(
+    lang: Lang,
+    common: usize,
+    delta_sign: &str,
+    delta_abs: &str,
+) -> String {
+    match lang {
+        Lang::En => {
+            format!("Common items: {common}   |   Size delta (A -> B): {delta_sign}{delta_abs}")
+        }
+        Lang::Vi => format!(
+            "Mục chung: {common}   |   Chênh lệch dung lượng (A -> B): {delta_sign}{delta_abs}"
+        ),
+        Lang::Zh => format!("共同项目: {common}   |   大小变化 (A -> B): {delta_sign}{delta_abs}"),
+        Lang::Ja => format!("共通項目: {common}   |   容量差 (A -> B): {delta_sign}{delta_abs}"),
+        Lang::Ko => {
+            format!("공통 항목: {common}   |   크기 차이 (A -> B): {delta_sign}{delta_abs}")
+        }
+        Lang::Es => {
+            format!("En común: {common}   |   Diferencia (A -> B): {delta_sign}{delta_abs}")
+        }
+        Lang::Fr => {
+            format!("Communs : {common}   |   Écart de taille (A -> B) : {delta_sign}{delta_abs}")
+        }
+        Lang::De => {
+            format!("Gemeinsam: {common}   |   Größenänderung (A -> B): {delta_sign}{delta_abs}")
+        }
+    }
+}
+
+pub fn fmt_cmp_added_hdr(lang: Lang, count: usize) -> String {
+    match lang {
+        Lang::En => format!("Added in [B] ({count}):"),
+        Lang::Vi => format!("Có thêm ở [B] ({count}):"),
+        Lang::Zh => format!("在 [B] 中新增 ({count}):"),
+        Lang::Ja => format!("[B] で追加 ({count}):"),
+        Lang::Ko => format!("[B]에 추가됨 ({count}):"),
+        Lang::Es => format!("Añadido en [B] ({count}):"),
+        Lang::Fr => format!("Ajouté dans [B] ({count}) :"),
+        Lang::De => format!("Neu in [B] ({count}):"),
+    }
+}
+
+pub fn fmt_cmp_removed_hdr(lang: Lang, count: usize) -> String {
+    match lang {
+        Lang::En => format!("Removed from [A] ({count}):"),
+        Lang::Vi => format!("Không còn so với [A] ({count}):"),
+        Lang::Zh => format!("从 [A] 中移除 ({count}):"),
+        Lang::Ja => format!("[A] から削除 ({count}):"),
+        Lang::Ko => format!("[A]에서 제거됨 ({count}):"),
+        Lang::Es => format!("Eliminado de [A] ({count}):"),
+        Lang::Fr => format!("Supprimé de [A] ({count}) :"),
+        Lang::De => format!("Aus [A] entfernt ({count}):"),
+    }
+}
+
+pub fn weekday_label(lang: Lang, day: u8) -> &'static str {
+    let idx = (day % 7) as usize;
+    match lang {
+        Lang::En => [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+        ][idx],
+        Lang::Vi => [
+            "Chủ nhật",
+            "Thứ hai",
+            "Thứ ba",
+            "Thứ tư",
+            "Thứ năm",
+            "Thứ sáu",
+            "Thứ bảy",
+        ][idx],
+        Lang::Zh => ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][idx],
+        Lang::Ja => [
+            "日曜日",
+            "月曜日",
+            "火曜日",
+            "水曜日",
+            "木曜日",
+            "金曜日",
+            "土曜日",
+        ][idx],
+        Lang::Ko => [
+            "일요일",
+            "월요일",
+            "화요일",
+            "수요일",
+            "목요일",
+            "금요일",
+            "토요일",
+        ][idx],
+        Lang::Es => [
+            "Domingo",
+            "Lunes",
+            "Martes",
+            "Miércoles",
+            "Jueves",
+            "Viernes",
+            "Sábado",
+        ][idx],
+        Lang::Fr => [
+            "Dimanche", "Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi",
+        ][idx],
+        Lang::De => [
+            "Sonntag",
+            "Montag",
+            "Dienstag",
+            "Mittwoch",
+            "Donnerstag",
+            "Freitag",
+            "Samstag",
+        ][idx],
     }
 }

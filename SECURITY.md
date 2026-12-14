@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `3.1.x` | Yes       |
-| `3.0.x` | Upgrade to `3.1.x` |
-| `< 3.0` | No        |
+| `3.2.x` | Yes       |
+| `3.1.x` | Upgrade to `3.2.x` |
+| `< 3.1` | No        |
 
 ## Reporting a Vulnerability
 
@@ -28,7 +28,7 @@ Understanding how **Rust Restore** interacts with Windows permissions and creden
 - `Rust Restore.exe` embeds `<requestedExecutionLevel level="asInvoker" uiAccess="false"/>` in its Win32 manifest and runs without elevation by default.
 - Standard user privileges are used for user profile directories, AppData, browsers, SSH/Git/editor configs, user environment variables, and `HKCU` registry keys.
 - Administrator elevation (**Run as administrator**) is only required when restoring privileged system targets:
-  - `C:\Windows\System32\drivers\etc\hosts`
+  - `%SystemRoot%\System32\drivers\etc\hosts`
   - `HKLM\Software\Microsoft\Windows\CurrentVersion\Run` (`HKLM_Run.reg`)
   - `%ProgramData%\Windhawk`
   - Manual import of exported scheduled task XMLs (`System\ScheduledTasks`)
@@ -38,7 +38,7 @@ Understanding how **Rust Restore** interacts with Windows permissions and creden
 
 - Chromium-based browsers (Brave, Google Chrome, Microsoft Edge, Coc Coc) encrypt saved passwords (`Login Data`) using **Windows DPAPI** bound to the original Windows installation and user account keys.
 - `Rust Restore` copies profile configuration, bookmarks, preferences, and extension metadata (`Bookmarks`, `Preferences`, `Secure Preferences`, `Extensions`, `Local Extension Settings`, `Sync Extension Settings`, `Shortcuts`, `Favicons`, `Web Data`) and does **not** decrypt or export `Login Data` credentials.
-- Raw profile copies will not migrate saved Chromium passwords onto a freshly reinstalled Windows `C:` drive. Export passwords to CSV via the browser or enable encrypted browser Sync prior to wiping `C:`, and delete plaintext CSV exports promptly after re-importing them.
+- Raw profile copies will not migrate saved Chromium passwords onto a fresh Windows installation. Export passwords to CSV via the browser or enable encrypted browser Sync prior to reinstalling, and delete plaintext CSV exports promptly after re-importing them.
 
 ### 3. WiFi Plaintext Password Exports (`wlanapi.dll` / `netsh ... key=clear`)
 
@@ -60,5 +60,5 @@ Understanding how **Rust Restore** interacts with Windows permissions and creden
 
 ### 6. Manual GitHub Self-Update (`src/updater.rs`)
 
-- **No Automatic / Background Network Calls**: `Rust Restore` makes zero network requests on launch, on timers, or during backup/restore operations. Update checks occur strictly when the user clicks **Check Update**.
+- **No Automatic / Background Network Calls**: `Rust Restore` makes zero network requests on launch, on timers, or during backup/restore operations. Update checks occur strictly when the user clicks **Settings ▾ → Check Update**.
 - **Transport, Host & Integrity Verification**: Queries `api.github.com` exclusively over HTTPS (`WinHTTP`), disables automatic redirects (`WINHTTP_OPTION_REDIRECT_POLICY_NEVER`) and validates every redirect `Location` and final `WINHTTP_OPTION_URL` fail-closed against strict GitHub release hosts (`github.com`, `api.github.com`, `codeload.github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`) on port `443`, validates asset filenames (`validate_single_segment_name`), enforces ZipSlip path validation during extraction, validates the PE executable header, enforces fail-closed SHA-256 checksum verification against `SHA256SUMS.txt` (both the portable `.zip` and extracted `.exe`) via Windows CNG (`BCrypt`), invokes `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` explicitly, and records update swap diagnostics to `%TEMP%\rr_update_*.log`.

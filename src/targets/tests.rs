@@ -5,10 +5,11 @@ use crate::fs_ops::CopyMode;
 use crate::i18n::Lang;
 
 use super::browsers::{chromium_profile_display_label, detect_chromium_profiles};
-use super::common::{create_pre_restore_dir_in, prune_pre_restore_dirs, safe_file_stem};
+use super::common::{create_pre_restore_dir_in, prune_pre_restore_dirs};
 use super::packages::is_winget_already_present;
 use super::system::{extract_xml_tag, parse_fonts_reg_entries, parse_netsh_profiles_output};
 use super::*;
+use crate::win::safe_file_stem;
 
 #[test]
 fn manifest_round_trip_preserves_dynamic_entries() {

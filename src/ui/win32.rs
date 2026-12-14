@@ -36,10 +36,11 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CallWindowProcW, CreateWindowExW, DefWindowProcW, DeferWindowPos,
-    EndDeferWindowPos, GetParent, GetPropW, GetWindowTextLengthW, GetWindowTextW, LoadImageW,
-    MoveWindow, RemovePropW, SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowTextW,
+    DispatchMessageW, EndDeferWindowPos, GetMessageW, GetParent, GetPropW, GetWindowTextLengthW,
+    GetWindowTextW, IsDialogMessageW, IsWindow, LoadImageW, MoveWindow, RemovePropW, SendMessageW,
+    SetForegroundWindow, SetPropW, SetWindowLongPtrW, SetWindowTextW, TranslateMessage,
     CB_ADDSTRING, CB_RESETCONTENT, CB_SETCURSEL, EC_LEFTMARGIN, EC_RIGHTMARGIN, GWLP_WNDPROC,
-    HICON, HMENU, IMAGE_ICON, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, WM_MOUSEMOVE,
+    HICON, HMENU, IMAGE_ICON, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNORMAL, WM_MOUSEMOVE,
     WM_NCDESTROY, WM_SETFONT, WM_SETREDRAW, WNDPROC, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_EX_CONTROLPARENT, WS_VISIBLE,
 };
@@ -712,33 +713,80 @@ pub unsafe fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
 }
 
 /// Show native Save File dialog (used for Save Log...).
-pub unsafe fn save_text_file_dialog(
+/// Check whether client coordinates `pt` lie within `rc`.
+pub fn pt_in_rect(rc: &RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x <= rc.right && y >= rc.top && y <= rc.bottom
+}
+
+/// Run a synchronous Win32 modal dialog message loop and restore `parent` focus afterward.
+pub unsafe fn run_modal_message_loop(
+    parent: HWND,
+    hwnd: HWND,
+    mut keep_running: impl FnMut() -> bool,
+) {
+    // SAFETY: Caller supplies valid modal `hwnd` and optional owner `parent` on GUI thread.
+    unsafe {
+        if !parent.is_null() {
+            EnableWindow(parent, 0);
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while keep_running()
+            && IsWindow(hwnd) != 0
+            && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0
+        {
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if !parent.is_null() {
+            EnableWindow(parent, 1);
+            SetForegroundWindow(parent);
+        }
+    }
+}
+
+unsafe fn run_file_dialog(
     owner: HWND,
     title: &str,
-    default_name: &str,
+    filter_wide: &mut [u16],
+    default_name: Option<&str>,
+    default_ext: Option<&str>,
+    save: bool,
 ) -> Option<PathBuf> {
     let title_w = to_wide(title);
-    let mut filter_w: Vec<u16> = "Log Files (*.log;*.txt)\0*.log;*.txt\0All Files (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    let def_ext_w = default_ext.map(to_wide);
     let mut file_buf = vec![0u16; 1024];
-    for (i, ch) in default_name.encode_utf16().take(1020).enumerate() {
-        file_buf[i] = ch;
+    if let Some(name) = default_name {
+        for (i, ch) in name.encode_utf16().take(1020).enumerate() {
+            file_buf[i] = ch;
+        }
     }
-    let def_ext = to_wide("log");
-
-    // SAFETY: Standard Win32 `OPENFILENAMEW` modal dialog owned by `owner`.
+    // SAFETY: Standard Win32 `OPENFILENAMEW` dialog owned by `owner`.
     unsafe {
         let mut ofn: OPENFILENAMEW = std::mem::zeroed();
         ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
         ofn.hwndOwner = owner;
-        ofn.lpstrFilter = filter_w.as_mut_ptr();
+        ofn.lpstrFilter = filter_wide.as_mut_ptr();
         ofn.lpstrFile = file_buf.as_mut_ptr();
         ofn.nMaxFile = file_buf.len() as u32;
         ofn.lpstrTitle = title_w.as_ptr();
-        ofn.lpstrDefExt = def_ext.as_ptr();
-        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if GetSaveFileNameW(&mut ofn) != 0 {
+        if let Some(ref ext) = def_ext_w {
+            ofn.lpstrDefExt = ext.as_ptr();
+        }
+        ofn.Flags = OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | if save {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            };
+        let ok = if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        };
+        if ok != 0 {
             let p = from_wide_buf(&file_buf);
             if !p.is_empty() {
                 return Some(PathBuf::from(p));
@@ -746,6 +794,27 @@ pub unsafe fn save_text_file_dialog(
         }
     }
     None
+}
+
+pub unsafe fn save_text_file_dialog(
+    owner: HWND,
+    title: &str,
+    default_name: &str,
+) -> Option<PathBuf> {
+    let mut filter_w: Vec<u16> = "Log Files (*.log;*.txt)\0*.log;*.txt\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    // SAFETY: Caller supplies valid owner HWND on GUI thread.
+    unsafe {
+        run_file_dialog(
+            owner,
+            title,
+            &mut filter_w,
+            Some(default_name),
+            Some("log"),
+            true,
+        )
+    }
 }
 
 /// Show native Save File dialog for `.rrprofile.json` exports.
@@ -755,33 +824,19 @@ pub unsafe fn save_json_file_dialog(
     filter_label: &str,
     default_name: &str,
 ) -> Option<PathBuf> {
-    let title_w = to_wide(title);
     let filter_str = format!("{filter_label}\0*.rrprofile.json;*.json\0All Files (*.*)\0*.*\0");
     let mut filter_w = to_wide(&filter_str);
-    let mut file_buf = vec![0u16; 1024];
-    for (i, ch) in default_name.encode_utf16().take(1020).enumerate() {
-        file_buf[i] = ch;
-    }
-    let def_ext = to_wide("rrprofile.json");
-    // SAFETY: Standard Win32 `OPENFILENAMEW` save dialog owned by `owner`.
+    // SAFETY: Caller supplies valid owner HWND on GUI thread.
     unsafe {
-        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
-        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-        ofn.hwndOwner = owner;
-        ofn.lpstrFilter = filter_w.as_mut_ptr();
-        ofn.lpstrFile = file_buf.as_mut_ptr();
-        ofn.nMaxFile = file_buf.len() as u32;
-        ofn.lpstrTitle = title_w.as_ptr();
-        ofn.lpstrDefExt = def_ext.as_ptr();
-        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if GetSaveFileNameW(&mut ofn) != 0 {
-            let p = from_wide_buf(&file_buf);
-            if !p.is_empty() {
-                return Some(PathBuf::from(p));
-            }
-        }
+        run_file_dialog(
+            owner,
+            title,
+            &mut filter_w,
+            Some(default_name),
+            Some("rrprofile.json"),
+            true,
+        )
     }
-    None
 }
 
 /// Show native Open File dialog filtered to `.rrprofile.json` profiles.
@@ -790,28 +845,10 @@ pub unsafe fn open_profile_file_dialog(
     title: &str,
     filter_label: &str,
 ) -> Option<PathBuf> {
-    let title_w = to_wide(title);
     let filter_str = format!("{filter_label}\0*.rrprofile.json;*.json\0All Files (*.*)\0*.*\0");
     let mut filter_w = to_wide(&filter_str);
-    let mut file_buf = [0u16; 1024];
-    // SAFETY: Standard Win32 `OPENFILENAMEW` open dialog owned by `owner`.
-    unsafe {
-        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
-        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-        ofn.hwndOwner = owner;
-        ofn.lpstrFilter = filter_w.as_mut_ptr();
-        ofn.lpstrFile = file_buf.as_mut_ptr();
-        ofn.nMaxFile = file_buf.len() as u32;
-        ofn.lpstrTitle = title_w.as_ptr();
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-        if GetOpenFileNameW(&mut ofn) != 0 {
-            let p = from_wide_buf(&file_buf);
-            if !p.is_empty() {
-                return Some(PathBuf::from(p));
-            }
-        }
-    }
-    None
+    // SAFETY: Caller supplies valid owner HWND on GUI thread.
+    unsafe { run_file_dialog(owner, title, &mut filter_w, None, None, false) }
 }
 
 pub unsafe fn enable_drag_drop(hwnd: HWND, enable: bool) {

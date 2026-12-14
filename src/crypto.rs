@@ -120,11 +120,14 @@ impl CompressorGuard {
             )
         } == 0
         {
+            zeroize_bytes(&mut out);
             return None;
         }
         if actual >= data.len() {
+            zeroize_bytes(&mut out);
             return None;
         }
+        zeroize_bytes(&mut out[actual..]);
         out.truncate(actual);
         Some(out)
     }
@@ -172,9 +175,11 @@ impl DecompressorGuard {
             )
         } == 0
         {
+            zeroize_bytes(&mut out);
             bail!("Decompress failed (err {})", unsafe { GetLastError() });
         }
         if actual != expected_len {
+            zeroize_bytes(&mut out);
             bail!("Decompressed size mismatch: expected {expected_len}, got {actual}");
         }
         Ok(out)
@@ -235,18 +240,21 @@ impl AesGcmKey {
 
         let mut aes_alg: BCRYPT_ALG_HANDLE = std::ptr::null_mut();
         // SAFETY: Opens AES provider for GCM encryption/decryption.
-        nt_ok(
+        if let Err(e) = nt_ok(
             unsafe {
                 BCryptOpenAlgorithmProvider(&mut aes_alg, BCRYPT_AES_ALGORITHM, std::ptr::null(), 0)
             },
             "BCryptOpenAlgorithmProvider(AES)",
-        )?;
+        ) {
+            zeroize_bytes(&mut derived);
+            return Err(e);
+        }
         let alg_guard = AlgGuard(aes_alg);
 
         let chain_prop = to_wide("ChainingMode");
         let gcm_mode = to_wide("ChainingModeGCM");
         // SAFETY: `chain_prop` and `gcm_mode` are NUL-terminated UTF-16 strings.
-        nt_ok(
+        if let Err(e) = nt_ok(
             unsafe {
                 BCryptSetProperty(
                     aes_alg,
@@ -257,11 +265,14 @@ impl AesGcmKey {
                 )
             },
             "BCryptSetProperty(ChainingModeGCM)",
-        )?;
+        ) {
+            zeroize_bytes(&mut derived);
+            return Err(e);
+        }
 
         let mut key_handle: BCRYPT_KEY_HANDLE = std::ptr::null_mut();
         // SAFETY: `aes_alg` is configured in GCM mode; `derived` holds 256-bit key material.
-        nt_ok(
+        let gen_res = nt_ok(
             unsafe {
                 BCryptGenerateSymmetricKey(
                     aes_alg,
@@ -274,9 +285,9 @@ impl AesGcmKey {
                 )
             },
             "BCryptGenerateSymmetricKey",
-        )?;
-
+        );
         zeroize_bytes(&mut derived);
+        gen_res?;
 
         Ok(Self {
             _alg: alg_guard,
@@ -420,8 +431,15 @@ fn build_chunk_aad(
     aad
 }
 
+struct ZeroizeBufGuard<'a>(&'a mut [u8]);
+impl Drop for ZeroizeBufGuard<'_> {
+    fn drop(&mut self) {
+        zeroize_bytes(self.0);
+    }
+}
+
 struct ChunkEncryptWriter<W: Write> {
-    inner: W,
+    inner: Option<W>,
     key: AesGcmKey,
     compressor: Option<CompressorGuard>,
     base_nonce: [u8; 12],
@@ -450,7 +468,7 @@ impl<W: Write> ChunkEncryptWriter<W> {
         inner.write_all(&base_nonce)?;
 
         Ok(Self {
-            inner,
+            inner: Some(inner),
             key,
             compressor: CompressorGuard::create_mszip(),
             base_nonce,
@@ -484,11 +502,15 @@ impl<W: Write> ChunkEncryptWriter<W> {
         }
         let (cipher, tag) = enc_res?;
 
-        self.inner.write_all(&[final_flag, compressed_flag])?;
-        self.inner.write_all(&plain_len.to_le_bytes())?;
-        self.inner.write_all(&stored_len.to_le_bytes())?;
-        self.inner.write_all(&tag)?;
-        self.inner.write_all(&cipher)?;
+        let inner = self
+            .inner
+            .as_mut()
+            .context("Archive writer already finished")?;
+        inner.write_all(&[final_flag, compressed_flag])?;
+        inner.write_all(&plain_len.to_le_bytes())?;
+        inner.write_all(&stored_len.to_le_bytes())?;
+        inner.write_all(&tag)?;
+        inner.write_all(&cipher)?;
 
         self.chunk_index += 1;
         zeroize_bytes(&mut self.buf);
@@ -496,10 +518,14 @@ impl<W: Write> ChunkEncryptWriter<W> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<()> {
+    fn finish(mut self) -> Result<W> {
         self.emit_chunk(true)?;
-        self.inner.flush()?;
-        Ok(())
+        let mut inner = self
+            .inner
+            .take()
+            .context("Archive writer already finished")?;
+        inner.flush()?;
+        Ok(inner)
     }
 }
 
@@ -519,7 +545,33 @@ impl<W: Write> Write for ChunkEncryptWriter<W> {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        if let Some(ref mut inner) = self.inner {
+            inner.flush()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: u64,
+}
+
+impl<R> CountingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            bytes_read: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for CountingReader<R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(dst)?;
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        Ok(n)
     }
 }
 
@@ -633,6 +685,8 @@ impl<R: Read> ChunkDecryptReader<R> {
         if self.saw_final {
             let mut trailing = [0u8; 1];
             if self.inner.read(&mut trailing)? != 0 {
+                zeroize_bytes(&mut self.plain_buf);
+                self.plain_buf.clear();
                 bail!("Unexpected trailing bytes after final encrypted chunk");
             }
         }
@@ -658,12 +712,69 @@ impl<R: Read> Read for ChunkDecryptReader<R> {
     }
 }
 
-fn collect_snapshot_files(root: &Path, cur: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+struct ArchiveEntry {
+    rel: String,
+    full_path: Option<PathBuf>,
+}
+
+const DIR_ENTRY_MARKER: u64 = u64::MAX;
+
+fn remove_path_force(path: &Path) -> Result<()> {
+    let long = to_long_path(path);
+    let meta = match fs::symlink_metadata(&long) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
+    };
+    if is_reparse_point(&meta) {
+        if meta.is_dir() {
+            fs::remove_dir(&long).with_context(|| format!("remove junction {}", path.display()))?;
+        } else {
+            fs::remove_file(&long).with_context(|| format!("remove symlink {}", path.display()))?;
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(&long).with_context(|| format!("read_dir {}", path.display()))? {
+            let entry = entry?;
+            remove_path_force(&entry.path())?;
+        }
+        if let Err(e) = fs::remove_dir(&long) {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&long, perms);
+                }
+                fs::remove_dir(&long).with_context(|| format!("remove dir {}", path.display()))?;
+            } else {
+                return Err(e).with_context(|| format!("remove dir {}", path.display()));
+            }
+        }
+    } else if let Err(e) = fs::remove_file(&long) {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(&long, perms);
+            }
+            fs::remove_file(&long).with_context(|| format!("remove file {}", path.display()))?;
+        } else {
+            return Err(e).with_context(|| format!("remove file {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn collect_snapshot_files(root: &Path, cur: &Path, out: &mut Vec<ArchiveEntry>) -> Result<()> {
     let entries =
         fs::read_dir(to_long_path(cur)).with_context(|| format!("read_dir {}", cur.display()))?;
     let mut sorted: Vec<_> = entries.flatten().collect();
     sorted.sort_by_key(|e| e.file_name());
 
+    let before_len = out.len();
     for entry in sorted {
         let p = entry.path();
         let Ok(meta) = fs::symlink_metadata(to_long_path(&p)) else {
@@ -684,7 +795,23 @@ fn collect_snapshot_files(root: &Path, cur: &Path, out: &mut Vec<(String, PathBu
                 .context("strip_prefix")?
                 .to_string_lossy()
                 .replace('\\', "/");
-            out.push((rel, p));
+            out.push(ArchiveEntry {
+                rel,
+                full_path: Some(p),
+            });
+        }
+    }
+    if cur != root && out.len() == before_len {
+        let rel = cur
+            .strip_prefix(root)
+            .context("strip_prefix")?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if !rel.is_empty() {
+            out.push(ArchiveEntry {
+                rel,
+                full_path: None,
+            });
         }
     }
     Ok(())
@@ -711,6 +838,7 @@ fn rel_matches_subdirs(rel_str: &str, filters: &[String]) -> bool {
 
 /// Compress and AES-256-GCM encrypt all backed-up payload directories/files inside `snapshot_dir`
 /// into `snapshot.rrbak`, keeping `backup_manifest.json` and `BACKUP_SUMMARY.txt` readable.
+#[cfg(test)]
 pub fn encrypt_snapshot_dir(snapshot_dir: &Path, password: &str) -> Result<ArchiveStats> {
     encrypt_snapshot_dir_with_progress(snapshot_dir, password, PBKDF2_ITERATIONS, None, |_, _| {})
 }
@@ -737,7 +865,8 @@ pub fn encrypt_snapshot_dir_with_progress(
     collect_snapshot_files(snapshot_dir, snapshot_dir, &mut files)?;
     let total_raw: u64 = files
         .iter()
-        .filter_map(|(_, p)| fs::metadata(to_long_path(p)).ok().map(|m| m.len()))
+        .filter_map(|e| e.full_path.as_ref())
+        .filter_map(|p| fs::metadata(to_long_path(p)).ok().map(|m| m.len()))
         .sum();
 
     let tmp_path = snapshot_dir.join("snapshot.rrbak.tmp");
@@ -750,43 +879,57 @@ pub fn encrypt_snapshot_dir_with_progress(
         enc.write_all(STREAM_MAGIC)?;
 
         let mut io_buf = vec![0u8; 64 * 1024];
+        let io_guard = ZeroizeBufGuard(&mut io_buf);
         let mut processed = 0u64;
-        for (rel, full_path) in &files {
+        for entry in &files {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 bail!("Operation cancelled");
             }
-            let rel_bytes = rel.as_bytes();
+            let rel_bytes = entry.rel.as_bytes();
             if rel_bytes.len() > u16::MAX as usize {
-                bail!("Path too long for archive: {rel}");
+                bail!("Path too long for archive: {}", entry.rel);
             }
-            let mut src_f = File::open(to_long_path(full_path))?;
-            let file_len = src_f.metadata()?.len();
-
-            enc.write_all(&(rel_bytes.len() as u16).to_le_bytes())?;
-            enc.write_all(rel_bytes)?;
-            enc.write_all(&file_len.to_le_bytes())?;
-
-            let mut remaining = file_len;
-            while remaining > 0 {
-                if cancel.is_some_and(CancelToken::is_cancelled) {
-                    bail!("Operation cancelled");
+            match &entry.full_path {
+                None => {
+                    enc.write_all(&(rel_bytes.len() as u16).to_le_bytes())?;
+                    enc.write_all(rel_bytes)?;
+                    enc.write_all(&DIR_ENTRY_MARKER.to_le_bytes())?;
                 }
-                let want = remaining.min(io_buf.len() as u64) as usize;
-                let n = src_f.read(&mut io_buf[..want])?;
-                if n == 0 {
-                    bail!("Unexpected EOF reading {}", full_path.display());
+                Some(full_path) => {
+                    let mut src_f = File::open(to_long_path(full_path))?;
+                    let file_len = src_f.metadata()?.len();
+
+                    enc.write_all(&(rel_bytes.len() as u16).to_le_bytes())?;
+                    enc.write_all(rel_bytes)?;
+                    enc.write_all(&file_len.to_le_bytes())?;
+
+                    let mut remaining = file_len;
+                    while remaining > 0 {
+                        if cancel.is_some_and(CancelToken::is_cancelled) {
+                            bail!("Operation cancelled");
+                        }
+                        let want = remaining.min(io_guard.0.len() as u64) as usize;
+                        let n = src_f.read(&mut io_guard.0[..want])?;
+                        if n == 0 {
+                            bail!("Unexpected EOF reading {}", full_path.display());
+                        }
+                        enc.write_all(&io_guard.0[..n])?;
+                        remaining -= n as u64;
+                        processed += n as u64;
+                        on_progress(processed, total_raw);
+                    }
+                    stats.files += 1;
+                    stats.raw_bytes += file_len;
                 }
-                enc.write_all(&io_buf[..n])?;
-                remaining -= n as u64;
-                processed += n as u64;
-                on_progress(processed, total_raw);
             }
-            stats.files += 1;
-            stats.raw_bytes += file_len;
         }
-        zeroize_bytes(&mut io_buf);
+        drop(io_guard);
         enc.write_all(&0u16.to_le_bytes())?;
-        enc.finish()?;
+        let bw = enc.finish()?;
+        let inner_file = bw
+            .into_inner()
+            .map_err(|e| anyhow::anyhow!("flush archive buffer: {}", e.error()))?;
+        inner_file.sync_all().context("sync encrypted archive")?;
         Ok(())
     })();
 
@@ -799,28 +942,29 @@ pub fn encrypt_snapshot_dir_with_progress(
     stats.archive_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
 
     // Clean up plaintext payload folders/files now that snapshot.rrbak is safely committed
-    if let Ok(entries) = fs::read_dir(snapshot_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if SKIP_TOP_FILES.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
-                continue;
-            }
-            let p = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&p) {
-                if meta.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
-                } else {
-                    let _ = fs::remove_file(&p);
-                }
-            }
+    let entries = fs::read_dir(snapshot_dir)
+        .with_context(|| format!("list {} for plaintext cleanup", snapshot_dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| {
+            format!("enumerate {} for plaintext cleanup", snapshot_dir.display())
+        })?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if SKIP_TOP_FILES.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+            continue;
         }
+        remove_path_force(&entry.path()).with_context(|| {
+            format!(
+                "Encrypted archive created, but failed to clean up plaintext '{}'",
+                entry.path().display()
+            )
+        })?;
     }
 
     Ok(stats)
 }
 
 /// Decrypt & decompress `rrbak_path` into `dest_dir` after verifying password and GCM tags.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn decrypt_snapshot_archive(
     rrbak_path: &Path,
     dest_dir: &Path,
@@ -870,9 +1014,9 @@ fn process_archive_stream(
         bail!("Password cannot be empty");
     }
     let archive_bytes = fs::metadata(rrbak_path).map(|m| m.len()).unwrap_or(0);
-    let file = BufReader::new(
+    let file = CountingReader::new(BufReader::new(
         File::open(rrbak_path).with_context(|| format!("Cannot open {}", rrbak_path.display()))?,
-    );
+    ));
     let mut dec = ChunkDecryptReader::open(file, password)?;
 
     let mut smagic = [0u8; 8];
@@ -893,10 +1037,9 @@ fn process_archive_stream(
     };
 
     let mut io_buf = vec![0u8; 64 * 1024];
-    let mut processed_raw = 0u64;
+    let io_guard = ZeroizeBufGuard(&mut io_buf);
     loop {
         if cancel.is_some_and(CancelToken::is_cancelled) {
-            zeroize_bytes(&mut io_buf);
             bail!("Operation cancelled");
         }
         let mut len_buf = [0u8; 2];
@@ -920,12 +1063,35 @@ fn process_archive_stream(
             (None, _) => false,
         };
 
+        if file_len == DIR_ENTRY_MARKER {
+            if let (true, Some(dir)) = (should_write, dest_dir) {
+                fs::create_dir_all(to_long_path(&dir.join(&rel_path)))?;
+            }
+            on_progress(dec.inner.bytes_read.min(archive_bytes), archive_bytes);
+            continue;
+        }
+
         let mut out_f = if let (true, Some(dir)) = (should_write, dest_dir) {
             let out_path = to_long_path(&dir.join(&rel_path));
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            Some(BufWriter::new(File::create(&out_path)?))
+            let created = match File::create(&out_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && out_path.exists() => {
+                    if let Ok(m) = fs::symlink_metadata(&out_path) {
+                        if !is_reparse_point(&m) && m.permissions().readonly() {
+                            let mut perms = m.permissions();
+                            #[allow(clippy::permissions_set_readonly_false)]
+                            perms.set_readonly(false);
+                            let _ = fs::set_permissions(&out_path, perms);
+                        }
+                    }
+                    File::create(&out_path)?
+                }
+                Err(e) => return Err(e.into()),
+            };
+            Some(BufWriter::new(created))
         } else {
             None
         };
@@ -933,17 +1099,15 @@ fn process_archive_stream(
         let mut remaining = file_len;
         while remaining > 0 {
             if cancel.is_some_and(CancelToken::is_cancelled) {
-                zeroize_bytes(&mut io_buf);
                 bail!("Operation cancelled");
             }
-            let want = remaining.min(io_buf.len() as u64) as usize;
-            dec.read_exact(&mut io_buf[..want])?;
+            let want = remaining.min(io_guard.0.len() as u64) as usize;
+            dec.read_exact(&mut io_guard.0[..want])?;
             if let Some(ref mut w) = out_f {
-                w.write_all(&io_buf[..want])?;
+                w.write_all(&io_guard.0[..want])?;
             }
             remaining -= want as u64;
-            processed_raw += want as u64;
-            on_progress(processed_raw, archive_bytes);
+            on_progress(dec.inner.bytes_read.min(archive_bytes), archive_bytes);
         }
         if let Some(mut w) = out_f {
             w.flush()?;
@@ -954,7 +1118,7 @@ fn process_archive_stream(
             stats.raw_bytes += file_len;
         }
     }
-    zeroize_bytes(&mut io_buf);
+    drop(io_guard);
 
     // Drain to ensure final chunk authentication tag & EOF check always execute
     let mut eof_probe = [0u8; 1];

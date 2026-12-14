@@ -31,7 +31,10 @@ use crate::targets::{
     EntryKind, ManifestEntry, OutcomeStatus,
 };
 use crate::updater::CURRENT_VERSION;
-use crate::win::{local_timestamps, unique_temp_path, validate_manifest_subdir};
+use crate::win::{
+    local_timestamps, parse_choco_packages, parse_scoop_packages, parse_winget_packages,
+    unique_temp_path, validate_manifest_subdir, TempDirGuard,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PasswordSource {
@@ -143,13 +146,6 @@ struct SnapshotJsonDto<'a> {
     size_human: String,
 }
 
-struct TempDirCleanup(PathBuf);
-impl Drop for TempDirCleanup {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum PrimaryMode {
     Help,
@@ -164,7 +160,7 @@ enum PrimaryMode {
 
 pub fn print_usage() -> String {
     format!(
-        "Rust Restore {CURRENT_VERSION} - Portable Windows C: Backup & Restore
+        "Rust Restore {CURRENT_VERSION} - Portable Windows Backup & Restore
 
 USAGE:
   RustRestore.exe                                  Launch interactive GUI
@@ -187,7 +183,7 @@ COMMON OPTIONS:
   --appdata                 Include auto-detected AppData\\Roaming & Local folders
   --custom <PATH>           Include a custom file or folder (repeatable)
   --keep <N>                Prune timestamped snapshots keeping last N (0 = keep all)
-  --old-user <NAME>         Source username override for CustomPath C:\\Users remap
+  --old-user <NAME>         Source username override for CustomPath profile remap
   --json                    Output machine-readable JSON (--list-snapshots)
   --lang <CODE>             Language: en, vi, zh, ja, ko, es, fr, de
   --password-env <VAR>      Read encryption/decryption password from env var VAR
@@ -200,13 +196,28 @@ SECURITY NOTE:
     )
 }
 
-fn next_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
+fn next_flag_value_allow_empty<'a>(
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+) -> Result<&'a str> {
     let val = args
         .get(*i + 1)
         .map(String::as_str)
-        .filter(|s| !s.is_empty())
         .with_context(|| format!("Missing value for {flag}"))?;
+    reject_if_plaintext_pw(val)?;
+    if val.starts_with("--") {
+        bail!("Missing value for {flag} (unexpected flag '{val}')");
+    }
     *i += 2;
+    Ok(val)
+}
+
+fn next_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
+    let val = next_flag_value_allow_empty(args, i, flag)?;
+    if val.is_empty() {
+        bail!("Missing value for {flag}");
+    }
     Ok(val)
 }
 
@@ -400,7 +411,10 @@ fn parse_dry_run(args: &[String]) -> Result<CliCommand> {
                 out.root = Some(clean_root_input(next_flag_value(args, &mut i, "--root")?));
             }
             "--items" => {
-                push_csv_items(&mut out.items, next_flag_value(args, &mut i, "--items")?);
+                push_csv_items(
+                    &mut out.items,
+                    next_flag_value_allow_empty(args, &mut i, "--items")?,
+                );
             }
             "--all" => {
                 out.all_items = true;
@@ -446,7 +460,10 @@ fn parse_backup(args: &[String]) -> Result<CliCommand> {
                 out.root = Some(clean_root_input(next_flag_value(args, &mut i, "--root")?));
             }
             "--items" => {
-                push_csv_items(&mut out.items, next_flag_value(args, &mut i, "--items")?);
+                push_csv_items(
+                    &mut out.items,
+                    next_flag_value_allow_empty(args, &mut i, "--items")?,
+                );
             }
             "--all" => {
                 out.all_items = true;
@@ -629,11 +646,7 @@ pub fn format_snapshots_table(snaps: &[SnapshotInfo]) -> String {
             (true, false) => "ENCRYPTED",
             (false, false) => "PLAIN",
         };
-        let created = s
-            .manifest
-            .created_at
-            .get(..19)
-            .unwrap_or(&s.manifest.created_at);
+        let created: String = s.manifest.created_at.chars().take(19).collect();
         lines.push(format!(
             "{:<24} {:<19} {:<10} {:>6} {:>12}  {}",
             s.display_name,
@@ -705,12 +718,18 @@ fn build_cli_selection(
         Vec::new()
     };
     let mut custom = Vec::with_capacity(custom_paths.len());
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     for p in custom_paths {
-        if !p.exists() {
-            bail!("Custom path does not exist: {}", p.display());
+        let abs = if p.is_absolute() {
+            p.clone()
+        } else {
+            cwd.join(p)
+        };
+        if !abs.exists() {
+            bail!("Custom path does not exist: {}", abs.display());
         }
         custom.push(CustomChoice {
-            path: p.clone(),
+            path: abs,
             badge: String::new(),
             checked: true,
             bytes: 0,
@@ -799,8 +818,9 @@ fn run_backup_cli(args: CliBackupArgs) -> Result<String> {
         zeroize_string(pw);
     }
     let (msg, _sz) = res?;
+    let had_err = logs.iter().any(|l| l.starts_with("[ERR]"));
 
-    let pruned = if !args.incremental && args.keep_last_n > 0 {
+    let pruned = if !args.incremental && args.keep_last_n > 0 && !had_err {
         prune_old_snapshots(&root, args.keep_last_n)
     } else {
         Vec::new()
@@ -810,6 +830,12 @@ fn run_backup_cli(args: CliBackupArgs) -> Result<String> {
             "Pruned {} old timestamped snapshot(s).",
             pruned.len()
         ));
+    }
+    if had_err {
+        bail!(
+            "Backup finished with item error(s):\n{}\n\n{msg}",
+            logs.join("\n")
+        );
     }
     if logs.is_empty() {
         Ok(msg)
@@ -856,7 +882,7 @@ fn run_restore_cli(args: CliRestoreArgs) -> Result<String> {
         bail!("No matching items selected for restore");
     }
 
-    let _temp_guard: Option<TempDirCleanup>;
+    let _temp_guard: Option<TempDirGuard>;
     let rrbak_path = snap.snapshot_dir.join(ENCRYPTED_ARCHIVE_FILE);
     let source_root = if snap.encrypted || rrbak_path.is_file() {
         let mut pw = resolve_password(&args.password)?
@@ -867,7 +893,7 @@ fn run_restore_cli(args: CliRestoreArgs) -> Result<String> {
             .map(|p| p.to_string_lossy().to_string())
             .collect();
         let temp_dir = unique_temp_path("rust_restore_cli_dec");
-        let _temp_guard_inner = TempDirCleanup(temp_dir.clone());
+        let _temp_guard_inner = TempDirGuard(temp_dir.clone());
         let dec_res = decrypt_snapshot_archive_filtered(
             &rrbak_path,
             &temp_dir,
@@ -898,7 +924,30 @@ fn run_restore_cli(args: CliRestoreArgs) -> Result<String> {
     };
 
     let builtins = build_builtin_items();
-    let selected_packages = snap.all_packages();
+    let mut selected_packages = snap.all_packages();
+    if selected_packages.is_empty() && source_root != snap.snapshot_dir {
+        let apps_dir = source_root.join("Apps");
+        for w in parse_winget_packages(&apps_dir.join("WingetApps.json")) {
+            selected_packages.push(crate::win::AppPackage {
+                source: crate::win::PackageSource::Winget,
+                id: w.id,
+                version: w.version,
+                extra: None,
+            });
+        }
+        selected_packages.extend(parse_scoop_packages(&apps_dir.join("ScoopApps.json")));
+        selected_packages.extend(parse_choco_packages(&apps_dir.join("ChocoApps.json")));
+    }
+    let default_pkg_keys: HashSet<String> = selected_packages
+        .iter()
+        .filter(|p| {
+            p.source != crate::win::PackageSource::Winget
+                || (!p.id.starts_with("Microsoft.VCRedist")
+                    && !p.id.starts_with("Microsoft.EdgeWebView2"))
+        })
+        .map(|p| p.key())
+        .collect();
+    selected_packages.retain(|p| default_pkg_keys.contains(&p.key()));
     let mut lines = Vec::new();
     let mut err_count = 0usize;
     let empty_subkeys: HashMap<String, HashSet<String>> = HashMap::new();

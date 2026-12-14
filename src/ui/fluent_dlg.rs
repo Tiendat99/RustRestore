@@ -9,14 +9,13 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::SystemServices::{SS_LEFT, SS_NOPREFIX};
 use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, IsDialogMessageW, IsWindow, LoadCursorW, MoveWindow,
-    RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, TranslateMessage,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
+    GetWindowRect, LoadCursorW, MoveWindow, RegisterClassExW, SendMessageW, SetWindowLongPtrW,
     BS_OWNERDRAW, CREATESTRUCTW, ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE, ES_READONLY, GWLP_USERDATA,
     HICON, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDNO, IDOK, IDYES, MB_ICONERROR,
-    MB_ICONQUESTION, MB_ICONWARNING, MSG, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
+    MB_ICONQUESTION, MB_ICONWARNING, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN,
     WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_PAINT, WM_SETICON,
     WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -31,8 +30,8 @@ use crate::win::to_wide;
 use super::modal::DialogChrome;
 use super::win32::{
     attach_hover_button, clamp_rect_to_work_area, is_hwnd_hovered, make_font_named,
-    measure_text_width, monitor_work_area, set_edit_margins, DC_HASDEFID, DM_GETDEFID,
-    EM_SETLIMITTEXT,
+    measure_text_width, monitor_work_area, run_modal_message_loop, set_edit_margins, DC_HASDEFID,
+    DM_GETDEFID, EM_SETLIMITTEXT,
 };
 
 const ID_FD_CHK: i32 = 801;
@@ -357,23 +356,7 @@ pub unsafe fn show_fluent_dialog(opts: FluentDialogOpts<'_>) -> FluentDialogResu
                 }
             }
 
-            if !chrome.parent.is_null() {
-                EnableWindow(chrome.parent, 0);
-            }
-            let mut msg: MSG = std::mem::zeroed();
-            while !st.done
-                && IsWindow(hwnd) != 0
-                && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0
-            {
-                if IsDialogMessageW(hwnd, &msg) == 0 {
-                    TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
-            }
-            if !chrome.parent.is_null() {
-                EnableWindow(chrome.parent, 1);
-                SetForegroundWindow(chrome.parent);
-            }
+            run_modal_message_loop(chrome.parent, hwnd, || !st.done);
             DeleteObject(st.font_ui);
             DeleteObject(st.font_bold);
             FluentDialogResult {

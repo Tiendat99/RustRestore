@@ -8,7 +8,8 @@ use crate::i18n::{
 };
 use crate::win::{
     atomic_write, has_choco, has_scoop, has_winget, hidden_cmd, parse_winget_packages, ps_quote,
-    run_cmd_capture_timeout, run_ps, validate_safe_cli_id, AppPackage, CancelToken, PackageSource,
+    run_cmd_capture_timeout, run_ps_with_timeout, validate_safe_cli_id, AppPackage, CancelToken,
+    PackageSource,
 };
 
 use super::tree::subkey_allowed;
@@ -18,6 +19,7 @@ pub(super) fn backup_apps_list_opts(
     dest: &Path,
     subkeys: Option<&HashSet<String>>,
     lang: Lang,
+    cancel: Option<&CancelToken>,
 ) -> ItemOutcome {
     let mut notes = Vec::new();
     let mut reg_err: Option<String> = None;
@@ -42,7 +44,7 @@ Write-Output ("APPS=" + $apps.Count)
             dest = ps_quote(dest)
         );
 
-        match run_ps(&ps) {
+        match run_ps_with_timeout(&ps, Duration::from_secs(45), cancel) {
             Ok((true, out)) => {
                 let count_str = out
                     .lines()
@@ -65,7 +67,7 @@ Write-Output ("APPS=" + $apps.Count)
             &wj.to_string_lossy(),
             "--accept-source-agreements",
         ]);
-        if let Ok((ok, _, _, _)) = run_cmd_capture_timeout(cmd, Duration::from_secs(90), None) {
+        if let Ok((ok, _, _, _)) = run_cmd_capture_timeout(cmd, Duration::from_secs(90), cancel) {
             if wj.exists() {
                 let count = parse_winget_packages(&wj).len();
                 let suffix = if ok { "" } else { tr(lang, K::SuffixPartial) };
@@ -79,7 +81,7 @@ Write-Output ("APPS=" + $apps.Count)
         let mut cmd = hidden_cmd("cmd");
         cmd.args(["/c", "scoop", "export"]);
         if let Ok((true, _, stdout, _)) =
-            run_cmd_capture_timeout(cmd, Duration::from_secs(45), None)
+            run_cmd_capture_timeout(cmd, Duration::from_secs(45), cancel)
         {
             if !stdout.is_empty() {
                 let _ = atomic_write(&sj, stdout.as_bytes());
@@ -91,9 +93,25 @@ Write-Output ("APPS=" + $apps.Count)
 
     if subkey_allowed(subkeys, "apps::choco") && has_choco() {
         let cj = dest.join("ChocoApps.json");
+        let mut ver_cmd = hidden_cmd("cmd");
+        ver_cmd.args(["/c", "choco", "--version"]);
+        let is_v1 = run_cmd_capture_timeout(ver_cmd, Duration::from_secs(10), cancel)
+            .ok()
+            .and_then(|(_, _, out, _)| {
+                out.trim()
+                    .split('.')
+                    .next()
+                    .and_then(|m| m.parse::<u32>().ok())
+            })
+            .is_some_and(|major| major < 2);
         let mut cmd = hidden_cmd("cmd");
-        cmd.args(["/c", "choco", "list", "--limit-output"]);
-        if let Ok((true, _, text, _)) = run_cmd_capture_timeout(cmd, Duration::from_secs(45), None)
+        if is_v1 {
+            cmd.args(["/c", "choco", "list", "--local-only", "--limit-output"]);
+        } else {
+            cmd.args(["/c", "choco", "list", "--limit-output"]);
+        }
+        if let Ok((true, _, text, _)) =
+            run_cmd_capture_timeout(cmd, Duration::from_secs(45), cancel)
         {
             let pkgs: Vec<crate::win::WingetPackage> = text
                 .lines()
@@ -190,6 +208,8 @@ pub(super) fn restore_packages(
             PackageSource::Winget => {
                 if !wg_ok {
                     (false, "winget missing".into())
+                } else if let Err(e) = validate_safe_cli_id(&pkg.id) {
+                    (false, e.to_string())
                 } else {
                     let mut cmd = hidden_cmd("winget");
                     cmd.args([
@@ -197,6 +217,7 @@ pub(super) fn restore_packages(
                         "--id",
                         &pkg.id,
                         "--exact",
+                        "--disable-interactivity",
                         "--accept-package-agreements",
                         "--accept-source-agreements",
                     ]);
@@ -266,7 +287,11 @@ pub(super) fn restore_packages(
     }
 }
 
-pub(super) fn backup_store_apps(dest: &Path, lang: Lang) -> ItemOutcome {
+pub(super) fn backup_store_apps(
+    dest: &Path,
+    lang: Lang,
+    cancel: Option<&CancelToken>,
+) -> ItemOutcome {
     let ps = format!(
         r#"
 if (-not (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue)) {{
@@ -279,7 +304,7 @@ Write-Output ("COUNT=" + $apps.Count)
 "#,
         dest = ps_quote(dest)
     );
-    match run_ps(&ps) {
+    match run_ps_with_timeout(&ps, Duration::from_secs(45), cancel) {
         Ok((true, out)) => {
             if out.lines().any(|l| l.trim() == "UNSUPPORTED") {
                 return ItemOutcome::skipped(tr(lang, K::OutStoreUnsupported));

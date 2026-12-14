@@ -8,8 +8,9 @@ use anyhow::{bail, Context, Result};
 use crate::crypto::ENCRYPTED_ARCHIVE_FILE;
 use crate::fs_ops::{dir_size, format_bytes, is_reparse_point};
 use crate::i18n::{
-    builtin_item_texts, category_label, fmt_combo_snapshot, fmt_encrypted_subdir,
-    fmt_pkg_count_note, tr, Lang, K,
+    builtin_item_texts, category_label, fmt_cmp_added_hdr, fmt_cmp_removed_hdr, fmt_cmp_snap_line,
+    fmt_cmp_summary_line, fmt_combo_snapshot, fmt_encrypted_subdir, fmt_pkg_count_note, tr, Lang,
+    K,
 };
 use crate::targets::{EntryKind, Manifest, ManifestEntry, MANIFEST_FILE};
 use crate::theme::CellTone;
@@ -22,6 +23,7 @@ use crate::win::{
 const MAX_SCAN_DEPTH: usize = 3;
 const MAX_SCAN_DIRS: usize = 2000;
 
+#[derive(Clone)]
 pub struct SnapshotInfo {
     pub snapshot_dir: PathBuf,
     pub display_name: String,
@@ -90,7 +92,7 @@ impl SnapshotInfo {
             .collect()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn default_winget_ids(&self) -> Vec<String> {
         self.winget_packages
             .iter()
@@ -263,12 +265,13 @@ pub fn resolve_default_backup_root() -> PathBuf {
     let exe = env::current_exe().ok();
     let exe_dir = exe.as_deref().and_then(Path::parent);
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    resolve_default_backup_root_from(exe_dir, Path::new(r"E:\Backup"), &cwd)
+    let docs_backup = crate::win::shell_folder("Personal", "Documents").join("RustRestore Backups");
+    resolve_default_backup_root_from(exe_dir, &docs_backup, &cwd)
 }
 
 pub fn resolve_default_backup_root_from(
     exe_dir: Option<&Path>,
-    fallback_e: &Path,
+    fallback_dir: &Path,
     cwd: &Path,
 ) -> PathBuf {
     if let Some(dir) = exe_dir {
@@ -295,14 +298,14 @@ pub fn resolve_default_backup_root_from(
         }
     }
 
-    if has_direct_snapshots(fallback_e) {
-        return fallback_e.to_path_buf();
+    if has_direct_snapshots(fallback_dir) {
+        return fallback_dir.to_path_buf();
     }
-    if let Some(sub) = find_nested_snapshot_container(fallback_e) {
+    if let Some(sub) = find_nested_snapshot_container(fallback_dir) {
         return sub;
     }
-    if fallback_e.exists() || fallback_e.parent().is_some_and(Path::exists) {
-        return fallback_e.to_path_buf();
+    if fallback_dir.is_dir() || fallback_dir.parent().is_some_and(Path::is_dir) {
+        return fallback_dir.to_path_buf();
     }
     cwd.join("Backups")
 }
@@ -514,12 +517,13 @@ pub fn delete_entry_from_snapshot_lang(
     if entry_index >= snap.manifest.items.len() {
         bail!("{}", tr(lang, K::ErrEntryOutOfRange));
     }
-    let removed = snap.manifest.items.remove(entry_index);
-    let subdir_still_shared = snap
-        .manifest
+    let mut next_manifest = snap.manifest.clone();
+    let removed = next_manifest.items.remove(entry_index);
+    let subdir_still_shared = next_manifest
         .items
         .iter()
         .any(|e| e.subdir.eq_ignore_ascii_case(&removed.subdir));
+    save_manifest(&snap.snapshot_dir, &next_manifest)?;
     if !subdir_still_shared && !removed.subdir.is_empty() {
         let rel_sub = validate_manifest_subdir(&removed.subdir)
             .with_context(|| format!("Refusing unsafe manifest subdir '{}'", removed.subdir))?;
@@ -538,11 +542,12 @@ pub fn delete_entry_from_snapshot_lang(
             }
         }
     }
+    snap.manifest = next_manifest;
     snap.size_bytes = dir_size(&snap.snapshot_dir);
     if snap.manifest.schema_version >= 2 {
         snap.manifest.total_bytes = Some(snap.size_bytes);
+        save_manifest(&snap.snapshot_dir, &snap.manifest)?;
     }
-    save_manifest(&snap.snapshot_dir, &snap.manifest)?;
     Ok(())
 }
 
@@ -569,8 +574,8 @@ pub fn update_custom_entry_target_lang(
     if let Err(e) = validate_custom_restore_path(Path::new(trimmed)) {
         bail!("Unsafe target path {trimmed:?}: {e}");
     }
-    let entry = snap
-        .manifest
+    let mut next_manifest = snap.manifest.clone();
+    let entry = next_manifest
         .items
         .get_mut(entry_index)
         .with_context(|| tr(lang, K::ErrEntryOutOfRange).to_string())?;
@@ -579,7 +584,9 @@ pub fn update_custom_entry_target_lang(
     }
     entry.original_path = Some(trimmed.to_string());
     entry.display = format!("Custom | {}", trimmed);
-    save_manifest(&snap.snapshot_dir, &snap.manifest)
+    save_manifest(&snap.snapshot_dir, &next_manifest)?;
+    snap.manifest = next_manifest;
+    Ok(())
 }
 
 /// Delete an entire snapshot directory after confirming it contains `backup_manifest.json`.
@@ -643,18 +650,19 @@ pub fn compare_snapshots_report(a: &SnapshotInfo, b: &SnapshotInfo, lang: Lang) 
         }
     };
 
-    let map_a: BTreeMap<String, &ManifestEntry> = a
-        .manifest
-        .items
-        .iter()
-        .map(|e| (format!("{:?}::{}::{}", e.kind, e.id, e.subdir), e))
-        .collect();
-    let map_b: BTreeMap<String, &ManifestEntry> = b
-        .manifest
-        .items
-        .iter()
-        .map(|e| (format!("{:?}::{}::{}", e.kind, e.id, e.subdir), e))
-        .collect();
+    let entry_key = |e: &ManifestEntry| -> String {
+        format!(
+            "{:?}::{}::{}::{}",
+            e.kind,
+            e.id,
+            e.subdir,
+            e.target_name.as_deref().unwrap_or("")
+        )
+    };
+    let map_a: BTreeMap<String, &ManifestEntry> =
+        a.manifest.items.iter().map(|e| (entry_key(e), e)).collect();
+    let map_b: BTreeMap<String, &ManifestEntry> =
+        b.manifest.items.iter().map(|e| (entry_key(e), e)).collect();
 
     let mut only_a = Vec::new();
     let mut only_b = Vec::new();
@@ -684,38 +692,40 @@ pub fn compare_snapshots_report(a: &SnapshotInfo, b: &SnapshotInfo, lang: Lang) 
     let pkg_b = b.all_packages().len();
 
     let mut lines = vec![
-        format!(
-            "[A] {} ({}, {}, {} items, {} pkgs)",
-            a.display_name,
-            a.manifest.created_at,
-            sz_a,
+        fmt_cmp_snap_line(
+            lang,
+            'A',
+            &a.display_name,
+            &a.manifest.created_at,
+            &sz_a,
             a.manifest.items.len(),
-            pkg_a
+            pkg_a,
         ),
-        format!(
-            "[B] {} ({}, {}, {} items, {} pkgs)",
-            b.display_name,
-            b.manifest.created_at,
-            sz_b,
+        fmt_cmp_snap_line(
+            lang,
+            'B',
+            &b.display_name,
+            &b.manifest.created_at,
+            &sz_b,
             b.manifest.items.len(),
-            pkg_b
+            pkg_b,
         ),
-        format!("Common items: {common}   |   Size delta (A -> B): {delta_sign}{delta_abs}"),
+        fmt_cmp_summary_line(lang, common, delta_sign, &delta_abs),
         String::new(),
     ];
     if only_b.is_empty() && only_a.is_empty() {
-        lines.push("Identical manifest item sets.".to_string());
+        lines.push(tr(lang, K::CmpIdentical).to_string());
     } else {
-        lines.push(format!("Added in [B] ({}):", only_b.len()));
+        lines.push(fmt_cmp_added_hdr(lang, only_b.len()));
         if only_b.is_empty() {
-            lines.push("  (none)".into());
+            lines.push(tr(lang, K::CmpNone).to_string());
         } else {
             lines.extend(only_b);
         }
         lines.push(String::new());
-        lines.push(format!("Removed from [A] ({}):", only_a.len()));
+        lines.push(fmt_cmp_removed_hdr(lang, only_a.len()));
         if only_a.is_empty() {
-            lines.push("  (none)".into());
+            lines.push(tr(lang, K::CmpNone).to_string());
         } else {
             lines.extend(only_a);
         }

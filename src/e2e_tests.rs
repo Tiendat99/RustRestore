@@ -457,37 +457,23 @@ fn e2e_cli_backup_list_json_verify_restore_and_retention() {
 }
 
 #[test]
-fn e2e_pre_restore_backup_preserves_five_newest_snapshots() {
-    use crate::fs_ops::copy_path;
-
+fn e2e_pre_restore_backup_retains_fifteen_newest_slots() {
     let base = e2e_temp_dir("prerestore");
-    let target = base.join("UserSSH");
-    fs::create_dir_all(&target).unwrap();
-    fs::write(target.join("id_ed25519"), b"old-key-v1").unwrap();
-
     let pre_root = base.join("PreRestoreBackup");
-    for idx in 1..=7 {
-        let slot = pre_root.join(format!("20261203_00000{idx}_ssh"));
-        let st = copy_path(&target, &slot, &[], &[]);
-        assert_eq!(st.files, 1);
+    let mut created = Vec::new();
+    for _ in 0..17 {
+        let slot = crate::targets::create_pre_restore_dir_in(&pre_root, "ssh").unwrap();
+        fs::write(slot.join("id_ed25519"), b"old-key-v1").unwrap();
+        created.push(slot);
     }
 
-    let mut dirs: Vec<_> = fs::read_dir(&pre_root)
+    let remaining: Vec<_> = fs::read_dir(&pre_root)
         .unwrap()
         .flatten()
         .filter(|e| e.path().is_dir())
         .collect();
-    dirs.sort_by_key(|e| e.file_name());
-    assert_eq!(dirs.len(), 7);
-    // Prune oldest 2 leaving 5 newest (matching pre-restore retention cap)
-    for d in dirs.iter().take(2) {
-        fs::remove_dir_all(d.path()).unwrap();
-    }
-    assert_eq!(fs::read_dir(&pre_root).unwrap().count(), 5);
-    assert!(pre_root
-        .join("20261203_000007_ssh")
-        .join("id_ed25519")
-        .is_file());
+    assert_eq!(remaining.len(), 15);
+    assert!(created.last().unwrap().join("id_ed25519").is_file());
 
     let _ = fs::remove_dir_all(&base);
 }

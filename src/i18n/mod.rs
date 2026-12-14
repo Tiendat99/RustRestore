@@ -75,7 +75,7 @@ mod tests {
             SelectBackupRootTitle,
             TabBackup,
             TabRestore,
-            TabAdvanced,
+            TabAutoBackup,
             TitleAppUpdate,
             StatusCheckingUpdate,
             LogCheckingUpdate,
@@ -108,8 +108,6 @@ mod tests {
             ColActionOnApply,
             ColTargetScope,
             EncryptedTag,
-            AdvHdrSecurity,
-            BackupModeLabel,
             ModeTimestamped,
             ModeIncremental,
             ChkEncryptBackups,
@@ -120,7 +118,6 @@ mod tests {
             BtnEncryptSnap,
             BtnDecryptSnap,
             BtnDeleteSnap,
-            AdvHdrSchedule,
             FreqLabel,
             FreqDaily,
             FreqWeekly,
@@ -138,12 +135,8 @@ mod tests {
             BtnRunNow,
             BtnDisable,
             SchedChecking,
-            AdvHdrTools,
-            ToolsChecking,
-            CheckingCliTools,
             ToolAvailable,
             ToolNotFound,
-            BtnRefreshTools,
             BtnOpenAutoLog,
             ModeLabelInc,
             ModeLabelEncInc,
@@ -160,7 +153,6 @@ mod tests {
             DlgAddFolder,
             DlgAddFile,
             DlgOk,
-            DlgCancel,
             DlgSelectAddFolder,
             DlgSelectAddFile,
             FileFilterAll,
@@ -346,7 +338,6 @@ mod tests {
             SchedUnavailable,
             SchedNotConfigured,
             SchedUnknown,
-            SchedStatusReady,
             BtnCancel,
             StatusCancelling,
             StatusScanningTargets,
@@ -356,8 +347,6 @@ mod tests {
             TitleLowDiskSpace,
             MsgTempLowSpace,
             IncompleteTag,
-            BtnHelp,
-            BtnHistory,
             SearchCue,
             RootCue,
             ChkMirrorSync,
@@ -415,6 +404,24 @@ mod tests {
             DlgBrowse,
             PkgInstalledTag,
             BtnSyncFromBackup,
+            PreviewArchiveFolder,
+            PreviewTargetPath,
+            PreviewRestoreAction,
+            CmpIdentical,
+            CmpNone,
+            MenuLanguage,
+            MenuPackageTools,
+            BtnSettings,
+            BtnAddTarget,
+            BtnMore,
+            BtnFilterMenu,
+            BtnSnapshotMenu,
+            BtnSelectMenu,
+            WeekdayLabel,
+            CardAutoBackup,
+            EmptyRestoreHint,
+            BtnPwSet,
+            BtnPwOff,
         ];
         for lang in Lang::ALL {
             assert!(
@@ -731,5 +738,25 @@ mod tests {
             builtin_item_texts(Lang::En, "ssh").unwrap().short_name,
             builtin_item_texts(Lang::Vi, "ssh").unwrap().short_name
         );
+    }
+
+    #[test]
+    fn singular_plural_badges_and_drive_agnostic_help_across_locales() {
+        assert_eq!(fmt_badge_files(Lang::En, 1, false, "7 B"), "1 file, 7 B");
+        assert_eq!(fmt_badge_files(Lang::En, 2, false, "7 B"), "2 files, 7 B");
+        assert_eq!(fmt_badge_files(Lang::En, 1, true, "7 B"), "1+ files, +7 B");
+        assert_eq!(fmt_badge_files(Lang::De, 1, false, "7 B"), "1 Datei, 7 B");
+        assert_eq!(fmt_badge_files(Lang::Fr, 1, false, "7 B"), "1 fichier, 7 B");
+        let (ok, s) = fmt_copy_summary(Lang::En, "copied", 1, "10 B", 0, &[]);
+        assert!(ok && s == "copied (1 file, 10 B)");
+
+        for lang in Lang::ALL {
+            let help = tr(lang, K::HelpAboutBody);
+            assert!(
+                !help.contains("C:") && !help.contains("PBKDF2"),
+                "help copy for {:?} should be drive-agnostic and jargon-free",
+                lang
+            );
+        }
     }
 }

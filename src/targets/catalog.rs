@@ -1,13 +1,14 @@
 use std::fs;
-use std::path::Path;
 
 use crate::fs_ops::{probe_path, CACHE_DIR_EXCLUDES};
 use crate::i18n::{fmt_custom_entries, tr, Lang, K};
 use crate::theme::CellTone;
-use crate::win::{appdata_local, appdata_roaming, program_data, shell_folder, user_profile};
+use crate::win::{
+    appdata_local, appdata_roaming, hosts_file_path, program_data, shell_folder, user_profile,
+};
 
-use super::browsers::detect_chromium_profiles;
-use super::dev::find_steam_dir;
+use super::browsers::{detect_chromium_profiles, CHROMIUM_FILES};
+use super::dev::{find_steam_dir, terminal_ps_pairs};
 use super::system::list_wifi_ssids;
 use super::{BackupItem, ItemStrategy, ProbedItem};
 
@@ -273,7 +274,7 @@ pub fn build_builtin_items() -> Vec<BackupItem> {
         },
         BackupItem {
             id: "game_saves".into(),
-            display: "Game   | Game Saves (Saved Games, My Games, Wukong)".into(),
+            display: "Game   | Game Saves (Saved Games, My Games)".into(),
             category: "Gaming".into(),
             subdir: r"Gaming\Saves".into(),
             default_on: true,
@@ -284,11 +285,6 @@ pub fn build_builtin_items() -> Vec<BackupItem> {
                 pairs: vec![
                     ("SavedGames".into(), saved_games),
                     ("MyGames".into(), documents.join("My Games")),
-                    (
-                        "BlackMythWukong_Roaming".into(),
-                        roaming.join("BlackMythWukong"),
-                    ),
-                    ("BlackMythWukong_b1".into(), local.join("b1").join("Saved")),
                 ],
                 exclude_caches: true,
             },
@@ -453,7 +449,7 @@ pub fn build_builtin_items() -> Vec<BackupItem> {
             display: "Dev    | Gemini / Antigravity Config (.gemini)".into(),
             category: "Dev".into(),
             subdir: r"Dev\Gemini".into(),
-            default_on: true,
+            default_on: false,
             restorable: true,
             restore_note: "copy back".into(),
             needs_admin_restore: false,
@@ -478,7 +474,7 @@ pub fn build_builtin_items() -> Vec<BackupItem> {
             display: "Dev    | Home Dotfiles (.claude, .codex, .npmrc, .cargo, .wslconfig)".into(),
             category: "Dev".into(),
             subdir: r"Dev\Dotfiles".into(),
-            default_on: true,
+            default_on: false,
             restorable: true,
             restore_note: "copy back".into(),
             needs_admin_restore: false,
@@ -689,13 +685,20 @@ fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTo
         ItemStrategy::ChromiumBrowser { user_data_dir, .. } => {
             let profiles = detect_chromium_profiles(user_data_dir);
             if !profiles.is_empty() {
-                let bytes: u64 = profiles
+                let mut bytes: u64 = profiles
                     .iter()
                     .take(4)
                     .map(|prof| {
-                        probe_path(&user_data_dir.join(prof), CACHE_DIR_EXCLUDES, 120).bytes
+                        let pdir = user_data_dir.join(prof);
+                        CHROMIUM_FILES
+                            .iter()
+                            .map(|f| probe_path(&pdir.join(f), CACHE_DIR_EXCLUDES, 80).bytes)
+                            .sum::<u64>()
                     })
                     .sum();
+                if let Ok(m) = fs::metadata(user_data_dir.join("Local State")) {
+                    bytes = bytes.saturating_add(m.len());
+                }
                 (tr(lang, K::BadgeFound).into(), true, CellTone::Green, bytes)
             } else {
                 (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)
@@ -703,7 +706,7 @@ fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTo
         }
         ItemStrategy::GeckoBrowser { root_dir, .. } => {
             if root_dir.exists() {
-                let bytes = probe_path(&root_dir.join("Profiles"), CACHE_DIR_EXCLUDES, 150).bytes;
+                let bytes = probe_path(root_dir, CACHE_DIR_EXCLUDES, 250).bytes;
                 (tr(lang, K::BadgeFound).into(), true, CellTone::Green, bytes)
             } else {
                 (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)
@@ -723,8 +726,8 @@ fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTo
         }
         ItemStrategy::EnvVars => (tr(lang, K::BadgeReady).into(), true, CellTone::Green, 0),
         ItemStrategy::HostsFile => {
-            let p = Path::new(r"C:\Windows\System32\drivers\etc\hosts");
-            if let Ok(text) = fs::read_to_string(p) {
+            let p = hosts_file_path();
+            if let Ok(text) = fs::read_to_string(&p) {
                 let custom = text
                     .lines()
                     .filter(|l| {
@@ -767,32 +770,28 @@ fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTo
         ItemStrategy::NetworkRef => (tr(lang, K::BadgeReady).into(), true, CellTone::Green, 0),
         ItemStrategy::CodeEditor { user_dir, .. } => {
             if user_dir.exists() {
-                let bytes = probe_path(user_dir, CACHE_DIR_EXCLUDES, 150).bytes;
+                let bytes: u64 = ["settings.json", "keybindings.json", "snippets", "profiles"]
+                    .iter()
+                    .map(|sub| probe_path(&user_dir.join(sub), CACHE_DIR_EXCLUDES, 150).bytes)
+                    .sum();
                 (tr(lang, K::BadgeFound).into(), true, CellTone::Green, bytes)
             } else {
                 (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)
             }
         }
         ItemStrategy::TerminalAndPs => {
-            let wt = appdata_local()
-                .join("Packages")
-                .join("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
-                .join("LocalState")
-                .join("settings.json");
-            let docs = shell_folder("Personal", "Documents");
-            let ps7 = docs
-                .join("PowerShell")
-                .join("Microsoft.PowerShell_profile.ps1");
-            let ps5 = docs
-                .join("WindowsPowerShell")
-                .join("Microsoft.PowerShell_profile.ps1");
+            let pairs = terminal_ps_pairs();
+            let mut found = false;
             let mut bytes = 0u64;
-            for p in [&wt, &ps7, &ps5] {
-                if let Ok(m) = fs::metadata(p) {
-                    bytes = bytes.saturating_add(m.len());
+            for (_, p) in pairs {
+                if p.exists() {
+                    found = true;
+                    if let Ok(m) = fs::metadata(&p) {
+                        bytes = bytes.saturating_add(m.len());
+                    }
                 }
             }
-            if wt.exists() || ps7.exists() || ps5.exists() {
+            if found {
                 (tr(lang, K::BadgeFound).into(), true, CellTone::Green, bytes)
             } else {
                 (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)

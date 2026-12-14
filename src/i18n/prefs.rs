@@ -99,6 +99,7 @@ impl Lang {
         }
     }
 
+    #[cfg(test)]
     pub const fn index(self) -> usize {
         self as usize
     }

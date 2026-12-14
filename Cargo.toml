@@ -1,10 +1,10 @@
 [package]
 name = "rust-restore"
-version = "3.1.1"
+version = "3.2.0"
 edition = "2021"
 license = "MIT"
 readme = "README.md"
-description = "Rust Restore - Interactive Windows Backup & Restore GUI"
+description = "Rust Restore - Minimalist Windows Backup & Restore GUI & CLI"
 repository = "https://github.com/Tiendat99/RustRestore"
 keywords = ["windows", "backup", "restore", "portable", "gui"]
 categories = ["os::windows-apis", "filesystem"]
@@ -19,6 +19,7 @@ anyhow = "1"
 version = "0.59"
 features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinHttp",
@@ -30,6 +31,7 @@ features = [
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Registry",

@@ -125,16 +125,7 @@ pub struct GitHubRelease {
     #[serde(default)]
     pub body: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
-    pub html_url: Option<String>,
-    #[serde(default)]
     pub published_at: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub prerelease: bool,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub draft: bool,
     #[serde(default)]
     pub assets: Vec<GitHubAsset>,
 }
@@ -143,8 +134,6 @@ pub struct GitHubRelease {
 pub struct UpdateCheckInfo {
     pub current_version: String,
     pub latest_version: String,
-    #[allow(dead_code)]
-    pub tag_name: String,
     pub release_name: String,
     pub published_date: String,
     pub notes_preview: String,
@@ -217,14 +206,21 @@ pub fn parse_https_url(url: &str) -> Result<(String, u16, String)> {
         Some(idx) => {
             let (auth, tail) = rest.split_at(idx);
             let path = if tail.starts_with('/') {
-                tail.split('#').next().unwrap_or("/")
+                tail.split('#').next().unwrap_or("/").to_string()
+            } else if tail.starts_with('?') {
+                format!("/{}", tail.split('#').next().unwrap_or(""))
             } else {
-                "/"
+                "/".to_string()
             };
             (auth, path.to_string())
         }
         None => (rest, "/".to_string()),
     };
+    let (host, port) = authority_host_port(authority)?;
+    Ok((host, port, path_and_query))
+}
+
+fn authority_host_port(authority: &str) -> Result<(String, u16)> {
     if authority.is_empty() || authority.contains('@') {
         bail!("Invalid URL authority");
     }
@@ -241,7 +237,25 @@ pub fn parse_https_url(url: &str) -> Result<(String, u16, String)> {
     if host.is_empty() {
         bail!("Missing URL host");
     }
-    Ok((host, port, path_and_query))
+    Ok((host, port))
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String> {
+    let loc = location.trim();
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return Ok(loc.to_string());
+    }
+    let (host, port, _) = parse_https_url(current_url)?;
+    let origin = if port == 443 {
+        format!("https://{host}")
+    } else {
+        format!("https://{host}:{port}")
+    };
+    if loc.starts_with('/') {
+        Ok(format!("{origin}{loc}"))
+    } else {
+        Ok(format!("{origin}/{loc}"))
+    }
 }
 
 pub fn is_allowed_github_url(url: &str) -> bool {
@@ -329,6 +343,11 @@ pub fn parse_sha256sums(content: &str) -> HashMap<String, String> {
             .trim_start_matches(".\\")
             .to_ascii_lowercase();
         if !name.is_empty() {
+            if let Some(base) = name.rsplit(['/', '\\']).next() {
+                if base != name {
+                    out.entry(base.to_string()).or_insert_with(|| hash.clone());
+                }
+            }
             out.insert(name, hash);
         }
     }
@@ -349,12 +368,15 @@ fn select_release_assets(
         .filter(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
         .max_by_key(|a| {
             let lower = a.name.to_ascii_lowercase();
-            let mut score = 0u8;
+            let mut score: i16 = 0;
             if lower.contains("portable") {
                 score += 4;
             }
-            if lower.contains("win64") || lower.contains("x64") {
-                score += 2;
+            if lower.contains("win64") || lower.contains("x64") || lower.contains("x86_64") {
+                score += 4;
+            }
+            if lower.contains("arm64") || lower.contains("aarch64") || lower.contains("win32") {
+                score -= 8;
             }
             if lower.contains("rust-restore") {
                 score += 1;
@@ -480,45 +502,48 @@ fn query_redirect_location(req: *mut c_void) -> Option<String> {
 fn open_winhttp_request(
     url: &str,
     accept_header: Option<&str>,
+    cancel: Option<&CancelToken>,
 ) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle)> {
     const MAX_REDIRECTS: usize = 5;
-    let mut current_url = url.to_string();
-
-    for _hop in 0..=MAX_REDIRECTS {
-        if !is_allowed_github_url(&current_url) {
-            bail!("Blocked untrusted URL: {current_url}");
-        }
-        let (host, port, path) = parse_https_url(&current_url)?;
-        let ua = to_wide(&format!("RustRestore/{CURRENT_VERSION}"));
-
-        let mut session_raw = unsafe {
+    let ua = to_wide(&format!("RustRestore/{CURRENT_VERSION}"));
+    let mut session_raw = unsafe {
+        WinHttpOpen(
+            ua.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    };
+    if session_raw.is_null() {
+        session_raw = unsafe {
             WinHttpOpen(
                 ua.as_ptr(),
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                 std::ptr::null(),
                 std::ptr::null(),
                 0,
             )
         };
-        if session_raw.is_null() {
-            session_raw = unsafe {
-                WinHttpOpen(
-                    ua.as_ptr(),
-                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                    0,
-                )
-            };
-        }
-        if session_raw.is_null() {
-            bail!("WinHttpOpen failed (error {})", unsafe { GetLastError() });
-        }
-        let session = WinHttpHandle(session_raw);
-        unsafe {
-            WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 60_000);
-        }
+    }
+    if session_raw.is_null() {
+        bail!("WinHttpOpen failed (error {})", unsafe { GetLastError() });
+    }
+    let session = WinHttpHandle(session_raw);
+    unsafe {
+        WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 60_000);
+    }
 
+    let mut current_url = url.to_string();
+
+    for _hop in 0..=MAX_REDIRECTS {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            bail!("Operation cancelled");
+        }
+        if !is_allowed_github_url(&current_url) {
+            bail!("Blocked untrusted URL: {current_url}");
+        }
+        let (host, port, path) = parse_https_url(&current_url)?;
         let host_w = to_wide(&host);
         let conn_raw = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) };
         if conn_raw.is_null() {
@@ -579,6 +604,9 @@ fn open_winhttp_request(
                 GetLastError()
             });
         }
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            bail!("Operation cancelled");
+        }
 
         let recv = unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) };
         if recv == 0 {
@@ -591,10 +619,11 @@ fn open_winhttp_request(
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let loc = query_redirect_location(req.0)
                 .context("Redirect response missing valid Location header")?;
-            if !is_allowed_github_url(&loc) {
-                bail!("Blocked redirect to untrusted URL: {loc}");
+            let next_url = resolve_redirect_url(&current_url, &loc)?;
+            if !is_allowed_github_url(&next_url) {
+                bail!("Blocked redirect to untrusted URL: {next_url}");
             }
-            current_url = loc;
+            current_url = next_url;
             continue;
         }
 
@@ -630,20 +659,24 @@ fn query_http_status_and_len(req: *mut c_void) -> Result<(u32, Option<u64>)> {
         );
     }
 
-    let mut content_len: u32 = 0;
-    let mut len_sz: u32 = std::mem::size_of::<u32>() as u32;
+    let mut len_buf = [0u16; 32];
+    let mut len_bytes = (len_buf.len() * 2) as u32;
     let has_len = unsafe {
         WinHttpQueryHeaders(
             req,
-            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_QUERY_CONTENT_LENGTH,
             std::ptr::null(),
-            (&mut content_len as *mut u32).cast::<c_void>(),
-            &mut len_sz,
+            len_buf.as_mut_ptr().cast::<c_void>(),
+            &mut len_bytes,
             std::ptr::null_mut(),
         )
     };
-    let len_opt = if has_len != 0 && content_len > 0 {
-        Some(content_len as u64)
+    let len_opt = if has_len != 0 {
+        from_wide_buf(&len_buf)
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0)
     } else {
         None
     };
@@ -655,13 +688,17 @@ fn http_get_bytes(
     url: &str,
     accept_header: Option<&str>,
     max_bytes: usize,
+    cancel: Option<&CancelToken>,
 ) -> Result<(u32, Vec<u8>)> {
-    let (_session, _conn, req) = open_winhttp_request(url, accept_header)?;
+    let (_session, _conn, req) = open_winhttp_request(url, accept_header, cancel)?;
     let (status, _) = query_http_status_and_len(req.0)?;
     let mut body = Vec::new();
     let mut buf = [0u8; 32 * 1024];
 
     loop {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            bail!("Operation cancelled");
+        }
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
             bail!("WinHttpQueryDataAvailable failed (error {})", unsafe {
@@ -673,6 +710,9 @@ fn http_get_bytes(
         }
         let mut remaining = avail as usize;
         while remaining > 0 {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                bail!("Operation cancelled");
+            }
             let chunk = remaining.min(buf.len());
             let mut read: u32 = 0;
             if unsafe {
@@ -712,13 +752,13 @@ fn http_download_to_file(
     if !is_allowed_github_url(url) {
         bail!("Blocked untrusted download URL: {url}");
     }
-    let (_session, _conn, req) = open_winhttp_request(url, None)?;
+    let (_session, _conn, req) = open_winhttp_request(url, None, cancel)?;
     let (status, content_len) = query_http_status_and_len(req.0)?;
     if status != 200 {
         bail!("Download returned HTTP {status}");
     }
     if let Some(len) = content_len {
-        if len as usize > max_bytes {
+        if len > max_bytes as u64 {
             bail!("Download size ({len} bytes) exceeds limit");
         }
     }
@@ -727,8 +767,12 @@ fn http_download_to_file(
         .with_context(|| format!("Failed to create download file {}", dest.display()))?;
     let mut total_written: u64 = 0;
     let mut buf = [0u8; 64 * 1024];
+    let mut last_prog = std::time::Instant::now() - Duration::from_secs(1);
 
     loop {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            bail!("Update download cancelled");
+        }
         let mut avail: u32 = 0;
         if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
             bail!("WinHttpQueryDataAvailable failed (error {})", unsafe {
@@ -761,22 +805,31 @@ fn http_download_to_file(
             if read == 0 {
                 break;
             }
-            if total_written as usize + read as usize > max_bytes {
+            if total_written + (read as u64) > max_bytes as u64 {
                 bail!("Download exceeded {max_bytes} byte limit");
             }
             file.write_all(&buf[..read as usize])?;
             total_written += read as u64;
-            on_progress(total_written, content_len);
+            if last_prog.elapsed() >= Duration::from_millis(80) {
+                last_prog = std::time::Instant::now();
+                on_progress(total_written, content_len);
+            }
             remaining -= read as usize;
         }
     }
     file.flush()?;
+    on_progress(total_written, content_len);
     Ok(())
 }
 
-pub fn check_latest_release() -> Result<CheckOutcome> {
+pub fn check_latest_release_with_cancel(cancel: Option<&CancelToken>) -> Result<CheckOutcome> {
     let url = format!("https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}/releases/latest");
-    let (status, bytes) = http_get_bytes(&url, Some("application/vnd.github+json"), MAX_API_BYTES)?;
+    let (status, bytes) = http_get_bytes(
+        &url,
+        Some("application/vnd.github+json"),
+        MAX_API_BYTES,
+        cancel,
+    )?;
     if status == 404 {
         return Ok(CheckOutcome::NoReleasesYet);
     }
@@ -819,7 +872,6 @@ pub fn check_latest_release() -> Result<CheckOutcome> {
     Ok(CheckOutcome::Ready(Box::new(UpdateCheckInfo {
         current_version: CURRENT_VERSION.to_string(),
         latest_version,
-        tag_name: release.tag_name.clone(),
         release_name,
         published_date,
         notes_preview,
@@ -862,7 +914,7 @@ fn extract_zip_safe(
          try {{\r\n\
              foreach ($entry in $zip.Entries) {{\r\n\
                  if ([string]::IsNullOrEmpty($entry.Name)) {{ continue }}\r\n\
-                 if ($entry.FullName -match '(^|[\\\\/])\\.\\.([\\\\/]|$)') {{\r\n\
+                 if ($entry.FullName -match '(^|[\\\\/])(\\.\\.|CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\.[^\\\\/]*)?([\\\\/]|$)') {{\r\n\
                      throw \"Unsafe zip entry path: $($entry.FullName)\"\r\n\
                  }}\r\n\
                  $target = [System.IO.Path]::GetFullPath((Join-Path $destFull $entry.FullName))\r\n\
@@ -1013,7 +1065,8 @@ fn stage_and_spawn_helper(
          }}\r\n\
          Log 'Starting updated Rust Restore executable'\r\n\
          Start-Process -FilePath $targetExe -WorkingDirectory $installDir\r\n\
-         try {{ Remove-Item -LiteralPath $stageDir -Recurse -Force }} catch {{}}\r\n",
+         try {{ Remove-Item -LiteralPath $stageDir -Recurse -Force }} catch {{}}\r\n\
+         try {{ Remove-Item -LiteralPath $logFile -Force }} catch {{}}\r\n",
         target_exe = ps_quote(target_exe),
         install_dir = ps_quote(install_dir),
         new_dir = ps_quote(new_dir),
@@ -1078,7 +1131,8 @@ fn apply_update_sync(
     fs::create_dir_all(&stage_dir)?;
     let mut cleanup = StagingCleanupGuard::new(stage_dir.clone());
 
-    let (st, sum_bytes) = http_get_bytes(&sums_info.browser_download_url, None, MAX_API_BYTES)?;
+    let (st, sum_bytes) =
+        http_get_bytes(&sums_info.browser_download_url, None, MAX_API_BYTES, cancel)?;
     if st != 200 {
         bail!("Failed to download SHA256SUMS.txt (HTTP {st})");
     }
@@ -1163,9 +1217,9 @@ fn apply_update_sync(
     Ok(release.tag_name.clone())
 }
 
-pub fn spawn_check_update_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>) {
+pub fn spawn_check_update_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>, cancel: CancelToken) {
     thread::spawn(move || {
-        let res = check_latest_release().map_err(|e| format!("{e:#}"));
+        let res = check_latest_release_with_cancel(Some(&cancel)).map_err(|e| format!("{e:#}"));
         let _ = tx.send(WorkerEvent::UpdateCheckFinished(res));
         post_wakeup(hwnd_raw);
     });
@@ -1291,10 +1345,7 @@ mod tests {
             tag_name: "v2.2.0".into(),
             name: None,
             body: None,
-            html_url: None,
             published_at: None,
-            prerelease: false,
-            draft: false,
             assets: vec![
                 GitHubAsset {
                     name: "SHA256SUMS.txt".into(),
@@ -1339,10 +1390,7 @@ mod tests {
             tag_name: "v99.0.0".into(),
             name: None,
             body: None,
-            html_url: None,
             published_at: None,
-            prerelease: false,
-            draft: false,
             assets: vec![GitHubAsset {
                 name: "RUST-RESTORE-win64-portable.zip".into(),
                 browser_download_url: "https://github.com/a/b/releases/download/v99.0.0/p.zip"
@@ -1384,10 +1432,7 @@ mod tests {
             tag_name: "v99.0.0".into(),
             name: None,
             body: None,
-            html_url: None,
             published_at: None,
-            prerelease: false,
-            draft: false,
             assets: vec![
                 GitHubAsset {
                     name: "SHA256SUMS.txt".into(),
@@ -1420,10 +1465,7 @@ mod tests {
             tag_name: "v2.2.1".into(),
             name: None,
             body: None,
-            html_url: None,
             published_at: None,
-            prerelease: false,
-            draft: false,
             assets: vec![GitHubAsset {
                 name: "source.tar.gz".into(),
                 browser_download_url: "https://github.com/a/b/archive/v2.2.1.tar.gz".into(),

@@ -31,13 +31,38 @@ pub fn zeroize_bytes(buf: &mut [u8]) {
 }
 
 pub fn zeroize_string(s: &mut String) {
-    // SAFETY: Writing `0u8` bytes across the backing buffer leaves valid UTF-8 (all ASCII NULs)
-    // before `clear()` resets length to 0, preventing optimization removal of sensitive data.
+    // SAFETY: Overwriting the full allocated capacity `0..cap` with `0u8` leaves valid NUL bytes
+    // across both active text and spare capacity before `clear()` resets `len` to 0.
     unsafe {
-        let bytes = s.as_bytes_mut();
-        zeroize_bytes(bytes);
+        let vec = s.as_mut_vec();
+        let cap = vec.capacity();
+        let ptr = vec.as_mut_ptr();
+        for i in 0..cap {
+            std::ptr::write_volatile(ptr.add(i), 0);
+        }
     }
+    compiler_fence(Ordering::SeqCst);
     s.clear();
+}
+
+struct LocalAllocGuard {
+    ptr: *mut u8,
+    len: usize,
+    zeroize: bool,
+}
+
+impl Drop for LocalAllocGuard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: `self.ptr` was returned by DPAPI (`LocalAlloc`) and `len` matches `cbData`.
+            unsafe {
+                if self.zeroize && self.len > 0 {
+                    zeroize_bytes(std::slice::from_raw_parts_mut(self.ptr, self.len));
+                }
+                LocalFree(self.ptr.cast());
+            }
+        }
+    }
 }
 
 /// Wrapper for sensitive text that scrubs its heap buffer on drop.
@@ -51,11 +76,6 @@ impl SecretString {
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 }
 
@@ -175,7 +195,6 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 }
 
 /// Protect a secret UTF-8 string using current-user Windows DPAPI and encode as Base64.
-#[allow(dead_code)]
 pub fn dpapi_protect_str(secret: &str) -> Result<String> {
     if secret.is_empty() {
         bail!("Cannot DPAPI-protect empty secret");
@@ -190,7 +209,7 @@ pub fn dpapi_protect_str(secret: &str) -> Result<String> {
         pbData: std::ptr::null_mut(),
     };
     let desc = to_wide("RustRestoreAutoBackup");
-    // SAFETY: `in_blob` points to `raw`, `out_blob` receives a `LocalAlloc`-allocated buffer freed below.
+    // SAFETY: `in_blob` points to `raw`, `out_blob` receives a `LocalAlloc`-allocated buffer freed by `_guard`.
     let ok = unsafe {
         CryptProtectData(
             &in_blob,
@@ -206,12 +225,14 @@ pub fn dpapi_protect_str(secret: &str) -> Result<String> {
     if ok == 0 || out_blob.pbData.is_null() {
         bail!("CryptProtectData failed");
     }
-    // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes until `LocalFree`.
+    let _guard = LocalAllocGuard {
+        ptr: out_blob.pbData,
+        len: out_blob.cbData as usize,
+        zeroize: false,
+    };
+    // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes until `_guard` drops.
     let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    let encoded = b64_encode(slice);
-    // SAFETY: `out_blob.pbData` was allocated by `CryptProtectData` and must be freed via `LocalFree`.
-    unsafe { LocalFree(out_blob.pbData.cast()) };
-    Ok(encoded)
+    Ok(b64_encode(slice))
 }
 
 /// Unprotect a Base64-encoded Windows DPAPI blob back into a `SecretString`.
@@ -237,24 +258,29 @@ pub fn dpapi_unprotect_str(encoded: &str) -> Result<SecretString> {
             &mut out_blob,
         )
     };
+    zeroize_bytes(&mut cipher);
     if ok == 0 || out_blob.pbData.is_null() {
         bail!("CryptUnprotectData failed");
     }
-    // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes; we zeroize before `LocalFree`.
-    let res = unsafe {
-        let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
-        let text = String::from_utf8(slice.to_vec()).context("DPAPI payload is not UTF-8");
-        zeroize_bytes(slice);
-        LocalFree(out_blob.pbData.cast());
-        text
+    let _guard = LocalAllocGuard {
+        ptr: out_blob.pbData,
+        len: out_blob.cbData as usize,
+        zeroize: true,
     };
-    Ok(SecretString::new(res?))
+    // SAFETY: `out_blob.pbData` is valid for `out_blob.cbData` bytes; `_guard` zeroizes and frees it.
+    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    match String::from_utf8(slice.to_vec()) {
+        Ok(text) => Ok(SecretString::new(text)),
+        Err(err) => {
+            let mut bad_bytes = err.into_bytes();
+            zeroize_bytes(&mut bad_bytes);
+            bail!("DPAPI payload is not UTF-8")
+        }
+    }
 }
 
-#[allow(dead_code)]
 const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-#[allow(dead_code)]
 pub fn b64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -293,10 +319,16 @@ pub fn b64_decode(raw: &str) -> Result<Vec<u8>> {
             _ => bail!("Invalid Base64 character"),
         }
     };
-    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.as_chunks::<4>().0 {
+    let chunks = clean.as_chunks::<4>().0;
+    let chunk_count = chunks.len();
+    let mut out = Vec::with_capacity(chunk_count * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
         let pad = usize::from(chunk[2] == b'=') + usize::from(chunk[3] == b'=');
-        if chunk[0] == b'=' || chunk[1] == b'=' || (chunk[2] == b'=' && chunk[3] != b'=') {
+        if chunk[0] == b'='
+            || chunk[1] == b'='
+            || (chunk[2] == b'=' && chunk[3] != b'=')
+            || (pad > 0 && idx + 1 != chunk_count)
+        {
             bail!("Invalid Base64 padding");
         }
         let v0 = val(chunk[0])? as u32;
@@ -312,6 +344,9 @@ pub fn b64_decode(raw: &str) -> Result<Vec<u8>> {
             val(chunk[3])? as u32
         };
         let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        if (pad == 1 && (n & 0xFF) != 0) || (pad == 2 && (n & 0xFFFF) != 0) {
+            bail!("Non-canonical Base64 padding bits");
+        }
         out.push(((n >> 16) & 0xFF) as u8);
         if pad < 2 {
             out.push(((n >> 8) & 0xFF) as u8);
@@ -384,11 +419,11 @@ mod tests {
     #[test]
     fn secret_string_clone_is_empty_and_zeroize_bytes_work() {
         let empty = SecretString::default();
-        assert!(empty.is_empty());
+        assert!(empty.as_str().is_empty());
         assert_eq!(empty.as_str(), "");
 
         let s1 = SecretString::new("AlphaSecret#99".into());
-        assert!(!s1.is_empty());
+        assert!(!s1.as_str().is_empty());
         let s2 = s1.clone();
         assert_eq!(s2.as_str(), "AlphaSecret#99");
         assert_eq!(format!("{s2:?}"), "SecretString(***)");
@@ -433,6 +468,9 @@ mod tests {
         assert!(b64_decode("ab$=").is_err());
         assert!(b64_decode("a===").is_err());
         assert!(b64_decode("=abc").is_err());
+        assert!(b64_decode("AA==AAAA").is_err());
+        assert!(b64_decode("AB==").is_err());
+        assert!(b64_decode("AAB=").is_err());
     }
 
     #[test]

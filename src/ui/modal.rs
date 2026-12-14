@@ -14,19 +14,17 @@ use windows_sys::Win32::UI::Controls::{
     LVN_ITEMCHANGED, LVN_KEYDOWN, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, NMHDR,
     NMLISTVIEW, NMLVKEYDOWN, NM_CUSTOMDRAW, NM_DBLCLK,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetWindowLongPtrW, GetWindowRect, IsDialogMessageW, IsWindow, LoadCursorW,
-    MoveWindow, PeekMessageW, RegisterClassExW, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, TranslateMessage, BS_OWNERDRAW, CREATESTRUCTW, EN_CHANGE,
-    ES_AUTOHSCROLL, ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWLP_USERDATA,
-    GWLP_WNDPROC, HICON, HWND_TOP, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDOK, MB_ICONWARNING,
-    MINMAXINFO, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE,
-    WNDCLASSEXW, WNDPROC, WS_CAPTION, WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_SYSMENU, WS_TABSTOP,
-    WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
+    GetWindowLongPtrW, GetWindowRect, LoadCursorW, MoveWindow, RegisterClassExW, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, BS_OWNERDRAW, CREATESTRUCTW, EN_CHANGE, ES_AUTOHSCROLL,
+    ES_AUTOVSCROLL, ES_LEFT, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWLP_USERDATA, GWLP_WNDPROC,
+    HICON, HWND_TOP, ICON_BIG, ICON_SMALL, IDCANCEL, IDC_ARROW, IDOK, MB_ICONWARNING, MINMAXINFO,
+    SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SIZE, WNDCLASSEXW, WNDPROC, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::cng::zeroize_string;
@@ -39,14 +37,16 @@ use crate::theme::{
 };
 use crate::win::{browse_file_with_filter, browse_folder, to_wide};
 
-use super::controls::{attach_fluent_edit, paint_input_frames, preferred_ui_font_name, InputFrame};
+use super::controls::{
+    attach_fluent_edit, paint_input_frames, preferred_ui_font_name, search_clear_rect, InputFrame,
+};
 use super::win32::{
     attach_hover_button, clamp_rect_to_work_area, copy_text_to_clipboard, create_ctrl,
     get_window_text, init_listview_columns, is_hwnd_hovered, lv_add_row, lv_hittest_client_row,
     lv_is_checked, lv_set_checked, make_font, make_font_named, measure_text_width,
-    monitor_work_area, sc, set_cue_banner, set_edit_margins, set_enabled, set_window_text,
-    show_msg, track_mouse_leave, DC_HASDEFID, DM_GETDEFID, EM_SETLIMITTEXT, EM_SETPASSWORDCHAR,
-    WM_DPICHANGED_MSG,
+    monitor_work_area, pt_in_rect, run_modal_message_loop, sc, set_cue_banner, set_edit_margins,
+    set_enabled, set_window_text, show_msg, track_mouse_leave, DC_HASDEFID, DM_GETDEFID,
+    EM_SETLIMITTEXT, EM_SETPASSWORDCHAR, WM_DPICHANGED_MSG,
 };
 
 const ID_DLG_LIST: i32 = 501;
@@ -336,6 +336,11 @@ pub unsafe fn show_checklist_dialog(opts: ChecklistDialogOpts<'_>) -> Option<Vec
             modal_lv_subclass_proc as *const () as usize as isize,
         );
         mstate.orig_lv_proc = std::mem::transmute::<isize, WNDPROC>(orig);
+        init_listview_columns(
+            mstate.lv,
+            &[(opts.cols.0, 490), (opts.cols.1, 195)],
+            chrome.dpi,
+        );
         {
             let mut ciml = mstate.chk_iml;
             let mut riml = mstate.row_iml;
@@ -343,37 +348,10 @@ pub unsafe fn show_checklist_dialog(opts: ChecklistDialogOpts<'_>) -> Option<Vec
             mstate.chk_iml = ciml;
             mstate.row_iml = riml;
         }
-
-        init_listview_columns(
-            mstate.lv,
-            &[(opts.cols.0, 490), (opts.cols.1, 195)],
-            chrome.dpi,
-        );
         mstate.populate_rows();
         mstate.layout();
 
-        EnableWindow(chrome.parent, 0);
-        let mut msg: MSG = std::mem::zeroed();
-        while !mstate.done
-            && IsWindow(hwnd) != 0
-            && PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0
-            || (!mstate.done
-                && IsWindow(hwnd) != 0
-                && windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(
-                    &mut msg,
-                    std::ptr::null_mut(),
-                    0,
-                    0,
-                ) > 0)
-        {
-            if IsDialogMessageW(hwnd, &msg) == 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-
-        EnableWindow(chrome.parent, 1);
-        SetForegroundWindow(chrome.parent);
+        run_modal_message_loop(chrome.parent, hwnd, || !mstate.done);
         if mstate.chk_iml != 0 {
             ImageList_Destroy(mstate.chk_iml);
         }
@@ -589,7 +567,7 @@ impl ModalState {
                     self.edit_search,
                     x + sc(24, d),
                     pad + ed_y_off,
-                    (search_w - sc(30, d)).max(60),
+                    (search_w - sc(46, d)).max(60),
                     ed_h,
                     1,
                 );
@@ -597,7 +575,7 @@ impl ModalState {
                 let lv_w = (w - pad * 2).max(160);
                 let lv_h = (h - lv_y - btn_h - pad * 2).max(120);
                 MoveWindow(self.lv, pad, lv_y, lv_w, lv_h, 1);
-                let c1_w = sc(175, d);
+                let c1_w = sc(175, d).min((lv_w / 3).max(sc(110, d)));
                 let c0_w = (lv_w - c1_w - sc(26, d)).max(sc(180, d));
                 SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, 0, c0_w as LPARAM);
                 SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, 1, c1_w as LPARAM);
@@ -625,7 +603,7 @@ impl ModalState {
                     self.edit_search,
                     pad + sc(24, d),
                     y2 + ed_y_off,
-                    (sw - sc(30, d)).max(60),
+                    (sw - sc(46, d)).max(60),
                     ed_h,
                     1,
                 );
@@ -633,7 +611,7 @@ impl ModalState {
                 let lv_w = (w - pad * 2).max(160);
                 let lv_h = (h - lv_y - btn_h - pad * 2).max(120);
                 MoveWindow(self.lv, pad, lv_y, lv_w, lv_h, 1);
-                let c1_w = sc(175, d);
+                let c1_w = sc(175, d).min((lv_w / 3).max(sc(110, d)));
                 let c0_w = (lv_w - c1_w - sc(26, d)).max(sc(180, d));
                 SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, 0, c0_w as LPARAM);
                 SendMessageW(self.lv, LVM_SETCOLUMNWIDTH, 1, c1_w as LPARAM);
@@ -783,7 +761,7 @@ unsafe extern "system" fn modal_wnd_proc(
                 hwnd,
                 cs.hInstance,
                 "BUTTON",
-                tr(lang, K::DlgCancel),
+                tr(lang, K::BtnCancel),
                 WS_TABSTOP | BS_OWNERDRAW as u32,
                 ID_DLG_CANCEL,
                 mstate.font_ui,
@@ -813,6 +791,7 @@ unsafe extern "system" fn modal_wnd_proc(
         let mstate = &mut *ptr;
 
         match msg {
+            DM_GETDEFID => ((DC_HASDEFID & 0xFFFF) << 16) | (ID_DLG_OK as LRESULT),
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
                 let work = monitor_work_area(hwnd);
@@ -856,6 +835,7 @@ unsafe extern "system" fn modal_wnd_proc(
                     if !old_f.is_null() {
                         DeleteObject(old_f);
                     }
+                    set_edit_margins(mstate.edit_search, new_dpi);
                     let mut ciml = mstate.chk_iml;
                     let mut riml = mstate.row_iml;
                     apply_listview_theme(mstate.lv, &mstate.theme, new_dpi, &mut ciml, &mut riml);
@@ -880,6 +860,18 @@ unsafe extern "system" fn modal_wnd_proc(
                 GetClientRect(hwnd, &mut rc);
                 FillRect(wparam as HDC, &rc, mstate.theme.br_main);
                 1
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let crc = search_clear_rect(&mstate.search_frame, mstate.dpi);
+                if pt_in_rect(&crc, x, y) && !get_window_text(mstate.edit_search).is_empty() {
+                    set_window_text(mstate.edit_search, "");
+                    SetFocus(mstate.edit_search);
+                    mstate.populate_rows();
+                    InvalidateRect(hwnd, &mstate.search_frame, 0);
+                }
+                0
             }
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -961,23 +953,26 @@ unsafe extern "system" fn modal_wnd_proc(
                         mstate.populate_rows();
                     }
                     ID_DLG_ADD_DIR => {
-                        if let Some(p) =
-                            browse_folder(hwnd as isize, tr(mstate.lang, K::DlgSelectAddFolder))
-                        {
-                            mstate.add_custom_path(p, 500);
+                        let prompt_title = tr(mstate.lang, K::DlgSelectAddFolder);
+                        let _ = mstate;
+                        if let Some(p) = browse_folder(hwnd as isize, prompt_title) {
+                            (&mut *ptr).add_custom_path(p, 500);
                         }
                     }
                     ID_DLG_ADD_FILE => {
-                        if let Some(p) = browse_file_with_filter(
-                            hwnd as isize,
+                        let (prompt_title, filter_all) = (
                             tr(mstate.lang, K::DlgSelectAddFile),
                             tr(mstate.lang, K::FileFilterAll),
-                        ) {
-                            mstate.add_custom_path(p, 10);
+                        );
+                        let _ = mstate;
+                        if let Some(p) =
+                            browse_file_with_filter(hwnd as isize, prompt_title, filter_all)
+                        {
+                            (&mut *ptr).add_custom_path(p, 10);
                         }
                     }
                     ID_DLG_REMOVE => mstate.remove_selected_rows(),
-                    ID_DLG_OK => {
+                    ID_DLG_OK | IDOK => {
                         mstate.accepted = true;
                         mstate.done = true;
                         DestroyWindow(hwnd);
@@ -1165,8 +1160,14 @@ struct PromptState {
     confirm_mode: bool,
     browse_folder: bool,
     show_pw: bool,
+    lbl_msg: HWND,
+    lbl_confirm: HWND,
     edit1: HWND,
     edit2: HWND,
+    last_edit: HWND,
+    btn_browse: HWND,
+    btn_ok: HWND,
+    btn_cancel: HWND,
     edit1_frame: RECT,
     edit2_frame: RECT,
     chk_show: HWND,
@@ -1261,8 +1262,14 @@ unsafe fn show_prompt_dialog(opts: PromptDialogOpts<'_>) -> Option<String> {
             confirm_mode: opts.confirm_mode,
             browse_folder: opts.browse_folder,
             show_pw: false,
+            lbl_msg: std::ptr::null_mut(),
+            lbl_confirm: std::ptr::null_mut(),
             edit1: std::ptr::null_mut(),
             edit2: std::ptr::null_mut(),
+            last_edit: std::ptr::null_mut(),
+            btn_browse: std::ptr::null_mut(),
+            btn_ok: std::ptr::null_mut(),
+            btn_cancel: std::ptr::null_mut(),
             edit1_frame: zero_rc,
             edit2_frame: zero_rc,
             chk_show: std::ptr::null_mut(),
@@ -1321,24 +1328,7 @@ unsafe fn show_prompt_dialog(opts: PromptDialogOpts<'_>) -> Option<String> {
         apply_window_dark_mode(hwnd, &pstate.theme);
         SetFocus(pstate.edit1);
 
-        EnableWindow(chrome.parent, 0);
-        let mut msg: MSG = std::mem::zeroed();
-        while !pstate.done
-            && IsWindow(hwnd) != 0
-            && windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(
-                &mut msg,
-                std::ptr::null_mut(),
-                0,
-                0,
-            ) > 0
-        {
-            if IsDialogMessageW(hwnd, &msg) == 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        EnableWindow(chrome.parent, 1);
-        SetForegroundWindow(chrome.parent);
+        run_modal_message_loop(chrome.parent, hwnd, || !pstate.done);
         DeleteObject(pstate.font_ui);
         pstate.result
     }
@@ -1380,6 +1370,106 @@ impl PromptState {
             DestroyWindow(hwnd);
         }
     }
+
+    unsafe fn layout(&mut self, hwnd: HWND) {
+        let d = self.dpi;
+        // SAFETY: Repositions Prompt dialog controls cleanly on `WM_CREATE` or `WM_DPICHANGED_MSG`.
+        unsafe {
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let cw = rc.right - rc.left;
+            let ch = rc.bottom - rc.top;
+            let pad = sc(14, d);
+            let inner_w = (cw - pad * 2).max(160);
+            MoveWindow(self.lbl_msg, pad, pad, inner_w, sc(36, d), 1);
+
+            let ed_box_h = sc(28, d);
+            let ed_in_h = sc(18, d);
+            let ed_y_off = ((ed_box_h - ed_in_h) / 2).max(2);
+            let y_e1 = pad + sc(40, d);
+            let mut browse_w = 0;
+            if !self.btn_browse.is_null() {
+                let b_txt = tr(self.lang, K::DlgBrowse);
+                let bw = (measure_text_width(self.btn_browse, self.font_ui, b_txt) + sc(20, d))
+                    .max(sc(86, d));
+                MoveWindow(self.btn_browse, pad + inner_w - bw, y_e1, bw, ed_box_h, 1);
+                browse_w = bw + sc(6, d);
+            }
+            let e1_box_w = (inner_w - browse_w).max(sc(140, d));
+            self.edit1_frame = RECT {
+                left: pad,
+                top: y_e1,
+                right: pad + e1_box_w,
+                bottom: y_e1 + ed_box_h,
+            };
+            MoveWindow(
+                self.edit1,
+                pad + sc(6, d),
+                y_e1 + ed_y_off,
+                (e1_box_w - sc(12, d)).max(80),
+                ed_in_h,
+                1,
+            );
+
+            let mut y_after = y_e1 + ed_box_h + sc(8, d);
+            if !self.lbl_confirm.is_null() && !self.edit2.is_null() {
+                MoveWindow(self.lbl_confirm, pad, y_after, inner_w, sc(18, d), 1);
+                let y_e2 = y_after + sc(20, d);
+                self.edit2_frame = RECT {
+                    left: pad,
+                    top: y_e2,
+                    right: pad + inner_w,
+                    bottom: y_e2 + ed_box_h,
+                };
+                MoveWindow(
+                    self.edit2,
+                    pad + sc(6, d),
+                    y_e2 + ed_y_off,
+                    (inner_w - sc(12, d)).max(80),
+                    ed_in_h,
+                    1,
+                );
+                y_after = y_e2 + ed_box_h + sc(8, d);
+            }
+
+            if !self.chk_show.is_null() {
+                let chk_w = if self.confirm_mode {
+                    inner_w / 2
+                } else {
+                    inner_w
+                };
+                MoveWindow(self.chk_show, pad, y_after, chk_w, sc(22, d), 1);
+                if !self.lbl_strength.is_null() {
+                    MoveWindow(
+                        self.lbl_strength,
+                        pad + chk_w + sc(8, d),
+                        y_after + sc(2, d),
+                        (inner_w - chk_w - sc(8, d)).max(80),
+                        sc(20, d),
+                        1,
+                    );
+                }
+            }
+
+            let btn_h = sc(28, d);
+            let y_btn = ch - pad - btn_h;
+            let cancel_txt = tr(self.lang, K::BtnCancel);
+            let ok_txt = tr(self.lang, K::DlgOk);
+            let btn_w = sc(88, d)
+                .max(measure_text_width(self.btn_cancel, self.font_ui, cancel_txt) + sc(22, d))
+                .max(measure_text_width(self.btn_ok, self.font_ui, ok_txt) + sc(22, d));
+            MoveWindow(self.btn_cancel, cw - pad - btn_w, y_btn, btn_w, btn_h, 1);
+            MoveWindow(
+                self.btn_ok,
+                cw - pad - btn_w * 2 - sc(8, d),
+                y_btn,
+                btn_w,
+                btn_h,
+                1,
+            );
+            InvalidateRect(hwnd, std::ptr::null(), 1);
+        }
+    }
 }
 
 unsafe extern "system" fn prompt_wnd_proc(
@@ -1395,15 +1485,7 @@ unsafe extern "system" fn prompt_wnd_proc(
             let st = &mut *(cs.lpCreateParams as *mut PromptState);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, st as *mut PromptState as isize);
 
-            let d = st.dpi;
-            let mut rc: RECT = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rc);
-            let cw = rc.right - rc.left;
-            let ch = rc.bottom - rc.top;
-            let pad = sc(14, d);
-            let inner_w = cw - pad * 2;
-
-            let lbl = create_ctrl(
+            st.lbl_msg = create_ctrl(
                 hwnd,
                 cs.hInstance,
                 "STATIC",
@@ -1412,20 +1494,14 @@ unsafe extern "system" fn prompt_wnd_proc(
                 0,
                 st.font_ui,
             );
-            MoveWindow(lbl, pad, pad, inner_w, sc(36, d), 1);
 
             let mut edit_st = WS_TABSTOP | (ES_LEFT | ES_AUTOHSCROLL) as u32;
             if st.password_mode {
                 edit_st |= ES_PASSWORD as u32;
             }
-            let ed_box_h = sc(28, d);
-            let ed_in_h = sc(18, d);
-            let ed_y_off = ((ed_box_h - ed_in_h) / 2).max(2);
-            let y_e1 = pad + sc(40, d);
-            let mut browse_w = 0;
             if st.browse_folder {
                 let b_txt = tr(st.lang, K::DlgBrowse);
-                let b_hwnd = create_ctrl(
+                st.btn_browse = create_ctrl(
                     hwnd,
                     cs.hInstance,
                     "BUTTON",
@@ -1434,12 +1510,8 @@ unsafe extern "system" fn prompt_wnd_proc(
                     ID_PM_BROWSE,
                     st.font_ui,
                 );
-                attach_hover_button(b_hwnd);
-                let bw = (measure_text_width(b_hwnd, st.font_ui, b_txt) + sc(20, d)).max(sc(86, d));
-                MoveWindow(b_hwnd, pad + inner_w - bw, y_e1, bw, ed_box_h, 1);
-                browse_w = bw + sc(6, d);
+                attach_hover_button(st.btn_browse);
             }
-            let e1_box_w = (inner_w - browse_w).max(sc(140, d));
             st.edit1 = create_ctrl(
                 hwnd,
                 cs.hInstance,
@@ -1449,26 +1521,12 @@ unsafe extern "system" fn prompt_wnd_proc(
                 ID_PM_EDIT1,
                 st.font_ui,
             );
+            st.last_edit = st.edit1;
             attach_fluent_edit(st.edit1, hwnd);
-            set_edit_margins(st.edit1, d);
-            st.edit1_frame = RECT {
-                left: pad,
-                top: y_e1,
-                right: pad + e1_box_w,
-                bottom: y_e1 + ed_box_h,
-            };
-            MoveWindow(
-                st.edit1,
-                pad + sc(6, d),
-                y_e1 + ed_y_off,
-                (e1_box_w - sc(12, d)).max(80),
-                ed_in_h,
-                1,
-            );
+            set_edit_margins(st.edit1, st.dpi);
 
-            let mut y_after = y_e1 + ed_box_h + sc(8, d);
             if st.confirm_mode {
-                let lbl2 = create_ctrl(
+                st.lbl_confirm = create_ctrl(
                     hwnd,
                     cs.hInstance,
                     "STATIC",
@@ -1477,7 +1535,6 @@ unsafe extern "system" fn prompt_wnd_proc(
                     0,
                     st.font_ui,
                 );
-                MoveWindow(lbl2, pad, y_after, inner_w, sc(18, d), 1);
                 st.edit2 = create_ctrl(
                     hwnd,
                     cs.hInstance,
@@ -1488,23 +1545,7 @@ unsafe extern "system" fn prompt_wnd_proc(
                     st.font_ui,
                 );
                 attach_fluent_edit(st.edit2, hwnd);
-                set_edit_margins(st.edit2, d);
-                let y_e2 = y_after + sc(20, d);
-                st.edit2_frame = RECT {
-                    left: pad,
-                    top: y_e2,
-                    right: pad + inner_w,
-                    bottom: y_e2 + ed_box_h,
-                };
-                MoveWindow(
-                    st.edit2,
-                    pad + sc(6, d),
-                    y_e2 + ed_y_off,
-                    (inner_w - sc(12, d)).max(80),
-                    ed_in_h,
-                    1,
-                );
-                y_after = y_e2 + ed_box_h + sc(8, d);
+                set_edit_margins(st.edit2, st.dpi);
             }
 
             if st.password_mode {
@@ -1517,12 +1558,6 @@ unsafe extern "system" fn prompt_wnd_proc(
                     ID_PM_SHOW_PW,
                     st.font_ui,
                 );
-                let chk_w = if st.confirm_mode {
-                    inner_w / 2
-                } else {
-                    inner_w
-                };
-                MoveWindow(st.chk_show, pad, y_after, chk_w, sc(22, d), 1);
 
                 if st.confirm_mode {
                     st.lbl_strength = create_ctrl(
@@ -1534,22 +1569,12 @@ unsafe extern "system" fn prompt_wnd_proc(
                         ID_PM_STRENGTH,
                         st.font_ui,
                     );
-                    MoveWindow(
-                        st.lbl_strength,
-                        pad + chk_w + sc(8, d),
-                        y_after + sc(2, d),
-                        inner_w - chk_w - sc(8, d),
-                        sc(20, d),
-                        1,
-                    );
                 }
             }
 
-            let btn_h = sc(28, d);
-            let y_btn = ch - pad - btn_h;
-            let cancel_txt = tr(st.lang, K::DlgCancel);
+            let cancel_txt = tr(st.lang, K::BtnCancel);
             let ok_txt = tr(st.lang, K::DlgOk);
-            let cancel = create_ctrl(
+            st.btn_cancel = create_ctrl(
                 hwnd,
                 cs.hInstance,
                 "BUTTON",
@@ -1558,7 +1583,7 @@ unsafe extern "system" fn prompt_wnd_proc(
                 ID_PM_CANCEL,
                 st.font_ui,
             );
-            let ok = create_ctrl(
+            st.btn_ok = create_ctrl(
                 hwnd,
                 cs.hInstance,
                 "BUTTON",
@@ -1567,13 +1592,9 @@ unsafe extern "system" fn prompt_wnd_proc(
                 ID_PM_OK,
                 st.font_ui,
             );
-            attach_hover_button(cancel);
-            attach_hover_button(ok);
-            let btn_w = sc(88, d)
-                .max(measure_text_width(cancel, st.font_ui, cancel_txt) + sc(22, d))
-                .max(measure_text_width(ok, st.font_ui, ok_txt) + sc(22, d));
-            MoveWindow(cancel, cw - pad - btn_w, y_btn, btn_w, btn_h, 1);
-            MoveWindow(ok, cw - pad - btn_w * 2 - sc(8, d), y_btn, btn_w, btn_h, 1);
+            attach_hover_button(st.btn_cancel);
+            attach_hover_button(st.btn_ok);
+            st.layout(hwnd);
             return 0;
         }
 
@@ -1585,6 +1606,48 @@ unsafe extern "system" fn prompt_wnd_proc(
 
         match msg {
             DM_GETDEFID => ((DC_HASDEFID & 0xFFFF) << 16) | (ID_PM_OK as LRESULT),
+            WM_DPICHANGED_MSG => {
+                let new_dpi = (wparam & 0xFFFF) as u32;
+                if new_dpi >= 72 {
+                    st.dpi = new_dpi;
+                    let old_f = st.font_ui;
+                    st.font_ui = make_font_named(preferred_ui_font_name(), 9, FW_NORMAL, new_dpi);
+                    for ctl in [
+                        st.lbl_msg,
+                        st.lbl_confirm,
+                        st.edit1,
+                        st.edit2,
+                        st.chk_show,
+                        st.lbl_strength,
+                        st.btn_browse,
+                        st.btn_ok,
+                        st.btn_cancel,
+                    ] {
+                        if !ctl.is_null() {
+                            SendMessageW(ctl, WM_SETFONT, st.font_ui as WPARAM, 1);
+                        }
+                    }
+                    if !old_f.is_null() {
+                        DeleteObject(old_f);
+                    }
+                    set_edit_margins(st.edit1, new_dpi);
+                    if !st.edit2.is_null() {
+                        set_edit_margins(st.edit2, new_dpi);
+                    }
+                    let sr = &*(lparam as *const RECT);
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        sr.left,
+                        sr.top,
+                        sr.right - sr.left,
+                        sr.bottom - sr.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    st.layout(hwnd);
+                }
+                0
+            }
             WM_ERASEBKGND => {
                 let mut rc: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rc);
@@ -1665,10 +1728,13 @@ unsafe extern "system" fn prompt_wnd_proc(
                 let code = ((wparam >> 16) & 0xFFFF) as u32;
                 match id {
                     ID_PM_EDIT1 if code == EN_CHANGE => st.update_strength_label(),
+                    ID_PM_EDIT1 if code == 0x0100 => st.last_edit = st.edit1,
+                    ID_PM_EDIT2 if code == 0x0100 => st.last_edit = st.edit2,
                     ID_PM_BROWSE => {
-                        if let Some(dir) =
-                            browse_folder(hwnd as isize, tr(st.lang, K::DlgSelectAddFolder))
-                        {
+                        let prompt_title = tr(st.lang, K::DlgSelectAddFolder);
+                        let _ = st;
+                        if let Some(dir) = browse_folder(hwnd as isize, prompt_title) {
+                            let st = &mut *ptr;
                             set_window_text(st.edit1, &dir.to_string_lossy());
                             SetFocus(st.edit1);
                         }
@@ -1683,39 +1749,54 @@ unsafe extern "system" fn prompt_wnd_proc(
                             InvalidateRect(st.edit2, std::ptr::null(), 1);
                         }
                         InvalidateRect(st.chk_show, std::ptr::null(), 1);
-                        SetFocus(st.edit1);
+                        let target_focus = if !st.last_edit.is_null() {
+                            st.last_edit
+                        } else {
+                            st.edit1
+                        };
+                        SetFocus(target_focus);
                     }
                     ID_PM_OK | IDOK => {
                         let mut v1 = get_window_text(st.edit1);
                         let mut err_chrome = st.chrome;
                         err_chrome.parent = hwnd;
-                        if st.password_mode && v1.is_empty() {
+                        let (lang, pw_mode, conf_mode, e1, e2) = (
+                            st.lang,
+                            st.password_mode,
+                            st.confirm_mode,
+                            st.edit1,
+                            st.edit2,
+                        );
+                        if pw_mode && v1.is_empty() {
                             zeroize_string(&mut v1);
+                            let _ = st;
                             show_msg(
                                 err_chrome,
-                                tr(st.lang, K::TitlePwRequired),
-                                tr(st.lang, K::MsgEnterPw),
+                                tr(lang, K::TitlePwRequired),
+                                tr(lang, K::MsgEnterPw),
                                 MB_ICONWARNING,
                             );
-                            SetFocus(st.edit1);
+                            SetFocus(e1);
                             return 0;
                         }
-                        if st.confirm_mode {
-                            let mut v2 = get_window_text(st.edit2);
+                        if conf_mode {
+                            let mut v2 = get_window_text(e2);
                             let mismatch = v1 != v2;
                             zeroize_string(&mut v2);
                             if mismatch {
                                 zeroize_string(&mut v1);
+                                let _ = st;
                                 show_msg(
                                     err_chrome,
-                                    tr(st.lang, K::TitlePwMismatch),
-                                    tr(st.lang, K::MsgPwMismatch),
+                                    tr(lang, K::TitlePwMismatch),
+                                    tr(lang, K::MsgPwMismatch),
                                     MB_ICONWARNING,
                                 );
-                                SetFocus(st.edit2);
+                                SetFocus(e2);
                                 return 0;
                             }
                         }
+                        let st = &mut *ptr;
                         st.result = Some(v1);
                         st.done = true;
                         st.wipe_and_destroy(hwnd);
@@ -1832,24 +1913,7 @@ pub unsafe fn show_text_viewer_dialog(chrome: DialogChrome, title: &str, body: &
         apply_window_dark_mode(hwnd, &st.theme);
         st.layout();
 
-        EnableWindow(chrome.parent, 0);
-        let mut msg: MSG = std::mem::zeroed();
-        while !st.done
-            && IsWindow(hwnd) != 0
-            && windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW(
-                &mut msg,
-                std::ptr::null_mut(),
-                0,
-                0,
-            ) > 0
-        {
-            if IsDialogMessageW(hwnd, &msg) == 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        EnableWindow(chrome.parent, 1);
-        SetForegroundWindow(chrome.parent);
+        run_modal_message_loop(chrome.parent, hwnd, || !st.done);
         DeleteObject(st.font_ui);
         DeleteObject(st.font_mono);
     }
@@ -1965,6 +2029,7 @@ unsafe extern "system" fn viewer_wnd_proc(
         let st = &mut *ptr;
 
         match msg {
+            DM_GETDEFID => ((DC_HASDEFID & 0xFFFF) << 16) | (ID_VW_CLOSE as LRESULT),
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(lparam as *mut MINMAXINFO);
                 let work = monitor_work_area(hwnd);

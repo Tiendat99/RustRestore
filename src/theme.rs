@@ -22,8 +22,8 @@ use windows_sys::Win32::UI::Controls::{
     HDI_TEXT, HDM_GETITEMCOUNT, HDM_GETITEMRECT, HDM_GETITEMW, HIMAGELIST, ILC_COLOR32,
     LVIS_SELECTED, LVITEMW, LVM_GETHEADER, LVM_GETITEMSTATE, LVM_GETITEMTEXTW, LVM_SETBKCOLOR,
     LVM_SETIMAGELIST, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVSIL_STATE, NMCUSTOMDRAW,
-    NMLVCUSTOMDRAW, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, PBM_SETBARCOLOR, PBM_SETBKCOLOR,
-    TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_GETITEMW,
+    NMLVCUSTOMDRAW, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, TCIF_TEXT, TCITEMW, TCM_GETCURSEL,
+    TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_GETITEMW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowTextLengthW, GetWindowTextW, SendMessageW,
@@ -570,13 +570,87 @@ pub unsafe fn apply_listview_theme(
     }
 }
 
-pub unsafe fn apply_progress_theme(pb: HWND, theme: &Theme) {
-    // SAFETY: `pb` is a valid progress bar control handle.
-    unsafe {
-        set_window_theme(pb, None);
-        SendMessageW(pb, PBM_SETBKCOLOR, 0, theme.bg_elevated as LPARAM);
-        SendMessageW(pb, PBM_SETBARCOLOR, 0, theme.fg_accent as LPARAM);
-        InvalidateRect(pb, std::ptr::null(), 1);
+/// RAII offscreen back-buffer DC that blits to `screen_dc` and releases GDI handles on drop.
+pub struct DoubleBufferDC {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    mem_bm: *mut c_void,
+    old_bm: *mut c_void,
+    pub hdc: HDC,
+    w: i32,
+    h: i32,
+}
+
+impl DoubleBufferDC {
+    /// Allocate an offscreen bitmap DC matching `(w, h)`, falling back to `screen_dc` on zero/error.
+    pub unsafe fn new(screen_dc: HDC, w: i32, h: i32) -> Self {
+        if w > 0 && h > 0 {
+            // SAFETY: Standard offscreen memory DC creation tied to caller's valid `screen_dc`.
+            unsafe {
+                let mdc = CreateCompatibleDC(screen_dc);
+                let mbm = CreateCompatibleBitmap(screen_dc, w, h);
+                if !mdc.is_null() && !mbm.is_null() {
+                    let obm = SelectObject(mdc, mbm);
+                    return Self {
+                        screen_dc,
+                        mem_dc: mdc,
+                        mem_bm: mbm,
+                        old_bm: obm,
+                        hdc: mdc,
+                        w,
+                        h,
+                    };
+                }
+                if !mbm.is_null() {
+                    DeleteObject(mbm);
+                }
+                if !mdc.is_null() {
+                    DeleteDC(mdc);
+                }
+            }
+        }
+        Self {
+            screen_dc,
+            mem_dc: std::ptr::null_mut(),
+            mem_bm: std::ptr::null_mut(),
+            old_bm: std::ptr::null_mut(),
+            hdc: screen_dc,
+            w,
+            h,
+        }
+    }
+
+    /// Blit offscreen surface back onto `screen_dc` once drawing completes.
+    pub unsafe fn present(self) {
+        // SAFETY: `mem_dc` holds completed frame matching `(w, h)`.
+        unsafe {
+            if !self.mem_dc.is_null() {
+                BitBlt(
+                    self.screen_dc,
+                    0,
+                    0,
+                    self.w,
+                    self.h,
+                    self.mem_dc,
+                    0,
+                    0,
+                    SRCCOPY,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for DoubleBufferDC {
+    fn drop(&mut self) {
+        if !self.mem_dc.is_null() {
+            // SAFETY: Restores original GDI selection before deleting offscreen bitmap and DC.
+            unsafe {
+                SelectObject(self.mem_dc, self.old_bm);
+                DeleteObject(self.mem_bm);
+                DeleteDC(self.mem_dc);
+            }
+        }
     }
 }
 
@@ -1022,34 +1096,8 @@ pub unsafe fn paint_tab_control(
 
         let w = (rc.right - rc.left).max(0);
         let h = (rc.bottom - rc.top).max(0);
-        let (mem_dc, mem_bm, old_bm, hdc) = if w > 0 && h > 0 {
-            let mdc = CreateCompatibleDC(screen_dc);
-            let mbm = CreateCompatibleBitmap(screen_dc, w, h);
-            if !mdc.is_null() && !mbm.is_null() {
-                let obm = SelectObject(mdc, mbm);
-                (mdc, mbm, obm, mdc)
-            } else {
-                if !mbm.is_null() {
-                    DeleteObject(mbm);
-                }
-                if !mdc.is_null() {
-                    DeleteDC(mdc);
-                }
-                (
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    screen_dc,
-                )
-            }
-        } else {
-            (
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                screen_dc,
-            )
-        };
+        let buf = DoubleBufferDC::new(screen_dc, w, h);
+        let hdc = buf.hdc;
 
         FillRect(hdc, &rc, theme.br_main);
 
@@ -1090,7 +1138,7 @@ pub unsafe fn paint_tab_control(
             );
         }
 
-        // Rounded Content Card (Tabs 0 & 1 get bg_surface card; Tab 2 floats 3 inner cards on bg_main)
+        // Rounded Content Card (Tabs 0 & 1 get bg_surface card; Tab 2 floats centered card on bg_main)
         let pane_top = strip_bottom + sc(6, dpi);
         if pane_top < rc.bottom && cur != 2 {
             let pane_rc = RECT {
@@ -1192,12 +1240,7 @@ pub unsafe fn paint_tab_control(
             SelectObject(hdc, old_font);
         }
 
-        if !mem_dc.is_null() {
-            BitBlt(screen_dc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            SelectObject(mem_dc, old_bm);
-            DeleteObject(mem_bm);
-            DeleteDC(mem_dc);
-        }
+        buf.present();
 
         EndPaint(tab, &ps);
     }
@@ -1527,7 +1570,7 @@ pub unsafe fn handle_listview_customdraw(
                             theme.fg_text
                         }
                     }
-                    1 => theme.fg_accent,
+                    1 => theme.fg_muted,
                     2 => tone_color(row_tones(row.max(0) as usize).0),
                     _ => tone_color(row_tones(row.max(0) as usize).1),
                 };

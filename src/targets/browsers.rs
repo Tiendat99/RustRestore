@@ -81,8 +81,9 @@ fn chromium_item_allowed(subkeys: Option<&HashSet<String>>, item: &str) -> bool 
     let Some(set) = subkeys else {
         return true;
     };
-    let has_any_part = set.iter().any(|k| k.starts_with("part::"));
-    if !has_any_part {
+    let parts_active =
+        set.contains("__chromium_parts_active") || set.iter().any(|k| k.starts_with("part::"));
+    if !parts_active {
         return true;
     }
     let part = match item {
@@ -118,6 +119,24 @@ pub(super) fn backup_chromium_ctx(
 
     let excl_rels = exclude_rel_set(ctx.subkeys);
     let mut total = CopyStats::default();
+    let local_state_src = user_data_dir.join("Local State");
+    if local_state_src.is_file() && chromium_item_allowed(ctx.subkeys, "Local State") {
+        let copy_opts = CopyOptions {
+            exclude_dirs: &[],
+            exclude_exts: &[],
+            exclude_rel_paths: &excl_rels,
+            rel_prefix: "Local State",
+            mode: ctx.mode,
+            mirror: ctx.mirror,
+            cancel: ctx.cancel,
+        };
+        total.merge(copy_path_with_options(
+            &local_state_src,
+            &dest.join("Local State"),
+            &copy_opts,
+            on_bytes,
+        ));
+    }
     for prof in &profiles {
         if ctx.cancel.is_some_and(CancelToken::is_cancelled) {
             total.cancelled = true;
@@ -174,14 +193,22 @@ pub(super) fn restore_chromium_opts(
         }
     }
     let excl_rels = exclude_rel_set(subkeys);
-    pre_backup_file_if_exists(
-        "browser_bookmarks",
-        &user_data_dir.join("Default").join("Bookmarks"),
-    );
-    pre_backup_file_if_exists(
-        "browser_prefs",
-        &user_data_dir.join("Default").join("Preferences"),
-    );
+    if let Ok(rd) = fs::read_dir(src) {
+        for ent in rd.flatten() {
+            let prof_name = ent.file_name().to_string_lossy().to_string();
+            if ent.path().is_dir() && user_data_dir.join(&prof_name).is_dir() {
+                let dst_prof = user_data_dir.join(&prof_name);
+                pre_backup_file_if_exists(
+                    &format!("browser_{prof_name}_bookmarks"),
+                    &dst_prof.join("Bookmarks"),
+                );
+                pre_backup_file_if_exists(
+                    &format!("browser_{prof_name}_prefs"),
+                    &dst_prof.join("Preferences"),
+                );
+            }
+        }
+    }
     let copy_opts = CopyOptions {
         exclude_dirs: &[],
         exclude_exts: &[],

@@ -20,6 +20,7 @@ use crate::runner::{
     CustomChoice,
 };
 use crate::targets::{build_builtin_items, probe_all};
+use crate::win::CancelToken;
 use crate::win::{
     appdata_local, atomic_write, hidden_cmd, local_timestamps, read_text_no_bom,
     run_cmd_capture_timeout, run_ps_with_timeout,
@@ -58,10 +59,14 @@ pub struct AutoBackupConfig {
     pub backup_root: PathBuf,
     #[serde(default = "default_true")]
     pub incremental: bool,
+    #[serde(default)]
+    pub mirror: bool,
     #[serde(default = "default_keep_last")]
     pub keep_last_n: usize,
     #[serde(default)]
     pub frequency: ScheduleFrequency,
+    #[serde(default = "default_weekly_day")]
+    pub weekly_day: String,
     #[serde(default = "default_time_hhmm")]
     pub time_hhmm: String,
     #[serde(default)]
@@ -92,6 +97,10 @@ fn default_keep_last() -> usize {
     5
 }
 
+fn default_weekly_day() -> String {
+    "SUN".to_string()
+}
+
 fn default_time_hhmm() -> String {
     "22:00".to_string()
 }
@@ -101,8 +110,10 @@ impl Default for AutoBackupConfig {
         Self {
             backup_root: resolve_default_backup_root(),
             incremental: true,
+            mirror: false,
             keep_last_n: 5,
             frequency: ScheduleFrequency::Daily,
+            weekly_day: default_weekly_day(),
             time_hhmm: default_time_hhmm(),
             builtin_ids: Vec::new(),
             fallback_to_recommended_if_empty: true,
@@ -147,8 +158,13 @@ pub fn default_config_path() -> PathBuf {
             if portable.is_file() {
                 return portable;
             }
-            let probe = dir.join(".rr_write_probe");
-            if fs::write(&probe, b"").is_ok() {
+            let probe = dir.join(format!(".rr_write_probe_{}", std::process::id()));
+            if OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+                .is_ok()
+            {
                 let _ = fs::remove_file(&probe);
                 return portable;
             }
@@ -168,18 +184,25 @@ pub fn load_auto_config(path: &Path) -> Result<AutoBackupConfig> {
     Ok(cfg)
 }
 
-pub fn register_scheduled_task_lang(
+pub fn register_scheduled_task_with_day_lang(
     exe_path: &Path,
     config_path: &Path,
     freq: ScheduleFrequency,
+    weekly_day: &str,
     time_hhmm: &str,
     lang: Lang,
 ) -> Result<String> {
     let valid_time = validate_hhmm_lang(time_hhmm, lang)?;
+    let day_norm = match weekly_day.trim().to_ascii_uppercase().as_str() {
+        "MON" | "TUE" | "WED" | "THU" | "FRI" | "SAT" | "SUN" => {
+            weekly_day.trim().to_ascii_uppercase()
+        }
+        _ => "SUN".to_string(),
+    };
     let tr_cmd = format!(
         "\"{}\" --auto-backup --config \"{}\"",
-        exe_path.display(),
-        config_path.display()
+        exe_path.display().to_string().replace('"', ""),
+        config_path.display().to_string().replace('"', "")
     );
 
     let mut args = vec![
@@ -190,6 +213,9 @@ pub fn register_scheduled_task_lang(
         "/TR".to_string(),
         tr_cmd,
     ];
+    if crate::win::is_admin() {
+        args.extend(["/RL".into(), "HIGHEST".into()]);
+    }
     match freq {
         ScheduleFrequency::Daily => {
             args.extend([
@@ -204,7 +230,7 @@ pub fn register_scheduled_task_lang(
                 "/SC".into(),
                 "WEEKLY".into(),
                 "/D".into(),
-                "SUN".into(),
+                day_norm,
                 "/ST".into(),
                 valid_time.clone(),
             ]);
@@ -214,14 +240,16 @@ pub fn register_scheduled_task_lang(
         }
     }
 
-    let out = hidden_cmd("schtasks")
-        .args(&args)
-        .output()
+    let mut cmd = hidden_cmd("schtasks");
+    cmd.args(&args);
+    let (ok, _, stdout, stderr) = run_cmd_capture_timeout(cmd, Duration::from_secs(15), None)
         .context("Failed to execute schtasks.exe")?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        bail!("schtasks /Create failed: {} {}", err.trim(), stdout.trim());
+    if !ok {
+        bail!(
+            "schtasks /Create failed: {} {}",
+            stderr.trim(),
+            stdout.trim()
+        );
     }
 
     Ok(match freq {
@@ -297,7 +325,7 @@ Write-Output ("OK|" + [string]$t.State + "|" + $next)
                 let raw_state = parts.next().unwrap_or("").trim();
                 let raw_next = parts.next().unwrap_or("").trim();
                 let state = if raw_state.is_empty() || raw_state.eq_ignore_ascii_case("Ready") {
-                    tr(lang, K::SchedStatusReady)
+                    tr(lang, K::Ready)
                 } else {
                     raw_state
                 };
@@ -323,7 +351,7 @@ Write-Output ("OK|" + [string]$t.State + "|" + $next)
     if let Some(line) = stdout.lines().find(|l| !l.trim().is_empty()) {
         if let Some((status, next_run)) = parse_scheduled_task_csv(line) {
             let st = if status.is_empty() {
-                tr(lang, K::SchedStatusReady).to_string()
+                tr(lang, K::Ready).to_string()
             } else {
                 status
             };
@@ -344,127 +372,158 @@ pub fn execute_auto_backup_with_config(cfg: &AutoBackupConfig) -> Result<String>
     execute_auto_backup_with_config_lang(cfg, Lang::En)
 }
 
+fn append_auto_log(root: &Path, header: &str, lines: &[String]) {
+    const MAX_LOG_BYTES: u64 = 512 * 1024;
+    let log_path = root.join(AUTO_LOG_FILENAME);
+    if fs::metadata(&log_path).is_ok_and(|m| m.len() > MAX_LOG_BYTES) {
+        let old = root.join(format!("{AUTO_LOG_FILENAME}.old"));
+        let _ = fs::remove_file(&old);
+        let _ = fs::rename(&log_path, &old);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(f, "{header}");
+        for l in lines {
+            let _ = writeln!(f, "  {l}");
+        }
+    }
+}
+
 pub fn execute_auto_backup_with_config_lang(cfg: &AutoBackupConfig, lang: Lang) -> Result<String> {
+    execute_auto_backup_with_cancel(cfg, lang, None)
+}
+
+pub fn execute_auto_backup_with_cancel(
+    cfg: &AutoBackupConfig,
+    lang: Lang,
+    cancel: Option<CancelToken>,
+) -> Result<String> {
     let root = normalize_backup_target_root(cfg.backup_root.clone());
     fs::create_dir_all(&root).with_context(|| format!("create root {}", root.display()))?;
 
     let (stamp, created_iso) = local_timestamps();
-    let backup_dir = if cfg.incremental {
-        root.join("Backup_Latest")
-    } else {
-        root.join(format!("Backup_{stamp}"))
-    };
+    let res: Result<String> = (|| {
+        let backup_dir = if cfg.incremental {
+            root.join("Backup_Latest")
+        } else {
+            root.join(format!("Backup_{stamp}"))
+        };
 
-    let all_items = build_builtin_items();
-    let picked_builtin = if cfg.builtin_ids.is_empty() && cfg.fallback_to_recommended_if_empty {
-        probe_all(all_items)
-            .into_iter()
-            .filter(|p| p.suggested_on)
-            .map(|p| p.item)
-            .collect()
-    } else {
-        all_items
-            .into_iter()
-            .filter(|item| cfg.builtin_ids.iter().any(|id| id == &item.id))
-            .collect()
-    };
+        let all_items = build_builtin_items();
+        let picked_builtin = if cfg.builtin_ids.is_empty() && cfg.fallback_to_recommended_if_empty {
+            probe_all(all_items)
+                .into_iter()
+                .filter(|p| p.suggested_on)
+                .map(|p| p.item)
+                .collect()
+        } else {
+            all_items
+                .into_iter()
+                .filter(|item| cfg.builtin_ids.iter().any(|id| id == &item.id))
+                .collect()
+        };
 
-    let picked_appdata: Vec<AppDataChoice> = cfg
-        .appdata
-        .iter()
-        .map(|a| AppDataChoice {
-            scope_roaming: a.scope_roaming,
-            folder: a.folder.clone(),
-            badge: String::new(),
-            checked: true,
-            bytes: 0,
-        })
-        .collect();
+        let picked_appdata: Vec<AppDataChoice> = cfg
+            .appdata
+            .iter()
+            .map(|a| AppDataChoice {
+                scope_roaming: a.scope_roaming,
+                folder: a.folder.clone(),
+                badge: String::new(),
+                checked: true,
+                bytes: 0,
+            })
+            .collect();
 
-    let picked_custom: Vec<CustomChoice> = cfg
-        .custom_paths
-        .iter()
-        .map(|p| CustomChoice {
-            path: p.clone(),
-            badge: String::new(),
-            checked: true,
-            bytes: 0,
-        })
-        .collect();
+        let picked_custom: Vec<CustomChoice> = cfg
+            .custom_paths
+            .iter()
+            .map(|p| CustomChoice {
+                path: p.clone(),
+                badge: String::new(),
+                checked: true,
+                bytes: 0,
+            })
+            .collect();
 
-    let secret_pw: Option<SecretString> = if cfg.encrypt {
-        let blob = cfg
-            .encrypted_password_dpapi
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .context("Encrypted auto-backup enabled, but no DPAPI password is saved")?;
-        Some(dpapi_unprotect_str(blob).context("Failed to unprotect scheduled backup password")?)
-    } else {
-        None
-    };
+        let secret_pw: Option<SecretString> = if cfg.encrypt {
+            let blob = cfg
+                .encrypted_password_dpapi
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .context("Encrypted auto-backup enabled, but no DPAPI password is saved")?;
+            Some(
+                dpapi_unprotect_str(blob)
+                    .context("Failed to unprotect scheduled backup password")?,
+            )
+        } else {
+            None
+        };
 
-    let mut opts = BackupOptions {
-        incremental: cfg.incremental,
-        password: secret_pw.as_ref().map(|s| s.as_str().to_string()),
-        builtin_subkeys: cfg.builtin_subkeys.clone(),
-        appdata_subkeys: cfg.appdata_subkeys.clone(),
-        custom_subkeys: cfg.custom_subkeys.clone(),
-        lang,
-        ..Default::default()
-    };
+        let mut opts = BackupOptions {
+            incremental: cfg.incremental,
+            mirror: cfg.incremental && cfg.mirror,
+            password: secret_pw.as_ref().map(|s| s.as_str().to_string()),
+            builtin_subkeys: cfg.builtin_subkeys.clone(),
+            appdata_subkeys: cfg.appdata_subkeys.clone(),
+            custom_subkeys: cfg.custom_subkeys.clone(),
+            lang,
+            cancel,
+        };
 
-    let selection = BackupSelection {
-        builtin: picked_builtin,
-        appdata: picked_appdata,
-        custom: picked_custom,
-    };
+        let selection = BackupSelection {
+            builtin: picked_builtin,
+            appdata: picked_appdata,
+            custom: picked_custom,
+        };
 
-    let mut logs = Vec::new();
-    let res = run_backup_sync(
-        &backup_dir,
-        &created_iso,
-        selection,
-        &opts,
-        |_, _, _| {},
-        |line| logs.push(line.to_string()),
-    );
-    if let Some(ref mut pw) = opts.password {
-        zeroize_string(pw);
-    }
-    let (_summary, sz) = res?;
-
-    let pruned = if !cfg.incremental && cfg.keep_last_n > 0 {
-        prune_old_snapshots(&root, cfg.keep_last_n).len()
-    } else {
-        0
-    };
-
-    let mode_lbl = if cfg.incremental {
-        tr(lang, K::SummaryModeInc)
-    } else {
-        tr(lang, K::SummaryModeSnap)
-    };
-    let summary = fmt_auto_summary(
-        lang,
-        &created_iso,
-        mode_lbl,
-        &backup_dir.display().to_string(),
-        &format_bytes(sz),
-        pruned,
-    );
-
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join(AUTO_LOG_FILENAME))
-    {
-        let _ = writeln!(f, "{summary}");
-        for l in &logs {
-            let _ = writeln!(f, "  {l}");
+        let mut logs = Vec::new();
+        let run_res = run_backup_sync(
+            &backup_dir,
+            &created_iso,
+            selection,
+            &opts,
+            |_, _, _| {},
+            |line| logs.push(line.to_string()),
+        );
+        if let Some(ref mut pw) = opts.password {
+            zeroize_string(pw);
         }
-    }
+        let (_summary, sz) = match run_res {
+            Ok(v) => v,
+            Err(e) => {
+                append_auto_log(&root, &format!("[ERR] {created_iso}: {e:#}"), &logs);
+                return Err(e);
+            }
+        };
 
-    Ok(summary)
+        let had_item_err = logs.iter().any(|l| l.starts_with("[ERR]"));
+        let pruned = if !cfg.incremental && cfg.keep_last_n > 0 && !had_item_err {
+            prune_old_snapshots(&root, cfg.keep_last_n).len()
+        } else {
+            0
+        };
+
+        let mode_lbl = if cfg.incremental {
+            tr(lang, K::SummaryModeInc)
+        } else {
+            tr(lang, K::SummaryModeSnap)
+        };
+        let summary = fmt_auto_summary(
+            lang,
+            &created_iso,
+            mode_lbl,
+            &backup_dir.display().to_string(),
+            &format_bytes(sz),
+            pruned,
+        );
+        append_auto_log(&root, &summary, &logs);
+        Ok(summary)
+    })();
+
+    if let Err(ref e) = res {
+        append_auto_log(&root, &format!("[ERR] {created_iso}: {e:#}"), &[]);
+    }
+    res
 }
 
 pub fn run_headless_auto_backup(config_path: Option<&Path>) -> Result<String> {

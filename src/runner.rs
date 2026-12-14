@@ -12,8 +12,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::cng::zeroize_string;
 use crate::crypto::{
-    decrypt_snapshot_archive_filtered, encrypt_snapshot_dir, encrypt_snapshot_dir_with_progress,
-    verify_snapshot_archive, ENCRYPTED_ARCHIVE_FILE, PBKDF2_ITERATIONS,
+    decrypt_snapshot_archive_filtered, encrypt_snapshot_dir_with_progress, verify_snapshot_archive,
+    ENCRYPTED_ARCHIVE_FILE, PBKDF2_ITERATIONS,
 };
 use crate::discovery::{discover_snapshots, save_manifest, SnapshotInfo};
 use crate::fs_ops::{
@@ -33,14 +33,14 @@ use crate::i18n::{
 use crate::schedule::query_scheduled_task_status_lang;
 use crate::targets::{
     build_builtin_items, exclude_rel_set, execute_backup_with_ctx,
-    execute_dynamic_restore_with_ctx, execute_restore_with_ctx, has_expandable_subitems,
-    probe_all_lang, BackupExecCtx, BackupItem, EntryKind, ItemOutcome, ItemStrategy, Manifest,
-    ManifestEntry, OutcomeStatus, ProbedItem, MANIFEST_FILE,
+    execute_dynamic_restore_with_ctx, execute_restore_with_ctx, find_steam_dir,
+    has_expandable_subitems, probe_all_lang, BackupExecCtx, BackupItem, EntryKind, ItemOutcome,
+    ItemStrategy, Manifest, ManifestEntry, OutcomeStatus, ProbedItem, MANIFEST_FILE,
 };
 use crate::win::{
     appdata_local, appdata_roaming, atomic_write, disk_free_bytes, find_running_processes,
-    has_choco, has_scoop, has_winget, read_text_no_bom, unique_temp_path, validate_manifest_subdir,
-    AppPackage, CancelToken,
+    has_choco, has_scoop, has_winget, hosts_file_path, read_text_no_bom, safe_file_stem,
+    unique_temp_path, validate_manifest_subdir, AppPackage, CancelToken, TempDirGuard,
 };
 
 pub const WM_APP_WORKER: u32 = WM_APP + 1;
@@ -141,13 +141,6 @@ pub struct RestoreOptions {
     pub cancel: Option<CancelToken>,
 }
 
-struct TempDirGuard(PathBuf);
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 struct InProgressMarker(PathBuf);
 impl InProgressMarker {
     fn arm(dir: &Path) -> Self {
@@ -161,6 +154,16 @@ impl InProgressMarker {
     }
 }
 
+fn stable_path_hash(path: &Path) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let norm = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    fnv1a_step(&mut h, norm.as_bytes());
+    h
+}
+
 fn post_worker_wakeup(hwnd_raw: isize) {
     unsafe {
         PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
@@ -168,13 +171,23 @@ fn post_worker_wakeup(hwnd_raw: isize) {
 }
 
 pub fn scan_appdata_choices() -> Vec<AppDataChoice> {
+    scan_appdata_choices_cancellable(None)
+}
+
+pub fn scan_appdata_choices_cancellable(cancel: Option<&CancelToken>) -> Vec<AppDataChoice> {
     let mut choices = Vec::new();
     for (scope_roaming, base, skip) in [
         (true, appdata_roaming(), &["microsoft"][..]),
         (false, appdata_local(), LOCAL_APPDATA_SYSTEM_SKIP),
     ] {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            break;
+        }
         if let Ok(entries) = fs::read_dir(&base) {
             for entry in entries.flatten() {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    break;
+                }
                 let p = entry.path();
                 let Ok(meta) = fs::symlink_metadata(&p) else {
                     continue;
@@ -225,15 +238,21 @@ fn fnv1a_step(hash: &mut u64, bytes: &[u8]) {
     *hash = hash.wrapping_mul(0x100000001b3);
 }
 
-fn dir_latest_mtime_secs(path: &Path, depth: usize, best: &mut u64) {
-    if depth > 4 {
-        return;
+fn dir_latest_mtime_secs(
+    path: &Path,
+    seen: &mut usize,
+    max_entries: usize,
+    best: &mut u64,
+) -> bool {
+    if *seen >= max_entries {
+        return false;
     }
+    *seen += 1;
     let Ok(meta) = fs::symlink_metadata(path) else {
-        return;
+        return false;
     };
     if is_reparse_point(&meta) {
-        return;
+        return true;
     }
     if let Ok(mt) = meta.modified() {
         if let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
@@ -241,11 +260,31 @@ fn dir_latest_mtime_secs(path: &Path, depth: usize, best: &mut u64) {
         }
     }
     if meta.is_dir() {
-        if let Ok(rd) = fs::read_dir(path) {
-            for ent in rd.flatten().take(200) {
-                dir_latest_mtime_secs(&ent.path(), depth + 1, best);
+        let Ok(rd) = fs::read_dir(path) else {
+            return false;
+        };
+        for ent in rd {
+            let Ok(ent) = ent else {
+                return false;
+            };
+            if !dir_latest_mtime_secs(&ent.path(), seen, max_entries, best) {
+                return false;
             }
         }
+    }
+    true
+}
+
+fn feed_sorted_subkeys(h: &mut u64, set: Option<&HashSet<String>>) {
+    let Some(s) = set else {
+        fnv1a_step(h, b"NONE");
+        return;
+    };
+    let mut sorted: Vec<&str> = s.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    fnv1a_step(h, &sorted.len().to_le_bytes());
+    for item in sorted {
+        fnv1a_step(h, item.as_bytes());
     }
 }
 
@@ -265,29 +304,37 @@ fn compute_selection_fingerprint(
     for app in appdata {
         let k = app.label();
         fnv1a_step(&mut h, k.as_bytes());
+        feed_sorted_subkeys(&mut h, opts.appdata_subkeys.get(&k));
         let src = if app.scope_roaming {
             appdata_roaming().join(&app.folder)
         } else {
             appdata_local().join(&app.folder)
         };
-        let pr = probe_path(&src, CACHE_DIR_EXCLUDES, 1000);
+        let pr = probe_path(&src, CACHE_DIR_EXCLUDES, 2500);
         if pr.truncated {
             return None;
         }
         let mut latest = 0u64;
-        dir_latest_mtime_secs(&src, 0, &mut latest);
+        let mut seen = 0usize;
+        if !dir_latest_mtime_secs(&src, &mut seen, 2500, &mut latest) {
+            return None;
+        }
         fnv1a_step(&mut h, &pr.files.to_le_bytes());
         fnv1a_step(&mut h, &pr.bytes.to_le_bytes());
         fnv1a_step(&mut h, &latest.to_le_bytes());
     }
     for cus in custom {
         fnv1a_step(&mut h, cus.path.to_string_lossy().as_bytes());
-        let pr = probe_path(&cus.path, &[], 1500);
+        feed_sorted_subkeys(&mut h, opts.custom_subkeys.get(&cus.path));
+        let pr = probe_path(&cus.path, &[], 2500);
         if pr.truncated {
             return None;
         }
         let mut latest = 0u64;
-        dir_latest_mtime_secs(&cus.path, 0, &mut latest);
+        let mut seen = 0usize;
+        if !dir_latest_mtime_secs(&cus.path, &mut seen, 2500, &mut latest) {
+            return None;
+        }
         fnv1a_step(&mut h, &pr.files.to_le_bytes());
         fnv1a_step(&mut h, &pr.bytes.to_le_bytes());
         fnv1a_step(&mut h, &latest.to_le_bytes());
@@ -333,55 +380,63 @@ pub fn run_backup_sync(
         }
     }
 
-    let marker = InProgressMarker::arm(backup_dir);
     let curr_fp =
         compute_selection_fingerprint(&picked_builtin, &picked_appdata, &picked_custom, opts);
 
     let rrbak = backup_dir.join(ENCRYPTED_ARCHIVE_FILE);
     let mpath = backup_dir.join(MANIFEST_FILE);
 
-    // Smart Incremental + Encrypted fast-path & staging workspace
+    // Smart Incremental + Encrypted fast-path & staging workspace.
+    // Never write `.backup_in_progress` or delete prior `snapshot.rrbak` before auth/decrypt succeeds!
     let mut staging_guard: Option<TempDirGuard> = None;
     let work_dir: PathBuf;
     let copy_mode: CopyMode;
+    let mut remove_rrbak_after_plain_save = false;
+    let marker: InProgressMarker;
     if opts.incremental && opts.password.is_some() && rrbak.is_file() && mpath.is_file() {
         let pw = opts.password.as_deref().unwrap_or_default();
-        if let Ok(prev_raw) = read_text_no_bom(&mpath) {
-            if let Ok(prev_m) = serde_json::from_str::<Manifest>(&prev_raw) {
-                verify_snapshot_archive(&rrbak, pw, cancel, |_, _| {})
-                    .context("Failed to verify existing incremental archive before updating")?;
-                if prev_m.encrypted
+        let prev_fp_matches = read_text_no_bom(&mpath)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Manifest>(&raw).ok())
+            .is_some_and(|prev_m| {
+                prev_m.encrypted
                     && prev_m
                         .fingerprint
                         .as_deref()
                         .zip(curr_fp.as_deref())
                         .is_some_and(|(prev_fp, new_fp)| prev_fp == new_fp)
-                {
-                    let sz = fs::metadata(&rrbak).map(|m| m.len()).unwrap_or(0);
-                    on_progress(total.max(1), total.max(1), tr(lang, K::ProgDone));
-                    on_log("[OK] Source fingerprint unchanged — existing encrypted snapshot kept intact.");
-                    marker.commit();
-                    let msg = fmt_backup_finished_msg(
-                        lang,
-                        &backup_dir.display().to_string(),
-                        &format_bytes(sz),
-                        true,
-                    );
-                    return Ok((msg, sz));
-                }
-            }
+            });
+
+        if prev_fp_matches {
+            verify_snapshot_archive(&rrbak, pw, cancel, |_, _| {})
+                .context("Failed to verify existing incremental archive before updating")?;
+            let sz = fs::metadata(&rrbak).map(|m| m.len()).unwrap_or(0);
+            on_progress(total.max(1), total.max(1), tr(lang, K::ProgDone));
+            on_log("[OK] Source fingerprint unchanged — existing encrypted snapshot kept intact.");
+            let msg = fmt_backup_finished_msg(
+                lang,
+                &backup_dir.display().to_string(),
+                &format_bytes(sz),
+                true,
+            );
+            return Ok((msg, sz));
         }
+
         let st_dir = backup_dir.join(".inc_staging");
         let _ = fs::remove_dir_all(&st_dir);
         fs::create_dir_all(&st_dir)?;
-        decrypt_snapshot_archive_filtered(&rrbak, &st_dir, pw, None, cancel, |_, _| {})?;
-        staging_guard = Some(TempDirGuard(st_dir.clone()));
+        let st_cleanup = TempDirGuard(st_dir.clone());
+        decrypt_snapshot_archive_filtered(&rrbak, &st_dir, pw, None, cancel, |_, _| {})
+            .context("Failed to decrypt existing incremental snapshot for update")?;
+        staging_guard = Some(st_cleanup);
+        marker = InProgressMarker::arm(backup_dir);
         work_dir = st_dir;
         copy_mode = CopyMode::Incremental;
     } else {
         if opts.password.is_none() && rrbak.exists() {
-            let _ = fs::remove_file(&rrbak);
+            remove_rrbak_after_plain_save = true;
         }
+        marker = InProgressMarker::arm(backup_dir);
         work_dir = backup_dir.to_path_buf();
         copy_mode = if opts.incremental && opts.password.is_none() {
             CopyMode::Incremental
@@ -391,6 +446,7 @@ pub fn run_backup_sync(
     }
 
     let mirror_active = opts.mirror && copy_mode == CopyMode::Incremental;
+    let mut warn_or_err_items = 0usize;
 
     let mut manifest_items = Vec::new();
     let mut summary_lines = vec![
@@ -458,6 +514,12 @@ pub fn run_backup_sync(
             }
         });
         check_cancelled(cancel, lang)?;
+        if matches!(
+            outcome.status,
+            OutcomeStatus::Warning | OutcomeStatus::Error
+        ) {
+            warn_or_err_items += 1;
+        }
         let line = format!(
             "[{}] {}: {}",
             status_tag(&outcome.status),
@@ -568,6 +630,12 @@ pub fn run_backup_sync(
             check_cancelled(cancel, lang)?;
         }
         let outcome = stats_to_outcome_lang(tr(lang, K::VerbCopied), stats, lang);
+        if matches!(
+            outcome.status,
+            OutcomeStatus::Warning | OutcomeStatus::Error
+        ) {
+            warn_or_err_items += 1;
+        }
         let line = format!(
             "[{}] {}: {}",
             status_tag(&outcome.status),
@@ -597,7 +665,7 @@ pub fn run_backup_sync(
         }
     }
 
-    for (idx, custom) in picked_custom.into_iter().enumerate() {
+    for custom in picked_custom {
         check_cancelled(cancel, lang)?;
         step += 1;
         let name = custom
@@ -610,7 +678,8 @@ pub fn run_backup_sync(
         let base_prog = fmt_prog_copying(lang, &label);
         on_progress(step, total, &base_prog);
 
-        let subdir = format!(r"Custom\{}_{}", idx, sanitize_filename(&name));
+        let path_hash = stable_path_hash(&custom.path);
+        let subdir = format!(r"Custom\{}_{:08x}", safe_file_stem(&name), path_hash as u32);
         let dst = work_dir.join(&subdir);
         let mut item_last_files = 0usize;
         let mut item_last_bytes = 0u64;
@@ -676,6 +745,12 @@ pub fn run_backup_sync(
             check_cancelled(cancel, lang)?;
         }
         let outcome = stats_to_outcome_lang(tr(lang, K::VerbCopied), stats, lang);
+        if matches!(
+            outcome.status,
+            OutcomeStatus::Warning | OutcomeStatus::Error
+        ) {
+            warn_or_err_items += 1;
+        }
         let line = format!(
             "[{}] {}: {}",
             status_tag(&outcome.status),
@@ -687,7 +762,7 @@ pub fn run_backup_sync(
 
         if !matches!(outcome.status, OutcomeStatus::Skipped) {
             manifest_items.push(ManifestEntry {
-                id: format!("custom::{}", idx),
+                id: format!("custom::{:08x}", path_hash as u32),
                 display: label,
                 category: "Custom".into(),
                 subdir,
@@ -739,11 +814,12 @@ pub fn run_backup_sync(
                 }
             },
         )?;
+        let prev_rrbak = backup_dir.join("snapshot.rrbak.prev");
+        let mut had_prev = false;
         if staging_guard.is_some() {
             let staged_rrbak = work_dir.join(ENCRYPTED_ARCHIVE_FILE);
-            let prev_rrbak = backup_dir.join("snapshot.rrbak.prev");
             let _ = fs::remove_file(&prev_rrbak);
-            let had_prev = if rrbak.exists() {
+            had_prev = if rrbak.exists() {
                 fs::rename(&rrbak, &prev_rrbak).context("stage prior snapshot.rrbak")?;
                 true
             } else {
@@ -755,9 +831,6 @@ pub fn run_backup_sync(
                 }
                 return Err(e).context("promote updated snapshot.rrbak");
             }
-            if had_prev {
-                let _ = fs::remove_file(&prev_rrbak);
-            }
             drop(staging_guard.take());
         }
         manifest.encrypted = true;
@@ -767,7 +840,15 @@ pub fn run_backup_sync(
                 .map(|m| m.len())
                 .unwrap_or(estats.archive_bytes),
         );
-        save_manifest(backup_dir, &manifest)?;
+        if let Err(e) = save_manifest(backup_dir, &manifest) {
+            if had_prev {
+                let _ = fs::rename(&prev_rrbak, &rrbak);
+            }
+            return Err(e);
+        }
+        if had_prev {
+            let _ = fs::remove_file(&prev_rrbak);
+        }
         on_log(&fmt_log_encrypted_files(
             lang,
             estats.files,
@@ -779,16 +860,28 @@ pub fn run_backup_sync(
         manifest.total_bytes = Some(sz_all);
         manifest.file_count = Some(cnt_all);
         save_manifest(backup_dir, &manifest)?;
+        if remove_rrbak_after_plain_save && rrbak.exists() {
+            let _ = fs::remove_file(&rrbak);
+            let (sz_clean, cnt_clean) = dir_size_and_count(backup_dir);
+            manifest.total_bytes = Some(sz_clean);
+            manifest.file_count = Some(cnt_clean);
+            save_manifest(backup_dir, &manifest)?;
+        }
     }
 
     marker.commit();
     let sz = manifest.total_bytes.unwrap_or_else(|| dir_size(backup_dir));
-    let msg = fmt_backup_finished_msg(
+    let mut msg = fmt_backup_finished_msg(
         lang,
         &backup_dir.display().to_string(),
         &format_bytes(sz),
         opts.password.is_some(),
     );
+    if warn_or_err_items > 0 {
+        msg.push_str(&format!(
+            "\n\nWarnings/Errors: {warn_or_err_items} item(s). See Activity Log for details."
+        ));
+    }
     Ok((msg, sz))
 }
 
@@ -980,6 +1073,7 @@ pub fn spawn_restore_worker(
         };
 
         let mut was_cancelled = false;
+        let mut warn_or_err_items = 0usize;
         for (idx, entry) in entries.into_iter().enumerate() {
             if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
                 was_cancelled = true;
@@ -1036,6 +1130,12 @@ pub fn spawn_restore_worker(
                 }
             };
 
+            if matches!(
+                outcome.status,
+                OutcomeStatus::Warning | OutcomeStatus::Error
+            ) {
+                warn_or_err_items += 1;
+            }
             let _ = tx.send(WorkerEvent::Log(format!(
                 "[{}] {}: {}",
                 status_tag(&outcome.status),
@@ -1061,10 +1161,14 @@ pub fn spawn_restore_worker(
             });
         } else {
             let _ = tx.send(WorkerEvent::Log(tr(lang, K::LogRestoreFinished).into()));
+            let mut done_msg = tr(lang, K::MsgRestoreComplete).to_string();
+            if warn_or_err_items > 0 {
+                done_msg.push_str(&format!("\n\nWarnings/Errors: {warn_or_err_items} item(s). See Activity Log for details."));
+            }
             let _ = tx.send(WorkerEvent::Finished {
                 was_backup: false,
                 title: tr(lang, K::TitleRestoreComplete).into(),
-                message: tr(lang, K::MsgRestoreComplete).into(),
+                message: done_msg,
             });
         }
         post();
@@ -1079,6 +1183,7 @@ pub fn spawn_snapshot_crypto_worker(
     mut password: String,
     encrypt: bool,
     lang: Lang,
+    cancel: Option<CancelToken>,
 ) {
     thread::spawn(move || {
         let post = || post_worker_wakeup(hwnd_raw);
@@ -1102,7 +1207,13 @@ pub fn spawn_snapshot_crypto_worker(
                 if snapshot_dir.join(ENCRYPTED_ARCHIVE_FILE).is_file() {
                     bail!("{}", tr(lang, K::ErrSnapAlreadyEncrypted));
                 }
-                let st = encrypt_snapshot_dir(&snapshot_dir, &password)?;
+                let st = encrypt_snapshot_dir_with_progress(
+                    &snapshot_dir,
+                    &password,
+                    PBKDF2_ITERATIONS,
+                    cancel.as_ref(),
+                    |_, _| {},
+                )?;
                 manifest.schema_version = 2;
                 manifest.encrypted = true;
                 manifest.file_count = Some(st.files);
@@ -1128,7 +1239,7 @@ pub fn spawn_snapshot_crypto_worker(
                     &snapshot_dir,
                     &password,
                     None,
-                    None,
+                    cancel.as_ref(),
                     |_, _| {},
                 )?;
                 fs::remove_file(&rrbak).map_err(|e| {
@@ -1227,9 +1338,14 @@ pub fn spawn_snapshots_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>, root: Pa
     });
 }
 
-pub fn spawn_appdata_scan_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>, open_picker: bool) {
+pub fn spawn_appdata_scan_worker(
+    hwnd_raw: isize,
+    tx: Sender<WorkerEvent>,
+    open_picker: bool,
+    cancel: Option<CancelToken>,
+) {
     thread::spawn(move || {
-        let choices = scan_appdata_choices();
+        let choices = scan_appdata_choices_cancellable(cancel.as_ref());
         let _ = tx.send(WorkerEvent::AppDataReady {
             choices,
             open_picker,
@@ -1313,11 +1429,15 @@ pub fn estimate_backup_dry_run(
                 }
             }
             ItemStrategy::SteamConfig => {
-                let p = appdata_local().join("Steam");
-                if p.exists() {
-                    let pr = probe_path(&p, excl, PROBE_CAP);
-                    item_files += pr.files;
-                    item_bytes += pr.bytes;
+                if let Some(p) = find_steam_dir() {
+                    for sub in ["config", "userdata"] {
+                        let sd = p.join(sub);
+                        if sd.exists() {
+                            let pr = probe_path(&sd, excl, PROBE_CAP);
+                            item_files += pr.files;
+                            item_bytes += pr.bytes;
+                        }
+                    }
                 }
             }
             ItemStrategy::CodeEditor { user_dir, .. } => {
@@ -1339,7 +1459,7 @@ pub fn estimate_backup_dry_run(
                 }
             }
             ItemStrategy::HostsFile => {
-                let p = PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts");
+                let p = hosts_file_path();
                 if let Ok(m) = fs::metadata(&p) {
                     item_files += 1;
                     item_bytes += m.len();
@@ -1450,7 +1570,14 @@ pub fn verify_snapshot_dir(
     let manifest: Manifest =
         serde_json::from_str(&raw_manifest).context("Invalid JSON in backup_manifest.json")?;
     for entry in &manifest.items {
-        validate_manifest_subdir(&entry.subdir)?;
+        let rel = validate_manifest_subdir(&entry.subdir)?;
+        if !entry.subdir.is_empty() && !snap_dir.join(&rel).exists() {
+            bail!(
+                "Snapshot is missing payload directory '{}' for entry '{}'",
+                entry.subdir,
+                entry.display
+            );
+        }
     }
     let (bytes, files) = dir_size_and_count(snap_dir);
     Ok(fmt_verify_snap_ok(
@@ -1505,9 +1632,14 @@ pub fn spawn_verify_snapshot_worker(
             |done, total| {
                 if last_tick.elapsed().as_millis() >= 60 {
                     last_tick = Instant::now();
+                    let scaled = if total > 0 {
+                        ((done as u128 * 1000) / total as u128).min(1000) as usize
+                    } else {
+                        0
+                    };
                     let _ = tx.send(WorkerEvent::Progress(
-                        done.min(usize::MAX as u64) as usize,
-                        total.max(1).min(usize::MAX as u64) as usize,
+                        scaled,
+                        1000,
                         format!(
                             "{} ({} / {})",
                             tr(lang, K::BtnVerifySnap),
@@ -1649,15 +1781,6 @@ pub fn build_restore_warning_lang(
     fmt_restore_warning_text(lang, snap_name, entries.len(), &admin_items, is_admin)
 }
 
-pub fn sanitize_filename(name: &str) -> String {
-    name.chars()
-        .map(|c| match c {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            _ => c,
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1681,12 +1804,14 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_filename_replaces_all_windows_reserved_chars() {
+    fn safe_file_stem_replaces_all_windows_reserved_chars() {
         assert_eq!(
-            sanitize_filename(r#"a\b/c:d*e?f"g<h>i|j.txt"#),
+            safe_file_stem(r#"a\b/c:d*e?f"g<h>i|j.txt"#),
             "a_b_c_d_e_f_g_h_i_j.txt"
         );
-        assert_eq!(sanitize_filename("normal-file_1.txt"), "normal-file_1.txt");
+        assert_eq!(safe_file_stem("normal-file_1.txt"), "normal-file_1.txt");
+        assert_eq!(safe_file_stem("trailing... "), "trailing");
+        assert_eq!(safe_file_stem("CON.txt"), "item");
     }
 
     #[test]
@@ -1735,7 +1860,7 @@ mod tests {
         assert!(matches!(warn.status, OutcomeStatus::Warning));
         assert_eq!(
             warn.message,
-            "restored (1 files, 512 B) [2 errors, e.g. access denied]"
+            "restored (1 file, 512 B) [2 errors, e.g. access denied]"
         );
 
         let warn_zero_files = stats_to_outcome(

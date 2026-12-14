@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsZoomed, HICON
 use crate::cng::zeroize_string;
 use crate::discovery::{clean_root_input, SnapshotInfo};
 use crate::i18n::{
-    push_recent_root, save_ui_prefs, BackupProfile, Lang, SavedAppDataPref, UiPrefs,
+    push_recent_root, save_ui_prefs, BackupProfile, Lang, SavedAppDataPref, UiPrefs, K,
 };
 use crate::runner::{AppDataChoice, CustomChoice, WorkerEvent};
 use crate::targets::{ProbedItem, TreeNode};
@@ -26,60 +26,35 @@ pub const ID_ROOT_EDIT: i32 = 101;
 pub const ID_ROOT_BROWSE: i32 = 102;
 pub const ID_ROOT_OPEN: i32 = 103;
 pub const ID_TAB_MODE: i32 = 104;
-pub const ID_THEME_TOGGLE: i32 = 105;
-pub const ID_LANG_COMBO: i32 = 106;
-pub const ID_UPDATE_CHECK: i32 = 107;
 pub const ID_HELP_BTN: i32 = 108;
 pub const ID_ROOT_HISTORY: i32 = 109;
 pub const ID_PRIV_BTN: i32 = 110;
+pub const ID_SETTINGS_BTN: i32 = 111;
 
-pub const ID_BK_REC: i32 = 201;
-pub const ID_BK_ALL: i32 = 202;
-pub const ID_BK_NONE: i32 = 203;
-pub const ID_BK_RESCAN: i32 = 204;
-pub const ID_BK_EXPAND: i32 = 205;
-pub const ID_BK_APPDATA: i32 = 206;
-pub const ID_BK_CUSTOM: i32 = 207;
 pub const ID_BK_LIST: i32 = 208;
 pub const ID_BK_SUMMARY: i32 = 209;
 pub const ID_BK_RUN: i32 = 210;
 pub const ID_BK_SEARCH: i32 = 211;
 pub const ID_BK_DRY_RUN: i32 = 212;
-pub const ID_BK_SEARCH_CLR: i32 = 213;
-pub const ID_BK_FLT_ALL: i32 = 214;
-pub const ID_BK_FLT_FOUND: i32 = 215;
-pub const ID_BK_FLT_SELECTED: i32 = 216;
-pub const ID_BK_FLT_BROWSERS: i32 = 217;
-pub const ID_BK_FLT_DEV: i32 = 218;
-pub const ID_BK_FLT_SYSTEM: i32 = 219;
-pub const ID_BK_FLT_EXTRA: i32 = 220;
-pub const ID_BK_HIDE_MISSING: i32 = 221;
+pub const ID_BK_FLT_MENU: i32 = 214;
 pub const ID_BK_PROFILES: i32 = 222;
+pub const ID_BK_ADD_MENU: i32 = 223;
+pub const ID_BK_MORE_MENU: i32 = 224;
+pub const ID_BK_MODE_MENU: i32 = 225;
+pub const ID_BK_PW_BTN: i32 = 226;
 
 pub const ID_RS_COMBO: i32 = 301;
 pub const ID_RS_REFRESH: i32 = 302;
-pub const ID_RS_RESTORABLE: i32 = 303;
-pub const ID_RS_ALL: i32 = 304;
-pub const ID_RS_NONE: i32 = 305;
-pub const ID_RS_EXPAND: i32 = 306;
+pub const ID_RS_SNAP_MENU: i32 = 303;
+pub const ID_RS_SELECT_MENU: i32 = 304;
 pub const ID_RS_WINGET: i32 = 307;
 pub const ID_RS_LIST: i32 = 308;
 pub const ID_RS_SUMMARY: i32 = 309;
 pub const ID_RS_RUN: i32 = 310;
 pub const ID_RS_SEARCH: i32 = 311;
-pub const ID_RS_VERIFY: i32 = 312;
-pub const ID_RS_COMPARE: i32 = 313;
-pub const ID_RS_SEARCH_CLR: i32 = 314;
-pub const ID_RS_OPEN_SNAP: i32 = 315;
-pub const ID_RS_ENC_DEC: i32 = 316;
-pub const ID_RS_PRE_BACKUP: i32 = 317;
 
-pub const ID_ADV_MODE: i32 = 411;
 pub const ID_ADV_ENC_CHK: i32 = 412;
-pub const ID_ADV_SET_PW: i32 = 413;
-pub const ID_ADV_ENC_SNAP: i32 = 414;
-pub const ID_ADV_DEC_SNAP: i32 = 415;
-pub const ID_ADV_DEL_SNAP: i32 = 416;
+pub const ID_ADV_DAY: i32 = 416;
 pub const ID_ADV_FREQ: i32 = 417;
 pub const ID_ADV_TIME: i32 = 418;
 pub const ID_ADV_AUTO_MODE: i32 = 419;
@@ -87,7 +62,6 @@ pub const ID_ADV_KEEP: i32 = 420;
 pub const ID_ADV_SCHED_SAVE: i32 = 421;
 pub const ID_ADV_SCHED_RUN: i32 = 422;
 pub const ID_ADV_SCHED_DEL: i32 = 423;
-pub const ID_ADV_TOOLS_REF: i32 = 424;
 pub const ID_ADV_OPEN_LOG: i32 = 425;
 pub const ID_ADV_MIRROR_CHK: i32 = 426;
 pub const ID_ADV_SYNC_SEL: i32 = 427;
@@ -100,6 +74,9 @@ pub const ID_LOG_COPY: i32 = 405;
 pub const ID_LOG_CLEAR: i32 = 406;
 pub const ID_LOG_SAVE: i32 = 407;
 pub const ID_LOG_TOGGLE: i32 = 408;
+
+pub const TIMER_BK_SEARCH: usize = 1;
+pub const TIMER_RS_SEARCH: usize = 2;
 
 pub const CTX_BK_TOGGLE: usize = 1001;
 pub const CTX_BK_EXPAND: usize = 1002;
@@ -135,13 +112,11 @@ pub struct VisibleRow {
     pub col3_tone: CellTone,
 }
 
-#[derive(Default)]
+#[derive(Copy, Clone, Default)]
 pub struct Controls {
     pub btn_priv: HWND,
     pub btn_help: HWND,
-    pub btn_update: HWND,
-    pub btn_theme: HWND,
-    pub combo_lang: HWND,
+    pub btn_settings: HWND,
     pub lbl_root: HWND,
     pub edit_root: HWND,
     pub btn_history: HWND,
@@ -152,77 +127,52 @@ pub struct Controls {
     pub page_rs: HWND,
     pub page_adv: HWND,
 
-    pub btn_bk_rec: HWND,
-    pub btn_bk_all: HWND,
-    pub btn_bk_none: HWND,
-    pub btn_bk_rescan: HWND,
-    pub btn_bk_expand: HWND,
     pub edit_bk_search: HWND,
-    pub btn_bk_search_clr: HWND,
-    pub btn_bk_flt_all: HWND,
-    pub btn_bk_flt_found: HWND,
-    pub btn_bk_flt_selected: HWND,
-    pub btn_bk_flt_browsers: HWND,
-    pub btn_bk_flt_dev: HWND,
-    pub btn_bk_flt_system: HWND,
-    pub btn_bk_flt_extra: HWND,
-    pub btn_bk_hide_missing: HWND,
+    pub btn_bk_flt: HWND,
     pub btn_bk_profiles: HWND,
-    pub btn_bk_appdata: HWND,
-    pub btn_bk_custom: HWND,
+    pub btn_bk_add: HWND,
+    pub btn_bk_more: HWND,
     pub lv_backup: HWND,
     pub lbl_bk_summary: HWND,
+    pub btn_bk_mode: HWND,
+    pub btn_bk_pw: HWND,
     pub btn_bk_dry_run: HWND,
     pub btn_bk_run: HWND,
 
     pub lbl_rs_snap: HWND,
     pub combo_rs_snap: HWND,
-    pub edit_rs_search: HWND,
-    pub btn_rs_search_clr: HWND,
     pub btn_rs_refresh: HWND,
+    pub btn_rs_snap_menu: HWND,
     pub lbl_rs_snap_meta: HWND,
-    pub btn_rs_open_snap: HWND,
-    pub btn_rs_enc_dec: HWND,
-    pub btn_rs_pre_backup: HWND,
-    pub btn_rs_restorable: HWND,
-    pub btn_rs_all: HWND,
-    pub btn_rs_none: HWND,
-    pub btn_rs_expand: HWND,
-    pub btn_rs_verify: HWND,
-    pub btn_rs_compare: HWND,
+    pub edit_rs_search: HWND,
+    pub btn_rs_select: HWND,
     pub btn_rs_winget: HWND,
     pub lv_restore: HWND,
+    pub lbl_rs_empty_title: HWND,
+    pub lbl_rs_empty_hint: HWND,
     pub lbl_rs_summary: HWND,
     pub btn_rs_run: HWND,
 
-    pub lbl_adv_hdr_sec: HWND,
-    pub lbl_adv_mode: HWND,
-    pub combo_adv_mode: HWND,
-    pub chk_adv_mirror: HWND,
-    pub chk_adv_enc: HWND,
-    pub btn_adv_set_pw: HWND,
-    pub lbl_adv_pw_stat: HWND,
-    pub btn_adv_enc_snap: HWND,
-    pub btn_adv_dec_snap: HWND,
-    pub btn_adv_del_snap: HWND,
-    pub lbl_adv_hdr_sched: HWND,
+    pub lbl_adv_hdr: HWND,
+    pub lbl_adv_sched_stat: HWND,
     pub lbl_adv_freq: HWND,
     pub combo_adv_freq: HWND,
+    pub lbl_adv_day: HWND,
+    pub combo_adv_day: HWND,
     pub lbl_adv_time: HWND,
     pub edit_adv_time: HWND,
     pub lbl_adv_amode: HWND,
     pub combo_adv_amode: HWND,
     pub lbl_adv_keep: HWND,
     pub combo_adv_keep: HWND,
+    pub chk_adv_mirror: HWND,
+    pub chk_adv_enc: HWND,
+    pub lbl_adv_pw_stat: HWND,
+    pub lbl_adv_sync_info: HWND,
+    pub btn_adv_sync_sel: HWND,
     pub btn_adv_sched_save: HWND,
     pub btn_adv_sched_run: HWND,
     pub btn_adv_sched_del: HWND,
-    pub lbl_adv_sched_stat: HWND,
-    pub lbl_adv_sync_info: HWND,
-    pub btn_adv_sync_sel: HWND,
-    pub lbl_adv_hdr_tools: HWND,
-    pub lbl_adv_tools: HWND,
-    pub btn_adv_tools_ref: HWND,
     pub btn_adv_open_log: HWND,
 
     pub progress: HWND,
@@ -236,152 +186,131 @@ pub struct Controls {
 }
 
 impl Controls {
-    pub fn bk_buttons(&self) -> [HWND; 10] {
-        [
-            self.btn_bk_rec,
-            self.btn_bk_all,
-            self.btn_bk_none,
-            self.btn_bk_rescan,
-            self.btn_bk_expand,
+    pub fn interactive_controls(&self) -> Vec<HWND> {
+        vec![
+            self.btn_priv,
+            self.btn_settings,
+            self.edit_root,
+            self.btn_history,
+            self.btn_browse,
+            self.tab,
             self.edit_bk_search,
-            self.btn_bk_appdata,
-            self.btn_bk_custom,
+            self.btn_bk_flt,
+            self.btn_bk_profiles,
+            self.btn_bk_add,
+            self.btn_bk_more,
+            self.btn_bk_mode,
+            self.btn_bk_pw,
             self.btn_bk_dry_run,
             self.btn_bk_run,
-        ]
-    }
-
-    pub fn bk_filter_controls(&self) -> [HWND; 8] {
-        [
-            self.btn_bk_flt_all,
-            self.btn_bk_flt_found,
-            self.btn_bk_flt_selected,
-            self.btn_bk_flt_browsers,
-            self.btn_bk_flt_dev,
-            self.btn_bk_flt_system,
-            self.btn_bk_flt_extra,
-            self.btn_bk_hide_missing,
-        ]
-    }
-
-    pub fn rs_buttons(&self) -> [HWND; 10] {
-        [
+            self.combo_rs_snap,
             self.btn_rs_refresh,
+            self.btn_rs_snap_menu,
             self.edit_rs_search,
-            self.btn_rs_restorable,
-            self.btn_rs_all,
-            self.btn_rs_none,
-            self.btn_rs_expand,
-            self.btn_rs_verify,
-            self.btn_rs_compare,
+            self.btn_rs_select,
             self.btn_rs_winget,
             self.btn_rs_run,
+            self.combo_adv_freq,
+            self.combo_adv_day,
+            self.edit_adv_time,
+            self.combo_adv_amode,
+            self.combo_adv_keep,
+            self.chk_adv_mirror,
+            self.chk_adv_enc,
+            self.btn_adv_sync_sel,
+            self.btn_adv_sched_save,
+            self.btn_adv_sched_run,
+            self.btn_adv_sched_del,
+            self.btn_adv_open_log,
         ]
     }
 
-    pub fn adv_controls(&self) -> [HWND; 24] {
-        [
-            self.lbl_adv_hdr_sec,
-            self.lbl_adv_mode,
-            self.combo_adv_mode,
-            self.chk_adv_mirror,
-            self.chk_adv_enc,
-            self.btn_adv_set_pw,
-            self.lbl_adv_pw_stat,
-            self.btn_adv_enc_snap,
-            self.btn_adv_dec_snap,
-            self.btn_adv_del_snap,
-            self.lbl_adv_hdr_sched,
+    pub fn push_buttons(&self) -> Vec<HWND> {
+        vec![
+            self.btn_priv,
+            self.btn_help,
+            self.btn_settings,
+            self.btn_history,
+            self.btn_browse,
+            self.btn_open,
+            self.btn_bk_flt,
+            self.btn_bk_profiles,
+            self.btn_bk_add,
+            self.btn_bk_more,
+            self.btn_bk_mode,
+            self.btn_bk_pw,
+            self.btn_bk_dry_run,
+            self.btn_bk_run,
+            self.btn_rs_refresh,
+            self.btn_rs_snap_menu,
+            self.btn_rs_select,
+            self.btn_rs_winget,
+            self.btn_rs_run,
+            self.btn_adv_sync_sel,
+            self.btn_adv_sched_save,
+            self.btn_adv_sched_run,
+            self.btn_adv_sched_del,
+            self.btn_adv_open_log,
+            self.btn_cancel,
+            self.btn_log_toggle,
+            self.btn_log_copy,
+            self.btn_log_clear,
+            self.btn_log_save,
+        ]
+    }
+
+    pub fn hoverable_buttons(&self) -> Vec<HWND> {
+        self.push_buttons()
+    }
+
+    pub fn all_text_controls(&self) -> Vec<HWND> {
+        let mut out = self.push_buttons();
+        out.extend([
+            self.lbl_root,
+            self.edit_root,
+            self.tab,
+            self.edit_bk_search,
+            self.lv_backup,
+            self.lbl_bk_summary,
+            self.lbl_rs_snap,
+            self.combo_rs_snap,
+            self.lbl_rs_snap_meta,
+            self.edit_rs_search,
+            self.lv_restore,
+            self.lbl_rs_empty_hint,
+            self.lbl_rs_summary,
+            self.lbl_adv_sched_stat,
             self.lbl_adv_freq,
             self.combo_adv_freq,
+            self.lbl_adv_day,
+            self.combo_adv_day,
             self.lbl_adv_time,
             self.edit_adv_time,
             self.lbl_adv_amode,
             self.combo_adv_amode,
             self.lbl_adv_keep,
             self.combo_adv_keep,
-            self.btn_adv_sched_save,
-            self.btn_adv_sched_run,
-            self.btn_adv_sched_del,
-            self.lbl_adv_sched_stat,
-            self.lbl_adv_hdr_tools,
-        ]
+            self.chk_adv_mirror,
+            self.chk_adv_enc,
+            self.lbl_adv_pw_stat,
+            self.lbl_adv_sync_info,
+            self.lbl_status,
+        ]);
+        out
     }
+}
 
-    pub fn adv_footer_controls(&self) -> [HWND; 3] {
-        [
-            self.lbl_adv_tools,
-            self.btn_adv_tools_ref,
-            self.btn_adv_open_log,
-        ]
-    }
-
-    pub fn adv_headers(&self) -> [HWND; 3] {
-        [
-            self.lbl_adv_hdr_sec,
-            self.lbl_adv_hdr_sched,
-            self.lbl_adv_hdr_tools,
-        ]
-    }
-
-    pub fn push_buttons(&self) -> [HWND; 28] {
-        [
-            self.btn_priv,
-            self.btn_help,
-            self.btn_update,
-            self.btn_theme,
-            self.btn_history,
-            self.btn_browse,
-            self.btn_open,
-            self.btn_bk_rec,
-            self.btn_bk_all,
-            self.btn_bk_none,
-            self.btn_bk_rescan,
-            self.btn_bk_expand,
-            self.btn_bk_search_clr,
-            self.btn_bk_appdata,
-            self.btn_bk_custom,
-            self.btn_bk_dry_run,
-            self.btn_bk_run,
-            self.btn_rs_refresh,
-            self.btn_rs_search_clr,
-            self.btn_rs_restorable,
-            self.btn_rs_all,
-            self.btn_rs_none,
-            self.btn_rs_expand,
-            self.btn_rs_verify,
-            self.btn_rs_compare,
-            self.btn_rs_winget,
-            self.btn_rs_run,
-            self.btn_cancel,
-        ]
-    }
-
-    pub fn extra_push_buttons(&self) -> [HWND; 12] {
-        [
-            self.btn_log_toggle,
-            self.btn_log_copy,
-            self.btn_log_clear,
-            self.btn_log_save,
-            self.btn_adv_set_pw,
-            self.btn_adv_enc_snap,
-            self.btn_adv_dec_snap,
-            self.btn_adv_del_snap,
-            self.btn_adv_sched_save,
-            self.btn_adv_sched_run,
-            self.btn_adv_sched_del,
-            self.btn_adv_tools_ref,
-        ]
-    }
-
-    pub fn phase3_buttons(&self) -> [HWND; 5] {
-        [
-            self.btn_bk_profiles,
-            self.btn_rs_open_snap,
-            self.btn_rs_enc_dec,
-            self.btn_rs_pre_backup,
-            self.btn_adv_sync_sel,
-        ]
+impl BackupFilter {
+    pub fn label_key(self) -> K {
+        match self {
+            Self::All => K::FilterAll,
+            Self::Found => K::FilterFound,
+            Self::Selected => K::FilterSelected,
+            Self::Browsers => K::FilterBrowsers,
+            Self::Dev => K::FilterDev,
+            Self::System => K::FilterSystem,
+            Self::Extra => K::FilterExtra,
+        }
     }
 }
 
@@ -438,6 +367,8 @@ pub struct AdvancedData {
     pub mirror: bool,
     pub encrypt_enabled: bool,
     pub password: Option<String>,
+    pub dpapi_saved: bool,
+    pub weekly_day: u8,
     pub tools_checked: bool,
     pub tools_status: Option<(bool, bool, bool)>,
 }
@@ -454,7 +385,7 @@ pub struct AppState {
     pub lang: Lang,
     pub chk_imls: [HIMAGELIST; 2],
     pub row_imls: [HIMAGELIST; 2],
-    pub adv_cards: [RECT; 3],
+    pub adv_card: RECT,
     pub main_input_frames: Vec<InputFrame>,
     pub bk_input_frames: Vec<InputFrame>,
     pub rs_input_frames: Vec<InputFrame>,
@@ -472,6 +403,7 @@ pub struct AppState {
     pub log_drawer_open: bool,
     pub has_unread_log_alert: bool,
     pub busy: bool,
+    pub draining_worker: bool,
     pub suppress_lv_events: bool,
     pub active_cancel: Option<CancelToken>,
     pub ctrl: Controls,

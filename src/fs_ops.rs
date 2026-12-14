@@ -183,18 +183,17 @@ fn probe_dir_inner(
     seen: &mut usize,
     probe: &mut QuickProbe,
 ) {
-    let Ok(entries) = fs::read_dir(to_long_path(dir)) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if *seen >= max_entries {
+    let entries = match fs::read_dir(to_long_path(dir)) {
+        Ok(e) => e,
+        Err(_) => {
             probe.truncated = true;
             return;
         }
-        *seen += 1;
-
+    };
+    for entry in entries.flatten() {
         let p = entry.path();
         let Ok(meta) = fs::symlink_metadata(to_long_path(&p)) else {
+            probe.truncated = true;
             continue;
         };
         if is_reparse_point(&meta) {
@@ -206,11 +205,21 @@ fn probe_dir_inner(
                     continue;
                 }
             }
+            if *seen >= max_entries {
+                probe.truncated = true;
+                return;
+            }
+            *seen += 1;
             probe_dir_inner(&p, exclude_dirs, max_entries, seen, probe);
             if probe.truncated {
                 return;
             }
         } else if meta.is_file() {
+            if *seen >= max_entries {
+                probe.truncated = true;
+                return;
+            }
+            *seen += 1;
             probe.files += 1;
             probe.bytes += meta.len();
         }
@@ -254,6 +263,21 @@ fn copy_single_file(
     }
     let long_src = to_long_path(src);
     let long_dst = to_long_path(dst);
+    if let Ok(dst_meta) = fs::symlink_metadata(&long_dst) {
+        if is_reparse_point(&dst_meta) {
+            stats.errors.push(format!(
+                "{}: refusing to overwrite symlink/junction destination",
+                dst.display()
+            ));
+            return;
+        }
+        if dst_meta.is_dir() {
+            if let Err(e) = fs::remove_dir_all(&long_dst) {
+                stats.errors.push(format!("{}: {}", dst.display(), e));
+                return;
+            }
+        }
+    }
     if let Some(parent) = long_dst.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
             stats.errors.push(format!("{}: {}", parent.display(), e));
@@ -280,6 +304,18 @@ fn copy_single_file(
             if let Ok(mtime) = src_meta.modified() {
                 if let Ok(f) = fs::File::options().write(true).open(&long_dst) {
                     let _ = f.set_modified(mtime);
+                } else if let Ok(m) = fs::metadata(&long_dst) {
+                    if m.permissions().readonly() {
+                        let mut writable = m.permissions();
+                        #[allow(clippy::permissions_set_readonly_false)]
+                        writable.set_readonly(false);
+                        if fs::set_permissions(&long_dst, writable).is_ok() {
+                            if let Ok(f) = fs::File::options().write(true).open(&long_dst) {
+                                let _ = f.set_modified(mtime);
+                            }
+                            let _ = fs::set_permissions(&long_dst, m.permissions());
+                        }
+                    }
                 }
             }
             stats.files += 1;
@@ -561,59 +597,18 @@ pub fn copy_path_with_options(
     }
 
     if meta.is_file() {
+        if let Some(ext) = src.extension().and_then(|e| e.to_str()) {
+            if matches_ignore(ext, opts.exclude_exts) {
+                stats.skipped += 1;
+                return stats;
+            }
+        }
         copy_single_file(src, dst, &meta, opts, &mut stats, on_progress);
         return stats;
     }
 
     copy_dir_inner(src, dst, opts, &norm_prefix, &mut stats, on_progress);
     stats
-}
-
-/// Copy only selected top-level entries inside `src_dir` into `dst_dir`.
-#[allow(dead_code)]
-pub fn copy_selected_entries(
-    src_dir: &Path,
-    dst_dir: &Path,
-    selected_names: &HashSet<String>,
-    exclude_dirs: &[&str],
-    exclude_exts: &[&str],
-    mode: CopyMode,
-) -> CopyStats {
-    let empty = HashSet::new();
-    copy_selected_entries_with_exclusions(
-        src_dir,
-        dst_dir,
-        selected_names,
-        exclude_dirs,
-        exclude_exts,
-        &empty,
-        "",
-        mode,
-    )
-}
-
-/// Copy selected top-level entries while also honoring nested relative-path exclusions.
-#[allow(clippy::too_many_arguments)]
-pub fn copy_selected_entries_with_exclusions(
-    src_dir: &Path,
-    dst_dir: &Path,
-    selected_names: &HashSet<String>,
-    exclude_dirs: &[&str],
-    exclude_exts: &[&str],
-    exclude_rel_paths: &HashSet<String>,
-    rel_prefix: &str,
-    mode: CopyMode,
-) -> CopyStats {
-    let opts = CopyOptions {
-        exclude_dirs,
-        exclude_exts,
-        exclude_rel_paths,
-        rel_prefix,
-        mode,
-        mirror: false,
-        cancel: None,
-    };
-    copy_selected_entries_with_options(src_dir, dst_dir, selected_names, &opts, &mut |_| {})
 }
 
 pub fn copy_selected_entries_with_options(
@@ -637,6 +632,8 @@ pub fn copy_selected_entries_with_options(
         }
     };
     let norm_prefix = normalize_rel_key(opts.rel_prefix);
+    let track_mirror = opts.mirror && opts.mode == CopyMode::Incremental;
+    let mut kept_lower = HashSet::new();
 
     for entry in entries.flatten() {
         if opts.cancel.is_some_and(CancelToken::is_cancelled) {
@@ -646,6 +643,9 @@ pub fn copy_selected_entries_with_options(
         let name = entry.file_name().to_string_lossy().to_string();
         if !selected_names.contains(&name) {
             continue;
+        }
+        if track_mirror {
+            kept_lower.insert(name.to_ascii_lowercase());
         }
         let sp = entry.path();
         let dp = dst_dir.join(&name);
@@ -659,6 +659,10 @@ pub fn copy_selected_entries_with_options(
             ..*opts
         };
         stats.merge(copy_path_with_options(&sp, &dp, &sub_opts, on_progress));
+    }
+
+    if track_mirror && !stats.cancelled && dst_dir.is_dir() {
+        prune_unmatched_entries(&to_long_path(dst_dir), &kept_lower, opts.cancel, &mut stats);
     }
     stats
 }
@@ -677,6 +681,21 @@ fn copy_dir_inner(
     }
     let long_src = to_long_path(src);
     let long_dst = to_long_path(dst);
+    if let Ok(dst_meta) = fs::symlink_metadata(&long_dst) {
+        if is_reparse_point(&dst_meta) {
+            stats.errors.push(format!(
+                "{}: refusing to descend into symlink/junction destination",
+                dst.display()
+            ));
+            return;
+        }
+        if dst_meta.is_file() {
+            if let Err(e) = fs::remove_file(&long_dst) {
+                stats.errors.push(format!("{}: {}", dst.display(), e));
+                return;
+            }
+        }
+    }
     if let Err(e) = fs::create_dir_all(&long_dst) {
         stats.errors.push(format!("{}: {}", dst.display(), e));
         return;
@@ -764,56 +783,65 @@ fn copy_dir_inner(
     }
 
     if let (Some(exp), false) = (expected_lower, stats.cancelled) {
-        if let Ok(dst_entries) = fs::read_dir(&long_dst) {
-            for ent in dst_entries.flatten() {
-                if opts.cancel.is_some_and(CancelToken::is_cancelled) {
-                    stats.cancelled = true;
-                    break;
-                }
-                let dname = ent.file_name().to_string_lossy().to_ascii_lowercase();
-                if exp.contains(&dname) {
-                    continue;
-                }
-                let dp = ent.path();
-                let long_dp = to_long_path(&dp);
-                let Ok(meta) = fs::symlink_metadata(&long_dp) else {
-                    continue;
-                };
-                if is_reparse_point(&meta) {
-                    continue;
-                }
-                let ok = if meta.is_dir() {
-                    fs::remove_dir_all(&long_dp).is_ok()
-                } else {
-                    fs::remove_file(&long_dp).is_ok()
-                };
-                if ok {
+        prune_unmatched_entries(&long_dst, &exp, opts.cancel, stats);
+    }
+}
+
+fn prune_unmatched_entries(
+    long_dst: &Path,
+    expected_lower: &HashSet<String>,
+    cancel: Option<&CancelToken>,
+    stats: &mut CopyStats,
+) {
+    let Ok(dst_entries) = fs::read_dir(long_dst) else {
+        return;
+    };
+    for ent in dst_entries.flatten() {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            stats.cancelled = true;
+            break;
+        }
+        let dname = ent.file_name().to_string_lossy().to_ascii_lowercase();
+        if expected_lower.contains(&dname) {
+            continue;
+        }
+        let dp = ent.path();
+        let long_dp = to_long_path(&dp);
+        let Ok(meta) = fs::symlink_metadata(&long_dp) else {
+            continue;
+        };
+        if is_reparse_point(&meta) {
+            continue;
+        }
+        let res = if meta.is_dir() {
+            fs::remove_dir_all(&long_dp)
+        } else {
+            fs::remove_file(&long_dp)
+        };
+        if let Err(e) = res {
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && !meta.is_dir()
+                && meta.permissions().readonly()
+            {
+                let mut perms = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                if fs::set_permissions(&long_dp, perms).is_ok() && fs::remove_file(&long_dp).is_ok()
+                {
                     stats.pruned += 1;
+                    continue;
                 }
             }
+            stats.errors.push(format!("prune {}: {}", dp.display(), e));
+        } else {
+            stats.pruned += 1;
         }
     }
 }
 
 /// Full recursive directory byte size (skipping reparse points).
 pub fn dir_size(path: &Path) -> u64 {
-    let long = to_long_path(path);
-    let Ok(meta) = fs::symlink_metadata(&long) else {
-        return 0;
-    };
-    if is_reparse_point(&meta) {
-        return 0;
-    }
-    if meta.is_file() {
-        return meta.len();
-    }
-    let mut total = 0u64;
-    if let Ok(entries) = fs::read_dir(&long) {
-        for entry in entries.flatten() {
-            total += dir_size(&entry.path());
-        }
-    }
-    total
+    dir_size_and_count(path).0
 }
 
 /// Recursive directory size and file count (skipping reparse points).
@@ -912,7 +940,7 @@ mod tests {
         assert_eq!(single.files, 1);
         assert_eq!(single.bytes, 7);
         assert!(!single.truncated);
-        assert_eq!(single.format_badge(), "1 files, 7 B");
+        assert_eq!(single.format_badge(), "1 file, 7 B");
 
         let cached = base.join("with_caches");
         fs::create_dir_all(cached.join("Cache")).unwrap();
@@ -1011,7 +1039,18 @@ mod tests {
 
         let sel_dst = base.join("sel_dst");
         let picked = HashSet::from(["sub".to_string(), "c.txt".to_string()]);
-        let sel = copy_selected_entries(&src, &sel_dst, &picked, &[], &[], CopyMode::Full);
+        let empty = HashSet::new();
+        let sel_opts = CopyOptions {
+            exclude_dirs: &[],
+            exclude_exts: &[],
+            exclude_rel_paths: &empty,
+            rel_prefix: "",
+            mode: CopyMode::Full,
+            mirror: false,
+            cancel: None,
+        };
+        let sel =
+            copy_selected_entries_with_options(&src, &sel_dst, &picked, &sel_opts, &mut |_| {});
         assert_eq!(sel.files, 2);
         assert!(!sel_dst.join("a.txt").exists());
         assert!(sel_dst.join("sub").join("b.txt").is_file());

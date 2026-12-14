@@ -5,18 +5,19 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, EnumFontFamiliesExW, FillRect, GetDC,
-    InvalidateRect, LineTo, MoveToEx, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    FONTENUMPROCW, HDC, HFONT, LOGFONTW, PAINTSTRUCT, PS_SOLID, SRCCOPY, TEXTMETRICW, TRANSPARENT,
+    BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint,
+    EnumFontFamiliesExW, FillRect, GetDC, InvalidateRect, LineTo, MoveToEx, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, DEFAULT_CHARSET, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_SINGLELINE, DT_VCENTER, FONTENUMPROCW, HDC, HFONT, LOGFONTW, PAINTSTRUCT, PS_SOLID,
+    TEXTMETRICW, TRANSPARENT,
 };
 use windows_sys::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETSEL, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_SELECTED, PBM_GETPOS,
     PBM_GETRANGE,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    GetFocus, GetKeyState, IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_MENU,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GetClientRect, GetPropW, RemovePropW, SendMessageW, SetPropW,
@@ -25,10 +26,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_PAINT, WM_SETFOCUS, WNDPROC,
 };
 
-use crate::theme::{draw_rounded_frame, sc, Theme};
+use crate::theme::{draw_rounded_frame, sc, DoubleBufferDC, Theme};
 use crate::win::{from_wide_buf, to_wide};
 
 use super::state::AppState;
+use super::win32::get_window_text;
 
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const PROP_EDIT_ORIG: &str = "RR_EditOrigProc";
@@ -134,6 +136,36 @@ pub unsafe fn draw_chevron_down(hdc: HDC, rc: &RECT, color: u32, dpi: u32) {
     }
 }
 
+/// Return hit-test rect for inline `×` clear button inside a search `InputFrame`.
+pub fn search_clear_rect(rc: &RECT, dpi: u32) -> RECT {
+    let w = sc(22, dpi).max(18);
+    RECT {
+        left: (rc.right - w - sc(2, dpi)).max(rc.left),
+        top: rc.top + sc(2, dpi),
+        right: (rc.right - sc(2, dpi)).max(rc.left),
+        bottom: (rc.bottom - sc(2, dpi)).max(rc.top),
+    }
+}
+
+/// Paint a crisp `×` clear glyph centered inside `rc`.
+pub unsafe fn draw_clear_glyph(hdc: HDC, rc: &RECT, color: u32, dpi: u32) {
+    let r = sc(4, dpi).max(3);
+    let cx = (rc.left + rc.right) / 2;
+    let cy = (rc.top + rc.bottom) / 2;
+    // SAFETY: Caller provides valid `HDC`; GDI pen restored and deleted cleanly.
+    unsafe {
+        let pen = CreatePen(PS_SOLID, sc(1, dpi).max(1), color);
+        let old_p = SelectObject(hdc, pen);
+        let mut pt: POINT = std::mem::zeroed();
+        MoveToEx(hdc, cx - r, cy - r, &mut pt);
+        LineTo(hdc, cx + r + 1, cy + r + 1);
+        MoveToEx(hdc, cx + r, cy - r, &mut pt);
+        LineTo(hdc, cx - r - 1, cy + r + 1);
+        SelectObject(hdc, old_p);
+        DeleteObject(pen);
+    }
+}
+
 /// Paint rounded Fluent borders around borderless `EDIT` controls on their parent canvas.
 pub unsafe fn paint_input_frames(hdc: HDC, frames: &[InputFrame], theme: &Theme, dpi: u32) {
     // SAFETY: Queries current focus/hover state of live child HWNDs and draws rounded frames into `hdc`.
@@ -163,6 +195,10 @@ pub unsafe fn paint_input_frames(hdc: HDC, frames: &[InputFrame], theme: &Theme,
                     theme.fg_muted
                 };
                 draw_search_glyph(hdc, &f.rect, icon_col, dpi);
+                if !get_window_text(f.edit).is_empty() {
+                    let crc = search_clear_rect(&f.rect, dpi);
+                    draw_clear_glyph(hdc, &crc, theme.fg_muted, dpi);
+                }
             }
         }
     }
@@ -207,7 +243,9 @@ unsafe extern "system" fn fluent_edit_proc(
 
         match msg {
             WM_KEYDOWN if wparam == 0x41 => {
-                if (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 {
+                let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+                let alt = (GetKeyState(VK_MENU as i32) as u16 & 0x8000) != 0;
+                if ctrl && !alt {
                     SendMessageW(hwnd, EM_SETSEL, 0, -1);
                     return 0;
                 }
@@ -346,19 +384,8 @@ unsafe extern "system" fn fluent_combo_proc(
                 let w = (rc.right - rc.left).max(0);
                 let h = (rc.bottom - rc.top).max(0);
                 if w > 0 && h > 0 {
-                    let mdc = CreateCompatibleDC(screen_dc);
-                    let mbm = CreateCompatibleBitmap(screen_dc, w, h);
-                    let (old_bm, hdc) = if !mdc.is_null() && !mbm.is_null() {
-                        (SelectObject(mdc, mbm), mdc)
-                    } else {
-                        if !mbm.is_null() {
-                            DeleteObject(mbm);
-                        }
-                        if !mdc.is_null() {
-                            DeleteDC(mdc);
-                        }
-                        (std::ptr::null_mut(), screen_dc)
-                    };
+                    let db = DoubleBufferDC::new(screen_dc, w, h);
+                    let hdc = db.hdc;
 
                     let outer_bg = if windows_sys::Win32::UI::WindowsAndMessaging::GetParent(hwnd)
                         == state.hwnd
@@ -449,12 +476,7 @@ unsafe extern "system" fn fluent_combo_proc(
                         state.dpi,
                     );
 
-                    if hdc == mdc {
-                        BitBlt(screen_dc, 0, 0, w, h, mdc, 0, 0, SRCCOPY);
-                        SelectObject(mdc, old_bm);
-                        DeleteObject(mbm);
-                        DeleteDC(mdc);
-                    }
+                    db.present();
                 }
                 EndPaint(hwnd, &ps);
                 return 0;
@@ -581,19 +603,8 @@ unsafe extern "system" fn fluent_progress_proc(
                 let w = (rc.right - rc.left).max(0);
                 let h = (rc.bottom - rc.top).max(0);
                 if w > 0 && h > 0 {
-                    let mdc = CreateCompatibleDC(screen_dc);
-                    let mbm = CreateCompatibleBitmap(screen_dc, w, h);
-                    let (old_bm, hdc) = if !mdc.is_null() && !mbm.is_null() {
-                        (SelectObject(mdc, mbm), mdc)
-                    } else {
-                        if !mbm.is_null() {
-                            DeleteObject(mbm);
-                        }
-                        if !mdc.is_null() {
-                            DeleteDC(mdc);
-                        }
-                        (std::ptr::null_mut(), screen_dc)
-                    };
+                    let db = DoubleBufferDC::new(screen_dc, w, h);
+                    let hdc = db.hdc;
 
                     FillRect(hdc, &rc, state.theme.br_main);
                     let track_h = sc(8, state.dpi).clamp(6, h);
@@ -632,12 +643,7 @@ unsafe extern "system" fn fluent_progress_proc(
                         draw_rounded_frame(hdc, &fill_rc, col, col, 1, track_h);
                     }
 
-                    if hdc == mdc {
-                        BitBlt(screen_dc, 0, 0, w, h, mdc, 0, 0, SRCCOPY);
-                        SelectObject(mdc, old_bm);
-                        DeleteObject(mbm);
-                        DeleteDC(mdc);
-                    }
+                    db.present();
                 }
                 EndPaint(hwnd, &ps);
                 return 0;

@@ -404,14 +404,14 @@ pub fn builtin_item_texts(lang: Lang, id: &str) -> Option<BuiltinItemText> {
         ),
         "game_saves" => (
             [
-                "Game Saves (Saved Games, My Games, Wukong)",
-                "Dữ liệu save game (Saved Games, My Games, Wukong)",
-                "游戏存档 (Saved Games, My Games, 黑神话)",
-                "ゲームセーブデータ (Saved Games, My Games, 悟空)",
-                "게임 세이브 (Saved Games, My Games, 오공)",
-                "Partidas guardadas (Saved Games, My Games, Wukong)",
-                "Sauvegardes jeux (Saved Games, My Games, Wukong)",
-                "Spielstände (Saved Games, My Games, Wukong)",
+                "Game Saves (Saved Games, My Games)",
+                "Dữ liệu save game (Saved Games, My Games)",
+                "游戏存档 (Saved Games, My Games)",
+                "ゲームセーブデータ (Saved Games, My Games)",
+                "게임 세이브 (Saved Games, My Games)",
+                "Partidas guardadas (Saved Games, My Games)",
+                "Sauvegardes jeux (Saved Games, My Games)",
+                "Spielstände (Saved Games, My Games)",
             ],
             "Gaming",
             [

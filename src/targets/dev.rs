@@ -37,7 +37,7 @@ pub(super) fn query_reg_value(key: &str, value_name: &str) -> Option<String> {
     }
 }
 
-pub(super) fn find_steam_dir() -> Option<PathBuf> {
+pub fn find_steam_dir() -> Option<PathBuf> {
     let candidates = [
         query_reg_value(r"HKCU\Software\Valve\Steam", "SteamPath"),
         query_reg_value(r"HKLM\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
@@ -49,9 +49,11 @@ pub(super) fn find_steam_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let default = PathBuf::from(r"C:\Program Files (x86)\Steam");
-    if default.is_dir() {
-        return Some(default);
+    for base in crate::win::program_files_dirs() {
+        let p = base.join("Steam");
+        if p.is_dir() {
+            return Some(p);
+        }
     }
     None
 }
@@ -187,6 +189,26 @@ pub(super) fn restore_steam_opts(
             ));
         }
     }
+    let vdf_src = src.join("libraryfolders.vdf");
+    let vdf_allowed = selected_names
+        .as_ref()
+        .is_none_or(|names| names.contains("libraryfolders.vdf"))
+        && !excl_rels.contains("libraryfolders.vdf");
+    if !total.cancelled && vdf_allowed && vdf_src.is_file() {
+        let vdf_dst = steam.join("steamapps").join("libraryfolders.vdf");
+        super::common::pre_backup_file_if_exists("steam_libraryfolders", &vdf_dst);
+        let copy_opts = CopyOptions {
+            mode: CopyMode::Full,
+            cancel,
+            ..Default::default()
+        };
+        total.merge(copy_path_with_options(
+            &vdf_src,
+            &vdf_dst,
+            &copy_opts,
+            &mut |_| {},
+        ));
+    }
     summarize_copy_stats_lang(tr(lang, K::OutSteamRestored), total, lang)
 }
 
@@ -231,18 +253,24 @@ pub(super) fn backup_code_editor_ctx(
             ));
         }
     }
+    let mut wrote_ext = false;
     if subkey_allowed(ctx.subkeys, "code::extensions") && !total.cancelled {
         let mut cmd = hidden_cmd("cmd");
         cmd.args(["/c", cli_cmd, "--list-extensions"]);
         if let Ok((true, _, out, _)) =
             run_cmd_capture_timeout(cmd, Duration::from_secs(45), ctx.cancel)
         {
-            if !out.is_empty() {
-                let _ = atomic_write(&dest.join("extensions.txt"), out.as_bytes());
+            if !out.is_empty() && atomic_write(&dest.join("extensions.txt"), out.as_bytes()).is_ok()
+            {
+                wrote_ext = true;
             }
         }
     }
-    summarize_copy_stats_lang(&fmt_editor_backed_up(lang, name), total, lang)
+    let out = summarize_copy_stats_lang(&fmt_editor_backed_up(lang, name), total, lang);
+    if wrote_ext && matches!(out.status, super::OutcomeStatus::Skipped) {
+        return ItemOutcome::ok(fmt_editor_backed_up(lang, name));
+    }
+    out
 }
 
 pub(super) fn restore_code_editor_opts(
@@ -254,6 +282,14 @@ pub(super) fn restore_code_editor_opts(
     lang: Lang,
     cancel: Option<&CancelToken>,
 ) -> ItemOutcome {
+    let proc_exe = match cli_cmd {
+        "code" => "Code.exe",
+        "cursor" => "Cursor.exe",
+        _ => "",
+    };
+    if !proc_exe.is_empty() && is_process_running(proc_exe) {
+        return ItemOutcome::warn(crate::i18n::fmt_process_running(lang, proc_exe));
+    }
     let selected_names = entry_name_set(subkeys);
     let excl_rels = exclude_rel_set(subkeys);
     let mut total = CopyStats::default();
@@ -301,27 +337,50 @@ pub(super) fn restore_code_editor_opts(
         && !excl_rels.contains("extensions.txt");
     let ext_file = src.join("extensions.txt");
     if ext_allowed && ext_file.exists() {
+        let mut probe_cmd = hidden_cmd("cmd");
+        probe_cmd.args(["/c", cli_cmd, "--version"]);
+        let cli_available = run_cmd_capture_timeout(probe_cmd, Duration::from_secs(8), cancel)
+            .map(|(s, _, _, _)| s)
+            .unwrap_or(false);
         if let Ok(content) = read_text_no_bom(&ext_file) {
-            for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                if cancel.is_some_and(CancelToken::is_cancelled) {
-                    return ItemOutcome::warn(tr(lang, K::TitleCancelled));
-                }
-                if validate_safe_cli_id(line).is_err() {
-                    ext_fail += 1;
-                    continue;
-                }
-                let mut cmd = hidden_cmd("cmd");
-                cmd.args(["/c", cli_cmd, "--install-extension", line]);
-                let ok = run_cmd_capture_timeout(cmd, Duration::from_secs(120), cancel)
-                    .map(|(s, _, _, _)| s)
-                    .unwrap_or(false);
-                if ok {
-                    ext_ok += 1;
-                } else {
-                    ext_fail += 1;
+            let ids: Vec<&str> = content
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !cli_available {
+                ext_fail = ids.len();
+            } else {
+                for line in ids {
+                    if cancel.is_some_and(CancelToken::is_cancelled) {
+                        return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+                    }
+                    if validate_safe_cli_id(line).is_err() {
+                        ext_fail += 1;
+                        continue;
+                    }
+                    let mut cmd = hidden_cmd("cmd");
+                    cmd.args(["/c", cli_cmd, "--install-extension", line]);
+                    let ok = run_cmd_capture_timeout(cmd, Duration::from_secs(120), cancel)
+                        .map(|(s, _, _, _)| s)
+                        .unwrap_or(false);
+                    if ok {
+                        ext_ok += 1;
+                    } else {
+                        ext_fail += 1;
+                    }
                 }
             }
         }
+    }
+
+    if total.files == 0
+        && total.unchanged == 0
+        && total.errors.is_empty()
+        && ext_ok == 0
+        && ext_fail == 0
+    {
+        return ItemOutcome::skipped(tr(lang, K::OutNothingToCopy));
     }
 
     let note = if ext_ok + ext_fail > 0 {

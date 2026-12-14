@@ -344,6 +344,9 @@ function Test-LiveWindow {
         if (-not [RustRestoreWinVerify]::HasSizedChildClass($hwnd, "SysListView32", 200, 80)) {
             throw "Main window layout verification failed: SysListView32 was not sized"
         }
+        if (-not [RustRestoreWinVerify]::HasSizedChildClass($hwnd, "msctls_progress32", 80, 4)) {
+            throw "Main window layout verification failed: msctls_progress32 footer bar was not sized"
+        }
         Write-Host "Verified window & layout: Class='RustRestoreMainWindow', HWND=0x$($hwnd.ToInt64().ToString('X')), Title='$title'"
 
         # WM_CLOSE = 0x0010
@@ -403,52 +406,47 @@ function Test-CliSmoke {
 
 function Get-DefaultPortableReadmeText {
     return @"
-Rust Restore - Portable Windows C: Backup & Restore Tool
-===========================================================
+Rust Restore v3.2.0 - Portable Windows Backup & Restore Tool
+=============================================================
 
 1. QUICK START
    - Double-click "Rust Restore.exe" to launch the Windows GUI (no installation needed).
-   - Right-click -> "Run as administrator" only if restoring C:\Windows\System32\drivers\etc\hosts,
-     HKLM registry keys (HKLM_Run.reg), or %ProgramData%\Windhawk.
-   - Top Bar: choose or drag-and-drop your Backup Folder ("Browse..." / "Open" / "Recent"),
-     click "Check Update" for manual SHA-256-verified GitHub updates, toggle Dark/Light theme,
-     switch among 8 UI languages (rust-restore-ui.json), or open "Help" (F1) for shortcuts.
+   - Standard user permissions handle user folders, browsers, SSH/Git/editor configs, and AppData.
+     Click "Run as Admin" only if restoring system hosts (%SystemRoot%\System32\drivers\etc\hosts),
+     HKLM startup registry keys, or %ProgramData%\Windhawk.
+   - Header: choose or drag-and-drop your Backup Folder ("Browse..." / "Open" / "▾" Recent),
+     click "?" (F1) for keyboard shortcuts, or open "Settings v" for Language (8 locales),
+     Dark/Light Theme, Manual GitHub Updates (SHA-256 verified), Package Managers Status,
+     Pre-Restore Backup folder, and AutoBackup.log.
 
-2. TAB 1 - BACKUP (Save from C:)
-   - Live-probes 38 built-in Windows C: targets across 9 categories:
-     * Apps (Installed Apps CSV/TXT + Winget/Scoop/Chocolatey JSON + Microsoft Store list)
-     * User Folders (Desktop, Documents, Downloads, Pictures, Videos, Music)
-     * Browsers (Brave, Chrome, Edge, Coc Coc, Vivaldi, Opera / Opera GX, Firefox, Zen bookmarks/extensions/settings)
-     * Gaming (Steam config/userdata/library list & game saves)
-     * System (Env vars + PATH, hosts file, Explorer/Theme/Startup registry, fonts, scheduled tasks, sys ref)
-     * Network (WiFi profiles via native wlanapi/netsh & keys, adapter/IP/DNS reference)
-     * Dev (.ssh, .gitconfig, VS Code, Cursor, .gemini, Home Dotfiles, Windows Terminal, PowerShell)
-     * AppData & Licenses (Windhawk, UniGetUI, LocalSend, Sticky Notes, activation info)
-   - Toolbar & Search: use the live Search box (Ctrl+F), Filter Chips, "Hide Not Found", "Profiles v"
-     (5 presets + saved profiles + .rrprofile.json import/export), "Expand / Collapse All", and "Preview..." (Dry Run).
-   - Tri-state checkboxes [-] show partially selected branches; click '>' or double-click any row
-     to drill down up to 5 tree levels (including AppData and Custom Paths subtrees), or right-click
-     for single-item backup or opening its folder on C:.
-   - Use "+ AppData..." and "+ Custom Paths..." (resizable searchable modals) to include extra paths.
-   - Log Toolbar: Copy Log, Clear (Ctrl+L), or Save Log...; Cancel active jobs safely anytime.
+2. TAB 1 - BACKUP
+   - Live-probes 38 built-in user, browser, developer, network, and system targets.
+   - Streamlined toolbar: live Search (Ctrl+F with inline clear button), "Filter v" menu
+     (All / Found / Selected / Browsers / Dev / System / Extra + Hide Not Found),
+     "Profiles v" (5 presets, saved profiles, .rrprofile.json import/export), "+ Add Target"
+     (AppData & Custom Folders), and "..." (Recommended / All / None / Expand-Collapse / Rescan).
+   - Bottom options: switch "Mode" (Snapshot vs Incremental Sync) and optional AES-256-GCM
+     password protection pill, inspect estimated payload size, run "Preview..." (Dry Run),
+     or click "Start Backup".
+   - Expand rows (`▸` / double-click / Left-Right) up to 5 tree levels or right-click a row
+     for single-item backup / open folder. Drag folders onto the Backup list to add custom targets.
 
-3. TAB 2 - RESTORE (Apply to C:)
-   - Pick any discovered Backup_* or Backup_Latest snapshot from the dropdown, click "Refresh" (F5),
-     search items (Ctrl+F), run "Verify" integrity checks, or "Compare..." two snapshots side by side.
-   - Use "Restorable", "All", "None", "Expand / Collapse All", or "Reinstall Apps..." (Winget / Scoop / Chocolatey).
-   - Close running browsers or Steam before restoring profiles; critical overwrites create safety backups
-     under %LOCALAPPDATA%\RustRestore\PreRestoreBackup\ (retaining up to 15).
+3. TAB 2 - RESTORE
+   - Pick any discovered Backup_* or Backup_Latest snapshot, click "Refresh" (F5),
+     or open "Actions v" (Verify, Compare..., Encrypt/Unlock, Open Folder, Delete).
+   - Search items (Ctrl+F), pick bulk selection via "Select v", and optionally open
+     "Reinstall Apps..." (Winget / Scoop / Chocolatey) when packages exist in the snapshot.
+   - Critical overwrites save safety backups under %LOCALAPPDATA%\RustRestore\PreRestoreBackup\
+     (retaining the newest 15). Running apps prompt optional auto-close before restoring.
 
-4. TAB 3 - ADVANCED (Sync, Security & Auto)
-   - Backup Mode: Timestamped Snapshot or Incremental Sync (Backup_Latest + optional Mirror Sync pruning).
-   - Encryption: MSZIP compress + AES-256-GCM (PBKDF2 600k iterations) encrypt snapshots into
-     snapshot.rrbak, unlock/decrypt, or delete snapshots.
-   - Scheduled Auto-Backup: Task Scheduler integration (Daily, Weekly, At Logon) with DPAPI-protected
-     optional password, Keep Last retention (All, 3, 5, 10), "Run Now", and AutoBackup.log.
+4. TAB 3 - AUTO-BACKUP
+   - Single centered schedule card for Windows Task Scheduler (Daily, Weekly + Weekday picker,
+     or At Logon), mode & retention (All, 3, 5, 10), Mirror Sync, optional DPAPI-protected
+     encryption password, "Sync from Backup Tab", "Save & Enable", "Run Now", and "Disable".
 
 5. COMMAND-LINE AUTOMATION & SHORTCUTS
-   - Keyboard Shortcuts: Ctrl+F (Search), F5 (Refresh/Scan), Ctrl+1/2/3 (Tabs), Ctrl+L (Clear Log),
-     F1 (Shortcuts & Help), Esc (Cancel active job / Close modals).
+   - Shortcuts: Ctrl+F (Search), F5 (Refresh/Scan), Ctrl+1/2/3 (Tabs), Ctrl+L (Clear Log),
+     Ctrl+J (Toggle Activity Log), F1 (Help & Shortcuts), Esc (Cancel / Close).
    - CLI Flags: --help, --version, --list-snapshots [--root <dir>] [--json],
      --verify <snap_dir> [--password-env VAR | --password-stdin], --dry-run, --backup,
      --restore <snap_dir> [--items ... | --all], --auto-backup [--config <path>].
@@ -456,10 +454,10 @@ Rust Restore - Portable Windows C: Backup & Restore Tool
 
 SECURITY & PRIVACY NOTES:
 - Chromium Browser Passwords: Brave, Chrome, Edge, and Coc Coc encrypt saved passwords with
-  Windows DPAPI tied to the original Windows installation. Export passwords to CSV or enable
-  browser Sync before wiping C:.
-- WiFi Profiles: Exported wireless keys (via native wlanapi / netsh key=clear) may contain plaintext
-  passphrases in Network\WiFi. Store backups on trusted or AES-256-GCM encrypted media.
+  Windows DPAPI bound to the original Windows installation. Export passwords or enable browser Sync
+  before reinstalling Windows.
+- WiFi Profiles: Exported wireless keys may contain plaintext passphrases in Network\WiFi.
+  Store backups on trusted or AES-256-GCM encrypted media.
 "@
 }
 

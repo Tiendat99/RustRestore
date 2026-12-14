@@ -16,14 +16,14 @@ use crate::i18n::{
 };
 use crate::win::{
     appdata_local, atomic_write, broadcast_font_change, broadcast_setting_change, hidden_cmd,
-    merge_path_entries, ps_quote, read_text_no_bom, reg_enum_string_values, reg_query_string,
-    reg_set_hkcu_string, register_font_file_live, run_cmd_capture_timeout, run_ps, wifi_native,
-    CancelToken,
+    hosts_file_path, is_admin, merge_path_entries, ps_quote, read_text_no_bom,
+    reg_enum_string_values, reg_query_string, reg_set_hkcu_string, register_font_file_live,
+    run_cmd_capture_timeout, run_ps_with_timeout, safe_file_stem, wifi_native, CancelToken,
 };
 
 use super::common::{
     create_pre_restore_dir_in, pre_backup_bytes, pre_backup_file_if_exists, pre_restore_root,
-    safe_file_stem, summarize_copy_stats_lang,
+    summarize_copy_stats_lang,
 };
 use super::tree::{entry_name_set, exclude_rel_set, subkey_allowed};
 use super::{BackupExecCtx, ItemOutcome};
@@ -139,17 +139,20 @@ pub(super) fn restore_env_vars(src: &Path, lang: Lang) -> ItemOutcome {
             let current = reg_query_string(false, "Environment", "Path").unwrap_or_default();
             let merged = merge_path_entries(&current, &v_str);
             let expand = meta_expand
-                .get(k)
-                .copied()
-                .unwrap_or_else(|| merged.contains('%'));
+                .iter()
+                .find(|(mk, _)| mk.eq_ignore_ascii_case("Path"))
+                .map(|(_, &ex)| ex)
+                .unwrap_or(true)
+                || merged.contains('%');
             match reg_set_hkcu_string("Environment", "Path", &merged, expand) {
                 Ok(()) => applied += 1,
                 Err(e) => errors.push(format!("Path: {e}")),
             }
         } else {
             let expand = meta_expand
-                .get(k)
-                .copied()
+                .iter()
+                .find(|(mk, _)| mk.eq_ignore_ascii_case(k))
+                .map(|(_, &ex)| ex)
                 .unwrap_or_else(|| v_str.contains('%'));
             match reg_set_hkcu_string("Environment", k, &v_str, expand) {
                 Ok(()) => applied += 1,
@@ -176,8 +179,8 @@ pub(super) fn restore_env_vars(src: &Path, lang: Lang) -> ItemOutcome {
 }
 
 pub(super) fn backup_hosts(dest: &Path, mode: CopyMode, lang: Lang) -> ItemOutcome {
-    let hosts = Path::new(r"C:\Windows\System32\drivers\etc\hosts");
-    let stats = copy_path_with_mode(hosts, &dest.join("hosts"), &[], &[], mode);
+    let hosts = hosts_file_path();
+    let stats = copy_path_with_mode(&hosts, &dest.join("hosts"), &[], &[], mode);
     summarize_copy_stats_lang(tr(lang, K::OutHostsCopied), stats, lang)
 }
 
@@ -186,9 +189,24 @@ pub(super) fn restore_hosts(src: &Path, lang: Lang) -> ItemOutcome {
     if !src_file.exists() {
         return ItemOutcome::skipped(tr(lang, K::OutHostsMissing));
     }
-    let dst_file = Path::new(r"C:\Windows\System32\drivers\etc\hosts");
-    pre_backup_file_if_exists("hosts", dst_file);
-    match fs::copy(&src_file, dst_file) {
+    let dst_file = hosts_file_path();
+    pre_backup_file_if_exists("hosts", &dst_file);
+    let res = fs::copy(&src_file, &dst_file).or_else(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied && dst_file.exists() {
+            if let Ok(m) = fs::metadata(&dst_file) {
+                if m.permissions().readonly() {
+                    let mut perms = m.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    if fs::set_permissions(&dst_file, perms).is_ok() {
+                        return fs::copy(&src_file, &dst_file);
+                    }
+                }
+            }
+        }
+        Err(e)
+    });
+    match res {
         Ok(_) => ItemOutcome::ok(tr(lang, K::OutHostsRestored)),
         Err(e) => ItemOutcome::err(fmt_hosts_admin_fail(lang, &e.to_string())),
     }
@@ -198,6 +216,7 @@ pub(super) fn backup_registry_opts(
     dest: &Path,
     subkeys: Option<&HashSet<String>>,
     lang: Lang,
+    cancel: Option<&CancelToken>,
 ) -> ItemOutcome {
     let keys = [
         (
@@ -221,13 +240,16 @@ pub(super) fn backup_registry_opts(
 
     let mut exported = 0usize;
     for (file, key) in keys {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+        }
         if !subkey_allowed(subkeys, &format!("reg::{file}")) {
             continue;
         }
         let out_file = dest.join(file);
         let mut cmd = hidden_cmd("reg");
         cmd.args(["export", key, &out_file.to_string_lossy(), "/y"]);
-        if let Ok((true, _, _, _)) = run_cmd_capture_timeout(cmd, Duration::from_secs(20), None) {
+        if let Ok((true, _, _, _)) = run_cmd_capture_timeout(cmd, Duration::from_secs(20), cancel) {
             exported += 1;
         }
     }
@@ -243,6 +265,7 @@ pub(super) fn restore_registry_opts(
     src: &Path,
     subkeys: Option<&HashSet<String>>,
     lang: Lang,
+    cancel: Option<&CancelToken>,
 ) -> ItemOutcome {
     let Ok(entries) = fs::read_dir(src) else {
         return ItemOutcome::skipped(tr(lang, K::OutRegFolderMissing));
@@ -266,7 +289,7 @@ pub(super) fn restore_registry_opts(
         ] {
             let mut cmd = hidden_cmd("reg");
             cmd.args(["export", key, &pre_dir.join(fname).to_string_lossy(), "/y"]);
-            let _ = run_cmd_capture_timeout(cmd, Duration::from_secs(10), None);
+            let _ = run_cmd_capture_timeout(cmd, Duration::from_secs(10), cancel);
         }
     }
     let selected_names = entry_name_set(subkeys);
@@ -274,8 +297,14 @@ pub(super) fn restore_registry_opts(
     let mut imported = 0usize;
     let mut failed: Vec<String> = Vec::new();
     for entry in entries.flatten() {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+        }
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("reg") {
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("reg"))
+        {
             let name = entry.file_name().to_string_lossy().to_string();
             if let Some(names) = &selected_names {
                 if !names.contains(&name) {
@@ -287,7 +316,7 @@ pub(super) fn restore_registry_opts(
             }
             let mut cmd = hidden_cmd("reg");
             cmd.args(["import", &p.to_string_lossy()]);
-            let ok = run_cmd_capture_timeout(cmd, Duration::from_secs(20), None)
+            let ok = run_cmd_capture_timeout(cmd, Duration::from_secs(20), cancel)
                 .map(|(s, _, _, _)| s)
                 .unwrap_or(false);
             if ok {
@@ -467,6 +496,7 @@ pub(super) fn restore_fonts_opts(
     };
 
     const FONTS_REG_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts";
+    let selected_names = entry_name_set(subkeys);
     let mut registered_files = HashSet::<String>::new();
     let reg_file = src.join("HKCU_Fonts.reg");
     if let Ok(bytes) = fs::read(&reg_file) {
@@ -474,8 +504,16 @@ pub(super) fn restore_fonts_opts(
             let Some(fname) = Path::new(&old_path).file_name().and_then(|f| f.to_str()) else {
                 continue;
             };
+            if let Some(names) = &selected_names {
+                if !names.contains(fname) {
+                    continue;
+                }
+            }
+            if excl_rels.contains(&normalize_rel_key(fname)) {
+                continue;
+            }
             let new_path = dir.join(fname);
-            if new_path.is_file() {
+            if new_path.is_file() && files_src.join(fname).is_file() {
                 let _ = reg_set_hkcu_string(
                     FONTS_REG_KEY,
                     &font_name,
@@ -499,14 +537,28 @@ pub(super) fn restore_fonts_opts(
                 .map(|s| s.to_ascii_lowercase());
             if matches!(ext.as_deref(), Some("ttf" | "otf" | "ttc" | "fon")) {
                 let fname = ent.file_name().to_string_lossy().to_string();
+                if let Some(names) = &selected_names {
+                    if !names.contains(&fname) {
+                        continue;
+                    }
+                }
+                if excl_rels.contains(&normalize_rel_key(&fname)) {
+                    continue;
+                }
                 let key = fname.to_ascii_lowercase();
                 if !registered_files.contains(&key) && files_src.join(&fname).is_file() {
                     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(&fname);
-                    let label = format!("{stem} (TrueType)");
+                    let suffix = if ext.as_deref() == Some("otf") {
+                        "OpenType"
+                    } else {
+                        "TrueType"
+                    };
+                    let label = format!("{stem} ({suffix})");
                     let _ = reg_set_hkcu_string(FONTS_REG_KEY, &label, &p.to_string_lossy(), false);
-                    register_font_file_live(&p);
+                    if register_font_file_live(&p) {
+                        live_added += 1;
+                    }
                 }
-                live_added += 1;
             }
         }
     }
@@ -517,7 +569,11 @@ pub(super) fn restore_fonts_opts(
     summarize_copy_stats_lang(tr(lang, K::OutFontsRestored), stats, lang)
 }
 
-pub(super) fn backup_scheduled_tasks(dest: &Path, lang: Lang) -> ItemOutcome {
+pub(super) fn backup_scheduled_tasks(
+    dest: &Path,
+    lang: Lang,
+    cancel: Option<&CancelToken>,
+) -> ItemOutcome {
     let ps = format!(
         r#"
 $dest = {dest}
@@ -525,13 +581,14 @@ if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {{
     $tasks = Get-ScheduledTask -ErrorAction SilentlyContinue |
         Where-Object {{ $_.TaskPath -notlike '\Microsoft\*' -and $_.TaskName -notlike 'User_*' }}
     $count = 0
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
     foreach ($t in $tasks) {{
         $prefix = ($t.TaskPath.Trim('\') -replace '[\\/:*?"<>|]', '_')
         $tname = ($t.TaskName -replace '[\\/:*?"<>|]', '_')
         $safe = if ($prefix) {{ $prefix + '__' + $tname }} else {{ $tname }}
         $xml = Export-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -ErrorAction SilentlyContinue
         if ($xml) {{
-            $xml | Out-File (Join-Path $dest ($safe + '.xml')) -Encoding UTF8
+            [System.IO.File]::WriteAllText((Join-Path $dest ($safe + '.xml')), $xml, $utf8NoBom)
             $count++
         }}
     }}
@@ -543,7 +600,7 @@ if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {{
 "#,
         dest = ps_quote(dest)
     );
-    match run_ps(&ps) {
+    match run_ps_with_timeout(&ps, Duration::from_secs(45), cancel) {
         Ok((true, out)) => {
             if out.lines().any(|l| l.trim() == "FALLBACK_CSV") {
                 return ItemOutcome::ok(tr(lang, K::OutTasksFallback));
@@ -564,7 +621,11 @@ if (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue) {{
     }
 }
 
-pub(super) fn backup_system_ref(dest: &Path, lang: Lang) -> ItemOutcome {
+pub(super) fn backup_system_ref(
+    dest: &Path,
+    lang: Lang,
+    cancel: Option<&CancelToken>,
+) -> ItemOutcome {
     let ps = format!(
         r#"
 $dest = {dest}
@@ -578,7 +639,7 @@ Write-Output "OK"
 "#,
         dest = ps_quote(dest)
     );
-    match run_ps(&ps) {
+    match run_ps_with_timeout(&ps, Duration::from_secs(60), cancel) {
         Ok((true, _)) => ItemOutcome::ok(tr(lang, K::OutSysRefOk)),
         Ok((false, out)) => ItemOutcome::warn(fmt_partial_export(lang, &out)),
         Err(e) => ItemOutcome::err(e.to_string()),
@@ -586,8 +647,8 @@ Write-Output "OK"
 }
 
 pub(super) fn parse_netsh_profiles_output(text: &str) -> Vec<String> {
-    let mut current_section = Vec::<String>::new();
-    let mut last_non_empty = Vec::<String>::new();
+    let mut out = Vec::<String>::new();
+    let mut seen = HashSet::<String>::new();
     let mut saw_separator = false;
 
     for line in text.lines() {
@@ -595,9 +656,6 @@ pub(super) fn parse_netsh_profiles_output(text: &str) -> Vec<String> {
         let is_sep =
             trimmed.len() >= 4 && trimmed.chars().all(|c| c == '-' || c == '=' || c == '_');
         if is_sep {
-            if !current_section.is_empty() {
-                last_non_empty = std::mem::take(&mut current_section);
-            }
             saw_separator = true;
             continue;
         }
@@ -607,16 +665,16 @@ pub(super) fn parse_netsh_profiles_output(text: &str) -> Vec<String> {
         if let Some((lhs, rhs)) = line.split_once(':') {
             let l = lhs.trim();
             let r = rhs.trim();
-            if !l.is_empty() && !r.is_empty() && !(r.starts_with('<') && r.ends_with('>')) {
-                current_section.push(r.to_string());
+            if !l.is_empty()
+                && !r.is_empty()
+                && !(r.starts_with('<') && r.ends_with('>'))
+                && seen.insert(r.to_string())
+            {
+                out.push(r.to_string());
             }
         }
     }
-    if !current_section.is_empty() {
-        current_section
-    } else {
-        last_non_empty
-    }
+    out
 }
 
 pub(super) fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
@@ -628,7 +686,13 @@ pub(super) fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     if val.is_empty() {
         None
     } else {
-        Some(val.to_string())
+        Some(
+            val.replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&apos;", "'"),
+        )
     }
 }
 
@@ -649,6 +713,7 @@ pub(super) fn backup_wifi_opts(
     dest: &Path,
     subkeys: Option<&HashSet<String>>,
     lang: Lang,
+    cancel: Option<&CancelToken>,
 ) -> ItemOutcome {
     let profiles_dir = dest.join("profiles");
     let _ = fs::create_dir_all(&profiles_dir);
@@ -662,18 +727,33 @@ pub(super) fn backup_wifi_opts(
 
     let mut exported = 0usize;
     let mut pw_dump = String::new();
+    let admin = is_admin();
 
     #[cfg(windows)]
     {
         let filter_set: HashSet<String> = ssids.iter().cloned().collect();
         if let Some(native_xmls) = wifi_native::export_profiles_xml(Some(&filter_set)) {
-            for (ssid, xml) in native_xmls {
-                let fname = format!("Wi-Fi-{}.xml", safe_file_stem(&ssid));
+            let mut used_names = HashSet::<String>::new();
+            for (idx, (ssid, xml)) in native_xmls.into_iter().enumerate() {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+                }
+                let stem = safe_file_stem(&ssid);
+                let fname = if used_names.insert(stem.to_ascii_lowercase()) {
+                    format!("Wi-Fi-{stem}.xml")
+                } else {
+                    format!("Wi-Fi-{stem}_{idx}.xml")
+                };
                 if atomic_write(&profiles_dir.join(&fname), xml.as_bytes()).is_ok() {
                     exported += 1;
                 }
                 pw_dump.push_str(&format!("=== {ssid} ===\r\n"));
                 match extract_xml_tag(&xml, "keyMaterial") {
+                    Some(key) if !admin && xml.contains("<protected>true</protected>") => {
+                        pw_dump.push_str(&format!(
+                            "Key Material (DPAPI encrypted — run as Admin to export plaintext): {key}\r\n\r\n"
+                        ));
+                    }
                     Some(key) => pw_dump.push_str(&format!("Key Content: {key}\r\n\r\n")),
                     None => pw_dump.push_str("Key Content: <open/enterprise>\r\n\r\n"),
                 }
@@ -687,6 +767,9 @@ pub(super) fn backup_wifi_opts(
     }
 
     for ssid in &ssids {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+        }
         let name_arg = format!("name={ssid}");
         let folder_arg = format!("folder={}", profiles_dir.to_string_lossy());
         let mut exp_cmd = hidden_cmd("netsh");
@@ -698,7 +781,7 @@ pub(super) fn backup_wifi_opts(
             &folder_arg,
             "key=clear",
         ]);
-        if run_cmd_capture_timeout(exp_cmd, Duration::from_secs(15), None)
+        if run_cmd_capture_timeout(exp_cmd, Duration::from_secs(15), cancel)
             .map(|(ok, _, _, _)| ok)
             .unwrap_or(false)
         {
@@ -707,7 +790,8 @@ pub(super) fn backup_wifi_opts(
         pw_dump.push_str(&format!("=== {ssid} ===\r\n"));
         let mut show_cmd = hidden_cmd("netsh");
         show_cmd.args(["wlan", "show", "profile", &name_arg, "key=clear"]);
-        if let Ok((_, _, out, _)) = run_cmd_capture_timeout(show_cmd, Duration::from_secs(15), None)
+        if let Ok((_, _, out, _)) =
+            run_cmd_capture_timeout(show_cmd, Duration::from_secs(15), cancel)
         {
             pw_dump.push_str(&out);
             pw_dump.push_str("\r\n");
@@ -726,6 +810,7 @@ pub(super) fn restore_wifi_opts(
     src: &Path,
     subkeys: Option<&HashSet<String>>,
     lang: Lang,
+    cancel: Option<&CancelToken>,
 ) -> ItemOutcome {
     let profiles_dir = src.join("profiles");
     let Ok(entries) = fs::read_dir(&profiles_dir) else {
@@ -736,8 +821,14 @@ pub(super) fn restore_wifi_opts(
     let mut added = 0usize;
     let mut failed = 0usize;
     for entry in entries.flatten() {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+        }
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("xml") {
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+        {
             let fname = entry.file_name().to_string_lossy().to_string();
             if let Some(names) = &selected_names {
                 if !names.contains(&fname) {
@@ -760,7 +851,7 @@ pub(super) fn restore_wifi_opts(
                 let arg = format!("filename={}", p.to_string_lossy());
                 let mut cmd = hidden_cmd("netsh");
                 cmd.args(["wlan", "add", "profile", &arg]);
-                run_cmd_capture_timeout(cmd, Duration::from_secs(15), None)
+                run_cmd_capture_timeout(cmd, Duration::from_secs(15), cancel)
                     .map(|(s, _, _, _)| s)
                     .unwrap_or(false)
             };
@@ -780,7 +871,11 @@ pub(super) fn restore_wifi_opts(
     }
 }
 
-pub(super) fn backup_network_ref(dest: &Path, lang: Lang) -> ItemOutcome {
+pub(super) fn backup_network_ref(
+    dest: &Path,
+    lang: Lang,
+    cancel: Option<&CancelToken>,
+) -> ItemOutcome {
     let ps = format!(
         r#"
 $dest = {dest}
@@ -795,40 +890,48 @@ Write-Output "OK"
 "#,
         dest = ps_quote(dest)
     );
-    match run_ps(&ps) {
+    match run_ps_with_timeout(&ps, Duration::from_secs(30), cancel) {
         Ok((true, _)) => ItemOutcome::ok(tr(lang, K::OutNetRefOk)),
         Ok((false, out)) => ItemOutcome::warn(out),
         Err(e) => ItemOutcome::err(e.to_string()),
     }
 }
 
-pub(super) fn backup_activation(dest: &Path, lang: Lang) -> ItemOutcome {
+pub(super) fn backup_activation(
+    dest: &Path,
+    lang: Lang,
+    cancel: Option<&CancelToken>,
+) -> ItemOutcome {
     let ps = format!(
         r#"
 $dest = {dest}
 $winOut = Join-Path $dest 'WindowsActivation.txt'
 cscript //nologo "$env:SystemRoot\System32\slmgr.vbs" /dli > $winOut 2>$null
 cscript //nologo "$env:SystemRoot\System32\slmgr.vbs" /dlv >> $winOut 2>$null
-foreach ($op in @(
-    'C:\Program Files\Microsoft Office\root\Office16\ospp.vbs',
-    'C:\Program Files (x86)\Microsoft Office\root\Office16\ospp.vbs',
-    'C:\Program Files\Microsoft Office\Office16\ospp.vbs',
-    'C:\Program Files (x86)\Microsoft Office\Office16\ospp.vbs',
-    'C:\Program Files\Microsoft Office\Office15\ospp.vbs',
-    'C:\Program Files (x86)\Microsoft Office\Office15\ospp.vbs',
-    'C:\Program Files\Microsoft Office\Office14\ospp.vbs',
-    'C:\Program Files (x86)\Microsoft Office\Office14\ospp.vbs'
-)) {{
-    if (Test-Path $op) {{
-        cscript //nologo $op /dstatus > (Join-Path $dest 'OfficeActivation.txt') 2>$null
-        break
+$pfRoots = @($env:ProgramFiles, ${{env:ProgramFiles(x86)}}, $env:ProgramW6432) | Where-Object {{ $_ }} | Select-Object -Unique
+$officeSub = @(
+    'Microsoft Office\root\Office16\ospp.vbs',
+    'Microsoft Office\Office16\ospp.vbs',
+    'Microsoft Office\Office15\ospp.vbs',
+    'Microsoft Office\Office14\ospp.vbs'
+)
+foreach ($r in $pfRoots) {{
+    $found = $false
+    foreach ($sub in $officeSub) {{
+        $op = Join-Path $r $sub
+        if (Test-Path -LiteralPath $op) {{
+            cscript //nologo $op /dstatus > (Join-Path $dest 'OfficeActivation.txt') 2>$null
+            $found = $true
+            break
+        }}
     }}
+    if ($found) {{ break }}
 }}
 Write-Output "OK"
 "#,
         dest = ps_quote(dest)
     );
-    match run_ps(&ps) {
+    match run_ps_with_timeout(&ps, Duration::from_secs(30), cancel) {
         Ok((true, _)) => ItemOutcome::ok(tr(lang, K::OutActivationOk)),
         Ok((false, out)) => ItemOutcome::warn(out),
         Err(e) => ItemOutcome::err(e.to_string()),

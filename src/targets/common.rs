@@ -7,7 +7,7 @@ use crate::fs_ops::{
     normalize_rel_key, probe_path, CopyMode, CopyOptions, CopyStats, CACHE_DIR_EXCLUDES,
 };
 use crate::i18n::{fmt_copy_rw_summary, tr, Lang, K};
-use crate::win::{appdata_local, atomic_write, local_timestamps, CancelToken};
+use crate::win::{appdata_local, atomic_write, local_timestamps, safe_file_stem, CancelToken};
 
 use super::tree::{entry_name_set, exclude_rel_set, subkey_allowed};
 use super::{BackupExecCtx, ItemOutcome};
@@ -184,36 +184,19 @@ pub(super) fn restore_folder_pairs_opts(
     summarize_copy_stats_lang(tr(lang, K::VerbRestored), total, lang)
 }
 
-pub(super) fn safe_file_stem(s: &str) -> String {
-    let clean: String = s
-        .chars()
-        .map(|c| {
-            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let trimmed = clean.trim_matches(['.', ' ']);
-    if trimmed.is_empty() {
-        "item".into()
-    } else {
-        trimmed.into()
-    }
-}
-
 pub(super) fn pre_restore_root() -> PathBuf {
     appdata_local().join("RustRestore").join("PreRestoreBackup")
 }
 
-pub(super) fn create_pre_restore_dir_in(base: &Path, label: &str) -> Option<PathBuf> {
+pub(crate) fn create_pre_restore_dir_in(base: &Path, label: &str) -> Option<PathBuf> {
+    static PRE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let (ts, _) = local_timestamps();
+    let seq = PRE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_millis())
         .unwrap_or(0);
-    let dir = base.join(format!("{}_{}_{:03}", ts, safe_file_stem(label), ms));
+    let dir = base.join(format!("{}_{}_{:03}_{seq}", ts, safe_file_stem(label), ms));
     fs::create_dir_all(&dir).ok()?;
     prune_pre_restore_dirs(base, 15);
     Some(dir)

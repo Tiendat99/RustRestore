@@ -4,18 +4,20 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::Controls::{
     LVIR_LABEL, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_GETITEMRECT, LVM_GETSTRINGWIDTHW,
     LVM_GETSUBITEMRECT,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, MB_ICONINFORMATION};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    SendMessageW, ShowWindow, MB_ICONINFORMATION, SW_HIDE, SW_SHOW,
+};
 
 use crate::discovery::{clean_root_input, SnapshotInfo};
 use crate::i18n::{
-    builtin_item_texts, fmt_adv_sync_summary, fmt_appdata_btn, fmt_backup_summary_with_size,
-    fmt_custom_btn, fmt_reinstall_btn, fmt_restore_summary, fmt_scope_level, fmt_scope_partial,
-    fmt_scope_partial_subitems, fmt_scope_selected, fmt_scope_subitems, fmt_snapshot_meta, tr,
-    Lang, K,
+    builtin_item_texts, fmt_adv_sync_summary, fmt_backup_summary_with_size, fmt_reinstall_btn,
+    fmt_restore_summary, fmt_scope_level, fmt_scope_partial, fmt_scope_partial_subitems,
+    fmt_scope_selected, fmt_scope_subitems, fmt_snapshot_meta, tr, Lang, K,
 };
 use crate::runner::{
     normalize_backup_target_root, spawn_backup_scan_worker, spawn_snapshots_worker,
@@ -1122,6 +1124,7 @@ impl AppState {
         // SAFETY: Synchronizes checkbox checks & tri-state ancestors on GUI thread.
         unsafe {
             self.suppress_lv_events = true;
+            lv_set_checked(lv, lv_row, checked);
             match row.kind {
                 RowKind::BuiltIn(idx) => {
                     let Some(p) = self.backup.probed.get(idx) else {
@@ -1349,15 +1352,40 @@ impl AppState {
             },
         );
 
-        let app_lbl = fmt_appdata_btn(lang, appdata_count);
-        let cus_lbl = fmt_custom_btn(lang, custom_count);
         let sum =
             fmt_backup_summary_with_size(lang, total, est_bytes, self.cached_root_free, mode_lbl);
         let adv_sync = fmt_adv_sync_summary(lang, builtin_count, appdata_count, custom_count);
-        // SAFETY: Updates labels and Run/DryRun enablement on GUI thread.
+        let flt_lbl = if self.backup.filter == BackupFilter::All && !self.backup.hide_missing {
+            tr(lang, K::BtnFilterMenu).to_string()
+        } else {
+            format!("{} ▾", tr(lang, self.backup.filter.label_key()))
+        };
+        let mode_btn_lbl = format!(
+            "{} ▾",
+            tr(
+                lang,
+                if self.adv.incremental {
+                    K::SummaryModeInc
+                } else {
+                    K::SummaryModeSnap
+                }
+            )
+        );
+        let pw_btn_lbl = tr(
+            lang,
+            if self.adv.encrypt_enabled {
+                K::BtnPwSet
+            } else {
+                K::BtnPwOff
+            },
+        );
+        // SAFETY: Updates labels, compact footer pills, and Run/DryRun enablement on GUI thread.
         unsafe {
-            set_window_text(self.ctrl.btn_bk_appdata, &app_lbl);
-            set_window_text(self.ctrl.btn_bk_custom, &cus_lbl);
+            set_window_text(self.ctrl.btn_bk_flt, &flt_lbl);
+            set_window_text(self.ctrl.btn_bk_mode, &mode_btn_lbl);
+            set_window_text(self.ctrl.btn_bk_pw, pw_btn_lbl);
+            InvalidateRect(self.ctrl.btn_bk_flt, std::ptr::null(), 0);
+            InvalidateRect(self.ctrl.btn_bk_pw, std::ptr::null(), 0);
             set_window_text(self.ctrl.lbl_bk_summary, &sum);
             if !self.ctrl.lbl_adv_sync_info.is_null() {
                 set_window_text(self.ctrl.lbl_adv_sync_info, &adv_sync);
@@ -1819,6 +1847,7 @@ impl AppState {
         // SAFETY: Synchronizes Restore checkbox hierarchy and tri-state visuals cleanly.
         unsafe {
             self.suppress_lv_events = true;
+            lv_set_checked(lv, lv_row, checked);
             if row.path.is_empty() {
                 if let Some(slot) = self.restore.checked.get_mut(entry_idx) {
                     *slot = checked;
@@ -1878,21 +1907,24 @@ impl AppState {
 
     pub unsafe fn update_restore_summary(&self) {
         let lang = self.lang;
-        // SAFETY: Updates Restore tab summary, snapshot info bar, action buttons, and package picker text.
+        // SAFETY: Updates Restore tab summary, snapshot info bar, empty-state visibility, and package picker text.
         unsafe {
             let Some(snap) = self.restore.snapshots.get(self.restore.active) else {
-                set_window_text(self.ctrl.lbl_rs_snap_meta, tr(lang, K::NoSnapshotSelected));
-                set_window_text(self.ctrl.btn_rs_enc_dec, tr(lang, K::BtnEncryptSnap));
-                set_enabled(self.ctrl.btn_rs_open_snap, false);
-                set_enabled(self.ctrl.btn_rs_enc_dec, false);
+                ShowWindow(self.ctrl.lv_restore, SW_HIDE);
+                ShowWindow(self.ctrl.lbl_rs_empty_title, SW_SHOW);
+                ShowWindow(self.ctrl.lbl_rs_empty_hint, SW_SHOW);
+                ShowWindow(self.ctrl.btn_rs_winget, SW_HIDE);
+                set_window_text(self.ctrl.lbl_rs_snap_meta, "");
                 set_window_text(self.ctrl.lbl_rs_summary, tr(lang, K::NoSnapshotSelected));
-                set_window_text(self.ctrl.btn_rs_winget, &fmt_reinstall_btn(lang, 0, 0));
+                set_enabled(self.ctrl.btn_rs_snap_menu, false);
+                set_enabled(self.ctrl.btn_rs_select, false);
                 set_enabled(self.ctrl.btn_rs_winget, false);
                 set_enabled(self.ctrl.btn_rs_run, false);
-                set_enabled(self.ctrl.btn_rs_verify, false);
-                set_enabled(self.ctrl.btn_rs_compare, false);
                 return;
             };
+            ShowWindow(self.ctrl.lv_restore, SW_SHOW);
+            ShowWindow(self.ctrl.lbl_rs_empty_title, SW_HIDE);
+            ShowWindow(self.ctrl.lbl_rs_empty_hint, SW_HIDE);
             let restorable_cnt = snap
                 .manifest
                 .items
@@ -1904,7 +1936,6 @@ impl AppState {
                 .count();
             let total_pkg = snap.all_packages().len();
             let wg_sel = self.restore.package_keys.len();
-            let can_expand = self.restore.expandable.iter().any(|&b| b);
 
             let meta = fmt_snapshot_meta(
                 lang,
@@ -1917,30 +1948,17 @@ impl AppState {
             );
             set_window_text(self.ctrl.lbl_rs_snap_meta, &meta);
             set_window_text(
-                self.ctrl.btn_rs_enc_dec,
-                tr(
-                    lang,
-                    if snap.encrypted {
-                        K::BtnDecryptSnap
-                    } else {
-                        K::BtnEncryptSnap
-                    },
-                ),
-            );
-            set_enabled(self.ctrl.btn_rs_open_snap, !self.busy);
-            set_enabled(self.ctrl.btn_rs_enc_dec, !self.busy);
-            set_window_text(
                 self.ctrl.btn_rs_winget,
                 &fmt_reinstall_btn(lang, wg_sel, total_pkg),
             );
-            set_enabled(self.ctrl.btn_rs_winget, !self.busy && total_pkg > 0);
-            set_enabled(self.ctrl.btn_rs_expand, !self.busy && can_expand);
-            set_enabled(self.ctrl.btn_rs_run, !self.busy && restorable_cnt > 0);
-            set_enabled(self.ctrl.btn_rs_verify, !self.busy);
-            set_enabled(
-                self.ctrl.btn_rs_compare,
-                !self.busy && self.restore.snapshots.len() >= 2,
+            ShowWindow(
+                self.ctrl.btn_rs_winget,
+                if total_pkg > 0 { SW_SHOW } else { SW_HIDE },
             );
+            set_enabled(self.ctrl.btn_rs_winget, !self.busy && total_pkg > 0);
+            set_enabled(self.ctrl.btn_rs_snap_menu, !self.busy);
+            set_enabled(self.ctrl.btn_rs_select, !self.busy);
+            set_enabled(self.ctrl.btn_rs_run, !self.busy && restorable_cnt > 0);
             let txt = fmt_restore_summary(lang, restorable_cnt, &snap.display_name, snap.encrypted);
             set_window_text(self.ctrl.lbl_rs_summary, &txt);
         }
