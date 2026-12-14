@@ -2,20 +2,16 @@
 
 use std::path::Path;
 
+use gpui_kit::gpui::{App, Context, PathPromptOptions, Window};
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetWindowRect, SetForegroundWindow, TrackPopupMenu,
-    MB_ICONERROR, MB_ICONINFORMATION, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-};
 
 use crate::fs_ops::probe_path;
 use crate::i18n::{fmt_profile_applied, tr, BackupProfile, SavedAppDataPref, K};
 use crate::runner::{spawn_appdata_scan_worker, CustomChoice};
-use crate::win::{atomic_write, read_text_no_bom, to_wide};
+use crate::win::{atomic_write, read_text_no_bom};
 
-use super::modal::prompt_text_dialog;
-use super::state::AppState;
-use super::win32::{open_profile_file_dialog, save_json_file_dialog, show_msg};
+use super::modals::{open_alert_dialog, open_text_prompt_dialog, DialogTone};
+use super::state::RustRestoreApp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuiltInPreset {
@@ -131,7 +127,7 @@ pub fn load_profile_file(path: &Path) -> anyhow::Result<BackupProfile> {
     Ok(serde_json::from_str::<BackupProfile>(&raw)?)
 }
 
-impl AppState {
+impl RustRestoreApp {
     pub fn snapshot_current_profile(&self, name: impl Into<String>) -> BackupProfile {
         let builtin_ids: Vec<String> = self
             .backup
@@ -166,145 +162,36 @@ impl AppState {
         }
     }
 
-    pub unsafe fn show_profiles_menu(app: *mut AppState) {
-        // SAFETY: Displays Win32 popup menu anchored below `btn_bk_profiles` without holding `&mut AppState` across menu loop.
-        unsafe {
-            let (busy, hwnd, lang, btn_rect, user_names) = {
-                let st = &*app;
-                if st.busy {
-                    return;
-                }
-                let mut rc: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
-                GetWindowRect(st.ctrl.btn_bk_profiles, &mut rc);
-                let names: Vec<String> =
-                    st.backup.profiles.iter().map(|p| p.name.clone()).collect();
-                (st.busy, st.hwnd, st.lang, rc, names)
-            };
-            if busy {
-                return;
-            }
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            const CMD_PRESET_BASE: usize = 100;
-            const CMD_USER_BASE: usize = 200;
-            const CMD_DEL_BASE: usize = 500;
-            const CMD_SAVE_CUR: usize = 901;
-            const CMD_EXPORT: usize = 902;
-            const CMD_IMPORT: usize = 903;
-
-            let add = |id: usize, text: &str| {
-                let w = to_wide(text);
-                AppendMenuW(menu, MF_STRING, id, w.as_ptr());
-            };
-
-            for (idx, preset) in BuiltInPreset::ALL.iter().enumerate() {
-                add(CMD_PRESET_BASE + idx, tr(lang, preset.label_key()));
-            }
-            if !user_names.is_empty() {
-                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                for (idx, name) in user_names.iter().enumerate() {
-                    add(CMD_USER_BASE + idx, name);
-                }
-            }
-            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-            add(CMD_SAVE_CUR, tr(lang, K::MenuSaveProfile));
-            add(CMD_EXPORT, tr(lang, K::MenuExportProfile));
-            add(CMD_IMPORT, tr(lang, K::MenuImportProfile));
-            if !user_names.is_empty() {
-                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-                let del_pfx = tr(lang, K::MenuDeleteSavedProfile);
-                for (idx, name) in user_names.iter().enumerate() {
-                    add(CMD_DEL_BASE + idx, &format!("{del_pfx} {name}"));
-                }
-            }
-
-            SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                btn_rect.left,
-                btn_rect.bottom,
-                0,
-                hwnd,
-                std::ptr::null(),
-            ) as usize;
-            DestroyMenu(menu);
-
-            if (CMD_PRESET_BASE..CMD_PRESET_BASE + BuiltInPreset::ALL.len()).contains(&cmd) {
-                let preset = BuiltInPreset::ALL[cmd - CMD_PRESET_BASE];
-                (&mut *app).apply_builtin_preset(preset);
-            } else if (CMD_USER_BASE..CMD_USER_BASE + user_names.len()).contains(&cmd) {
-                let prof_opt = (&*app).backup.profiles.get(cmd - CMD_USER_BASE).cloned();
-                if let Some(prof) = prof_opt {
-                    (&mut *app).apply_backup_profile(&prof);
-                }
-            } else if (CMD_DEL_BASE..CMD_DEL_BASE + user_names.len()).contains(&cmd) {
-                let st = &mut *app;
-                let idx = cmd - CMD_DEL_BASE;
-                if idx < st.backup.profiles.len() {
-                    st.backup.profiles.remove(idx);
-                    st.persist_ui_prefs();
-                }
-            } else {
-                match cmd {
-                    CMD_SAVE_CUR => prompt_save_profile(app),
-                    CMD_EXPORT => export_current_profile(app),
-                    CMD_IMPORT => import_profile_from_file(app),
-                    _ => {}
+    pub fn apply_preset(&mut self, preset: BuiltInPreset, cx: &App) {
+        let mut count = 0usize;
+        for (idx, probed) in self.backup.probed.iter().enumerate() {
+            let hit = preset.matches_item(&probed.item.id);
+            if let Some(slot) = self.backup.checked.get_mut(idx) {
+                *slot = hit;
+                if hit {
+                    count += 1;
                 }
             }
         }
+        let label = tr(self.lang, preset.label_key()).to_string();
+        self.rebuild_backup_tree(cx);
+        self.append_log(fmt_profile_applied(self.lang, &label, count));
     }
 
-    pub unsafe fn apply_builtin_preset(&mut self, preset: BuiltInPreset) {
+    pub fn apply_backup_profile(&mut self, prof: &BackupProfile, cx: &App) {
         let mut count = 0usize;
-        for (idx, p) in self.backup.probed.iter().enumerate() {
-            let chk = preset.matches_item(&p.item.id);
-            if chk {
-                count += 1;
-            }
+        for (idx, probed) in self.backup.probed.iter().enumerate() {
+            let hit = prof.builtin_ids.iter().any(|id| id == &probed.item.id);
             if let Some(slot) = self.backup.checked.get_mut(idx) {
-                *slot = chk;
-            }
-            if let Some(nodes) = self.backup.tree.get_mut(&p.item.id) {
-                for n in nodes {
-                    super::tree::set_subtree_checked(n, chk);
+                *slot = hit;
+                if hit {
+                    count += 1;
                 }
             }
         }
-        // SAFETY: Rebuilds Backup tree & summary labels after applying preset.
-        unsafe {
-            self.rebuild_backup_tree();
-            self.append_log(&fmt_profile_applied(
-                self.lang,
-                tr(self.lang, preset.label_key()),
-                count,
-            ));
-        }
-    }
-
-    pub unsafe fn apply_backup_profile(&mut self, prof: &BackupProfile) {
-        let mut count = 0usize;
-        for (idx, p) in self.backup.probed.iter().enumerate() {
-            let chk = prof.builtin_ids.iter().any(|id| id == &p.item.id);
-            if chk {
-                count += 1;
-            }
-            if let Some(slot) = self.backup.checked.get_mut(idx) {
-                *slot = chk;
-            }
-            if let Some(nodes) = self.backup.tree.get_mut(&p.item.id) {
-                for n in nodes {
-                    super::tree::set_subtree_checked(n, chk);
-                }
-            }
-        }
-
         if self.backup.appdata.is_empty() && !prof.appdata.is_empty() {
             self.backup.pending_appdata = prof.appdata.clone();
-            spawn_appdata_scan_worker(self.hwnd as isize, self.tx.clone(), false, None);
+            spawn_appdata_scan_worker(0, self.tx.clone(), false, None);
         } else {
             for ap in &mut self.backup.appdata {
                 let hit = prof.appdata.iter().any(|s| {
@@ -348,111 +235,127 @@ impl AppState {
             }
         }
 
-        // SAFETY: Rebuilds Backup tree & summary labels after applying profile.
-        unsafe {
-            self.rebuild_backup_tree();
-            self.append_log(&fmt_profile_applied(self.lang, &prof.name, count));
-        }
+        self.rebuild_backup_tree(cx);
+        self.append_log(fmt_profile_applied(self.lang, &prof.name, count));
     }
-}
 
-pub unsafe fn prompt_save_profile(app: *mut AppState) {
-    // SAFETY: Prompts profile name cleanly on GUI thread with no `&mut AppState` held across dialog loop.
-    unsafe {
-        let (chrome, lang) = {
-            let st = &*app;
-            (st.chrome(), st.lang)
-        };
-        let Some(name) = prompt_text_dialog(
-            chrome,
+    pub fn prompt_save_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang;
+        let entity = cx.entity();
+        open_text_prompt_dialog(
             tr(lang, K::TitleSaveProfile),
             tr(lang, K::PromptProfileName),
             "",
-        ) else {
-            return;
-        };
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let st = &mut *app;
-        let prof = st.snapshot_current_profile(trimmed);
-        st.backup
-            .profiles
-            .retain(|p| !p.name.eq_ignore_ascii_case(trimmed));
-        st.backup.profiles.push(prof);
-        st.persist_ui_prefs();
+            false,
+            lang,
+            move |name, win, cx| {
+                let trimmed = name.trim().to_string();
+                if trimmed.is_empty() {
+                    return;
+                }
+                entity.update(cx, |this, cx| {
+                    let prof = this.snapshot_current_profile(&trimmed);
+                    this.backup
+                        .profiles
+                        .retain(|p| !p.name.eq_ignore_ascii_case(&trimmed));
+                    this.backup.profiles.push(prof);
+                    this.persist_ui_prefs(Some(win), cx);
+                    this.push_toast_info(tr(this.lang, K::TitleSaveProfile), &trimmed, win, cx);
+                    cx.notify();
+                });
+            },
+            window,
+            cx,
+        );
     }
-}
 
-pub unsafe fn export_current_profile(app: *mut AppState) {
-    // SAFETY: Displays native Save dialog cleanly with no `&mut AppState` held across dialog loop.
-    unsafe {
-        let (chrome, hwnd, lang, prof) = {
-            let st = &*app;
-            (
-                st.chrome(),
-                st.hwnd,
-                st.lang,
-                st.snapshot_current_profile("Exported Profile"),
-            )
-        };
-        let Some(path) = save_json_file_dialog(
-            hwnd,
-            tr(lang, K::MenuExportProfile),
-            tr(lang, K::FileFilterProfile),
-            "backup-profile.rrprofile.json",
-        ) else {
-            return;
-        };
-        match save_profile_file(&path, &prof) {
-            Ok(()) => show_msg(
-                chrome,
-                tr(lang, K::TitleSaveProfile),
-                &path.display().to_string(),
-                MB_ICONINFORMATION,
-            ),
-            Err(e) => show_msg(
-                chrome,
-                tr(lang, K::TitleSaveProfile),
-                &format!("{:#}", e),
-                MB_ICONERROR,
-            ),
-        }
+    pub fn export_current_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang;
+        let prof = self.snapshot_current_profile("Exported Profile");
+        let start_dir = std::env::current_dir().unwrap_or_else(|_| Path::new(".").to_path_buf());
+        let rx = cx.prompt_for_new_path(&start_dir, Some("backup-profile.rrprofile.json"));
+        let entity = cx.entity();
+        window
+            .spawn(cx, async move |cx| {
+                if let Ok(Ok(Some(dest))) = rx.await {
+                    let dest_path = if dest
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.ends_with(".rrprofile.json"))
+                    {
+                        dest
+                    } else {
+                        dest.with_extension("rrprofile.json")
+                    };
+                    let res = save_profile_file(&dest_path, &prof);
+                    let _ = cx.update(|window, cx| match res {
+                        Ok(()) => {
+                            entity.update(cx, |this, cx| {
+                                this.push_toast_info(
+                                    tr(lang, K::TitleSaveProfile),
+                                    dest_path.display().to_string(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                        Err(e) => {
+                            open_alert_dialog(
+                                tr(lang, K::TitleSaveProfile),
+                                format!("{e:#}"),
+                                DialogTone::Danger,
+                                lang,
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                }
+            })
+            .detach();
     }
-}
 
-pub unsafe fn import_profile_from_file(app: *mut AppState) {
-    // SAFETY: Displays native Open dialog and applies imported profile JSON cleanly.
-    unsafe {
-        let (chrome, hwnd, lang) = {
-            let st = &*app;
-            (st.chrome(), st.hwnd, st.lang)
-        };
-        let Some(path) = open_profile_file_dialog(
-            hwnd,
-            tr(lang, K::MenuImportProfile),
-            tr(lang, K::FileFilterProfile),
-        ) else {
-            return;
-        };
-        match load_profile_file(&path) {
-            Ok(prof) => {
-                let st = &mut *app;
-                st.backup
-                    .profiles
-                    .retain(|p| !p.name.eq_ignore_ascii_case(&prof.name));
-                st.backup.profiles.push(prof.clone());
-                st.apply_backup_profile(&prof);
-                st.persist_ui_prefs();
-            }
-            Err(e) => show_msg(
-                chrome,
-                tr(lang, K::TitleSaveProfile),
-                &format!("{:#}", e),
-                MB_ICONERROR,
-            ),
-        }
+    pub fn import_profile_from_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.lang;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(tr(lang, K::MenuImportProfile).into()),
+        });
+        let entity = cx.entity();
+        window
+            .spawn(cx, async move |cx| {
+                if let Ok(Ok(Some(paths))) = rx.await {
+                    if let Some(path) = paths.into_iter().next() {
+                        let res = load_profile_file(&path);
+                        let _ = cx.update(|window, cx| match res {
+                            Ok(prof) => {
+                                entity.update(cx, |this, cx| {
+                                    this.backup
+                                        .profiles
+                                        .retain(|p| !p.name.eq_ignore_ascii_case(&prof.name));
+                                    this.backup.profiles.push(prof.clone());
+                                    this.apply_backup_profile(&prof, cx);
+                                    this.persist_ui_prefs(Some(window), cx);
+                                    cx.notify();
+                                });
+                            }
+                            Err(e) => {
+                                open_alert_dialog(
+                                    tr(lang, K::TitleSaveProfile),
+                                    format!("{e:#}"),
+                                    DialogTone::Danger,
+                                    lang,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    }
+                }
+            })
+            .detach();
     }
 }
 

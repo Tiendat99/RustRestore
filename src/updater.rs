@@ -188,6 +188,9 @@ impl Drop for StagingCleanupGuard {
 }
 
 fn post_wakeup(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
     // SAFETY: `hwnd_raw` is the main window handle; `PostMessageW` is thread-safe.
     unsafe {
         PostMessageW(hwnd_raw as _, WM_APP_WORKER, 0, 0);

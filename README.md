@@ -62,44 +62,44 @@ Verify your downloaded ZIP against [`SHA256SUMS.txt`](https://github.com/Tiendat
   - **Dev**: `.ssh`, `.gitconfig` / `.gitignore_global`, VS Code & Cursor settings/keybindings/snippets/profiles + extension list & CLI reinstall, `.gemini`, Home Dotfiles (`.claude`, `.claude.json`, `.codex`, `.npmrc`, `.yarnrc.yml`, `.cargo/config.toml`, `.wslconfig`, `.vimrc`), and Windows Terminal / PowerShell (`PS5` & `PS7`) profiles.
   - **AppData**: Windhawk (`%ProgramData%\Windhawk`), UniGetUI, LocalSend, and Windows Sticky Notes.
   - **Licenses**: Windows/Office activation status (`slmgr.vbs` / `ospp.vbs`, reference only).
-- **Minimalist Windows 11 Fluent UI (`src/theme.rs`, `src/ui/`)**:
-  - Single calm header bar (`Backup Folder` + inline history chevron `▾`, `Browse...`, `Open`, Admin UAC badge, `?` Help, and unified **Settings ▾** menu for Language, Dark/Light Theme, Manual GitHub Updates, Package Managers Status, and Utility Folders).
-  - Streamlined single-toolbar **Backup** and **Restore** views with custom Fluent controls (`RustRestoreFluentDlgClass`), 30px rows, capsule badges, centered empty state, unified **Auto-Backup** schedule card, and collapsible bottom **Activity Log Drawer** (`Ctrl+J`).
-- **Quick Filters, Profiles & Smart Selection Persistence (`src/ui/profiles.rs`, `src/i18n/prefs.rs`)**:
-  - Live Search (`Ctrl+F`) with inline clear `×`, **Filter ▾** popup (`All`, `Found`, `Selected`, `Browsers`, `Dev`, `System`, `Apps & Extra` + **Hide Not Found**), **Profiles ▾** (5 presets, saved user profiles, `.rrprofile.json` import/export), **+ Add Target** (AppData & Custom Folders), and live estimated size + destination free space summary.
-  - Multi-level Tree View (`▸` / double-click / `Left` & `Right` keys up to 5 levels), tri-state `[-]` checkboxes, and smart **Drag & Drop** (drop onto the Backup list to add custom targets, or elsewhere to switch Backup Folder).
+- **GPUI GPU-Accelerated Desktop UI (`src/theme.rs`, `src/ui/`)**:
+  - Custom GPUI title bar + single calm header strip (`Backup Folder` with recent folder history, `Browse...`, `Open`, Admin UAC pill, Light/Dark Theme toggle, `?` Help, and unified **Settings ▾** menu for 8 languages, Manual GitHub Updates, and Package Managers Status) paired with a segmented **Backup · Restore · Auto-Backup** tab bar and Lucide SVG icons.
+  - Virtualized **Backup** and **Restore** tree views (`v_virtual_list`) with tri-state checkboxes, capsule category tags, centered empty state, unified **Auto-Backup** schedule cards, reactive modal dialogs (`Dialog` / `AlertDialog`), toast notifications, and collapsible monospace **Activity Log Drawer** (`Ctrl+J`).
+- **Minimalist Layout, Filters, Profiles & Persistence (`src/ui/profiles.rs`, `src/i18n/prefs.rs`)**:
+  - Live Search (`Ctrl+F`) with inline clear `×`, **Filter ▾** popup (`All`, `Found`, `Selected`, `Browsers`, `Dev`, `System`, `Apps & Extra` + **Hide Not Found**), **Select ▾** (`Recommended`, `All`, `None`), **Profiles ▾** (5 presets, saved user profiles, `.rrprofile.json` import/export), **+ Add ▾** (AppData & Custom Folders), **Password: Off/Set** toggle pill, and live estimated size + destination free space summary in the footer alongside **Preview...** (Dry Run).
+  - Multi-level Tree View (up to 5 levels), tri-state `[-]` checkboxes, and smart **Drag & Drop** (drop files/folders onto the Backup list to add custom targets, or onto the Backup Folder bar to switch root).
 - **Package Manager Reinstall Picker (`Winget` / `Scoop` / `Chocolatey`)**:
   - Reads `WingetApps.json`, `ScoopApps.json`, and `ChocoApps.json` from a snapshot with `All` / `Winget` / `Scoop` / `Choco` filters and reinstalls selected apps cleanly.
 - **Incremental Sync, Mirror Pruning & AES-256-GCM Snapshot Protection**:
-  - Switch via the bottom **Mode** pill between Timestamped Snapshot (`Backup_YYYY-MM-DD_HHMMSS`) and Incremental Sync (`Backup_Latest`, skipping unchanged files, with optional Mirror Sync pruning), or toggle optional `MSZIP` + `PBKDF2-HMAC-SHA256` (600,000 iterations) + `AES-256-GCM` encryption (`snapshot.rrbak`).
+  - Switch in **Auto-Backup** between Timestamped Snapshots (`Backup_YYYY-MM-DD_HHMMSS`) and Incremental Sync (`Backup_Latest`, skipping unchanged files, with optional Mirror Sync pruning), or toggle optional `MSZIP` + `PBKDF2-HMAC-SHA256` (600,000 iterations) + `AES-256-GCM` encryption (`snapshot.rrbak`).
 - **Command-Line Automation & Scheduled Auto-Backup (`src/cli.rs`, `--auto-backup`)**:
   - Scriptable CLI commands (`--help`, `--version`, `--list-snapshots [--json]`, `--verify`, `--dry-run`, `--backup`, `--restore`, `--auto-backup`) with `--password-env` / `--password-stdin` secret handling (blocking plaintext `--password` flags).
   - Register Windows Task Scheduler jobs (`Daily`, `Weekly` with weekday selector, or `At Logon`) with DPAPI-protected optional encryption password, `Keep Last` snapshot retention (`All`, `3`, `5`, `10`), `Run Now`, and `AutoBackup.log`.
 - **8 UI Languages & DPAPI Notice**:
   - Auto-detects Windows UI language or switches live between English, Vietnamese, Simplified Chinese, Japanese, Korean, Spanish, French, and German (`rust-restore-ui.json`), and explicitly reminds users about Chromium DPAPI password portability before reinstalling Windows.
 - **Zero External Runtime Dependencies**:
-  - Built purely on the Windows Win32 API (`windows-sys`), Common Controls v6, Per-Monitor V2 DPI awareness, and `<longPathAware>true</longPathAware>`, with embedded procedural icon, manifest, and `VS_VERSION_INFO` resources.
+  - Built on Rust + GPUI (`Direct3D 11` / `DirectWrite` / `AccessKit` / bundled Lucide SVG icons) targeting `x86_64-pc-windows-msvc` with static C runtime (`+crt-static`), Per-Monitor V2 DPI awareness, and `<longPathAware>true</longPathAware>`, plus embedded procedural multi-res icon, manifest, and `VS_VERSION_INFO` resources—linking strictly standard Windows system DLLs.
 
 ---
 
 ## How to Use
 
-Use the top bar to pick or drag-and-drop your **Backup Folder** (`Browse...` / `Open` / `▾` recent), click the Admin badge to elevate only when restoring protected system targets, click `?` (`F1`) for shortcuts, or open **Settings ▾** for language, theme, updates, and utility folders. Toggle the bottom Activity Log anytime with **Activity Log** (`Ctrl+J`).
+Use the top bar to pick or drag-and-drop your **Backup Folder** (`Browse...` / `Open` / Recent clock menu), toggle **Light/Dark Theme** or open **Settings ▾** in the title bar for language, Admin elevation, Package Managers Status, and GitHub updates, or click `Info` (`F1`) for shortcuts. Toggle the bottom Activity Log anytime with **Activity Log** (`Ctrl+J`).
 
 ### 1. Backup Tab
 
-1. Confirm or browse to your destination **Backup Folder** (dropping folders onto the Backup list adds them directly as custom targets).
-2. Narrow items with **Search** (`Ctrl+F`), **Filter ▾**, or apply a preset/profile via **Profiles ▾**; use **+ Add Target** to include `%APPDATA%`/`%LOCALAPPDATA%` folders or custom paths, and `...` for bulk selection / rescan.
-3. Expand any row (`▸` / double-click) to choose specific sub-items, pick **Mode** (`Snapshot` / `Incremental`) and optional password encryption pills at the bottom, inspect size via **Preview...** (Dry Run), and click **Start Backup**.
+1. Confirm or browse to your destination **Backup Folder** (dropping files/folders onto the Backup list adds them directly as custom targets).
+2. Narrow items with **Search** (`Ctrl+F`), **Filter ▾**, **Select ▾**, or apply a preset/profile via **Profiles ▾**; use **+ Add ▾** to include `%APPDATA%`/`%LOCALAPPDATA%` folders or custom paths.
+3. Expand any row (`>` chevron) to choose specific sub-items, click **Password: Off/Set** if AES-256-GCM encryption is desired, inspect size via **Preview...** (Dry Run) in the footer, and click **Start Backup**.
 
 ### 2. Restore Tab
 
-1. Choose a snapshot from the **Snapshot** dropdown (or click **Refresh** / `F5`), and use **Actions ▾** to **Verify**, **Compare...**, **Encrypt / Unlock**, **Open Snapshot Folder**, or **Delete**.
+1. Choose a snapshot from the **Snapshot** dropdown (or click **Refresh** / `F5`), and use `...` (**Snapshot Actions**) to **Verify**, **Compare**, **Encrypt / Unlock**, or **Delete**.
 2. Filter or bulk-select items via **Search** (`Ctrl+F`) / **Select ▾**, open **Reinstall Apps...** if package lists are present, and click **Restore Selected** (critical overwrites save pre-restore safety backups under `%LOCALAPPDATA%\RustRestore\PreRestoreBackup\`).
 
 ### 3. Auto-Backup Tab
 
-Configure Windows Task Scheduler (**Daily**, **Weekly** + weekday, or **At Logon**), time, backup mode, **Keep Last** (`All` / `3` / `5` / `10`), **Mirror Sync**, optional DPAPI-protected password encryption, click **Sync from Backup Tab**, then **Save & Enable** or **Run Now**.
+Configure Backup Mode (**Incremental Sync**, **Mirror Sync**, optional **AES-256 Encryption** with **Set Password...**), click **Sync from Backup Tab**, then configure Windows Task Scheduler (**Daily**, **Weekly** + weekday, or **At Logon**), time, **Auto Mode**, **Keep Last** (`All` / `3` / `5` / `10`), **Save & Enable**, **Run Now**, **Disable**, or **Open AutoBackup.log**.
 
 ### 4. Command-Line Automation (CLI)
 
@@ -127,8 +127,8 @@ $env:RR_PW = "YourStrongPassphrase"
 
 ### Prerequisites
 
-- Windows x64 (or cross-compilation environment with `x86_64-pc-windows-gnu` MinGW-w64 toolchain)
-- Rust toolchain targeting `x86_64-pc-windows-gnu` ([`rust-toolchain.toml`](rust-toolchain.toml), [`.cargo/config.toml`](.cargo/config.toml))
+- Windows 10/11 (x64) with Visual Studio Build Tools / Windows SDK (`x86_64-pc-windows-msvc`)
+- Rust toolchain targeting `x86_64-pc-windows-msvc` with static CRT (`+crt-static`, configured in [`rust-toolchain.toml`](rust-toolchain.toml) and [`.cargo/config.toml`](.cargo/config.toml))
 
 ### Quality Checks & Portable Bundle
 

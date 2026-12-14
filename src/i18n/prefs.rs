@@ -104,6 +104,7 @@ impl Lang {
         self as usize
     }
 
+    #[cfg(test)]
     pub fn from_index(idx: usize) -> Self {
         Self::ALL.get(idx).copied().unwrap_or(Lang::En)
     }
@@ -302,11 +303,4 @@ pub fn load_or_detect_lang() -> Lang {
         return lang;
     }
     detect_system_lang()
-}
-
-/// Save chosen language next to EXE if writable, else %LOCALAPPDATA%\RustRestore.
-pub fn save_ui_lang(lang: Lang) {
-    let mut prefs = load_ui_prefs();
-    prefs.language = lang.code().to_string();
-    save_ui_prefs(&prefs);
 }

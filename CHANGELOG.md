@@ -4,6 +4,13 @@ All notable changes to **Rust Restore** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.0] - 2026-12-15
+
+### Changed
+- **GPUI GPU-Accelerated Desktop Rewrite (`src/ui/`, `src/theme.rs`, `Cargo.toml`)**: Rewrote the entire desktop GUI from raw Win32/GDI into GPUI (`gpui-kit` + `gpui-component` + bundled Lucide SVG icons) over Direct3D 11 & DirectWrite with virtualized Backup/Restore trees (`v_virtual_list`), segmented `Backup · Restore · Auto-Backup` tabs with icons and labels, reactive `Dialog`/`AlertDialog` modals, toast notifications, `async-channel` worker streaming, Light/Dark theme switching, and `x86_64-pc-windows-msvc` + `+crt-static` linking solely standard Windows system DLLs.
+- **UI Ergonomics & Keyboard Shortcuts (`src/ui/views.rs`, `src/ui/modals.rs`, `src/ui/mod.rs`)**: Consolidated the custom `TitleBar` + calm **Backup Folder** strip (with recent folder menu, `Browse...`, `Open`, drag-and-drop), streamlined Backup/Restore toolbars (`Filter ▾`, `Select ▾`, `Profiles ▾`, `+ Add ▾`, `Password: Off/Set`, `Search`, `Snapshot ▾` actions, `Reinstall Apps...`), refined capsule category tags, Auto-Backup schedule cards with `Switch` toggles, collapsible Activity Log drawer (`Ctrl+J` toggle, `Ctrl+L` clear, `Ctrl+F` search, `Ctrl+1/2/3` tabs, `F5` refresh, `F1` help, `Esc` cancel/close), and embedded `RT_MANIFEST` (`Common-Controls v6`, `PerMonitorV2`, `<longPathAware>true</longPathAware>`, `asInvoker`) alongside icon & version resources in `build.rs`.
+- **CI, Verification & Docs (`.github/workflows/`, `scripts/build-portable.ps1`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`)**: Aligned GitHub Actions CI/Release and `scripts/build-portable.ps1` (`Test-LiveWindow` checking GPUI class `Zed::Window`, bounds, and clean `WM_CLOSE` exit) with `stable-x86_64-pc-windows-msvc` and removed legacy Win32 UI modules (`controls.rs`, `fluent_dlg.rs`, `layout.rs`, `modal.rs`, `win32.rs`).
+
 ## [3.2.0] - 2026-12-14
 
 ### Changed

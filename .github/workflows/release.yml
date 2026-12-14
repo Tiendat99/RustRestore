@@ -25,10 +25,10 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
-      - name: Install Rust toolchain (x86_64-pc-windows-gnu)
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable-x86_64-pc-windows-gnu
+          toolchain: stable-x86_64-pc-windows-msvc
           components: rustfmt, clippy
 
       - name: Cache Cargo artifacts

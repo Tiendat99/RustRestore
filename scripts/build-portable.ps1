@@ -252,21 +252,16 @@ public static class RustRestoreWinVerify {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left, Top, Right, Bottom; }
 
-    public static bool HasSizedChildClass(IntPtr parent, string targetClass, int minW, int minH) {
-        bool ok = false;
-        EnumChildWindows(parent, (child, lParam) => {
-            var cls = new StringBuilder(256);
-            GetClassNameW(child, cls, cls.Capacity);
-            if (string.Equals(cls.ToString(), targetClass, StringComparison.Ordinal)) {
-                RECT rc;
-                if (GetWindowRect(child, out rc) && (rc.Right - rc.Left) >= minW && (rc.Bottom - rc.Top) >= minH) {
-                    ok = true;
-                    return false;
-                }
-            }
-            return true;
-        }, IntPtr.Zero);
-        return ok;
+    public static bool HasMinimumWindowSize(IntPtr hwnd, int minW, int minH, out int width, out int height) {
+        RECT rc;
+        if (GetWindowRect(hwnd, out rc)) {
+            width = rc.Right - rc.Left;
+            height = rc.Bottom - rc.Top;
+            return width >= minW && height >= minH;
+        }
+        width = 0;
+        height = 0;
+        return false;
     }
 
     public static IntPtr FindProcessWindowByClass(int pid, string targetClass, out string title, out bool visible) {
@@ -316,7 +311,7 @@ function Test-LiveWindow {
             if ($proc.HasExited) {
                 throw "Rust Restore.exe exited prematurely with code $($proc.ExitCode)"
             }
-            $hwnd = [RustRestoreWinVerify]::FindProcessWindowByClass($proc.Id, "RustRestoreMainWindow", [ref]$title, [ref]$visible)
+            $hwnd = [RustRestoreWinVerify]::FindProcessWindowByClass($proc.Id, "Zed::Window", [ref]$title, [ref]$visible)
             if ($hwnd -ne [IntPtr]::Zero -and $visible) {
                 break
             }
@@ -324,7 +319,7 @@ function Test-LiveWindow {
         }
 
         if ($hwnd -eq [IntPtr]::Zero -or -not $visible) {
-            throw "Timed out waiting for visible window class 'RustRestoreMainWindow'"
+            throw "Timed out waiting for visible GPUI window class 'Zed::Window'"
         }
 
         try {
@@ -333,21 +328,16 @@ function Test-LiveWindow {
             # Ignore WaitForInputIdle errors if message loop is already tearing down
         }
 
-        # Re-read title in case window finished initial population
-        $hwnd = [RustRestoreWinVerify]::FindProcessWindowByClass($proc.Id, "RustRestoreMainWindow", [ref]$title, [ref]$visible)
+        $hwnd = [RustRestoreWinVerify]::FindProcessWindowByClass($proc.Id, "Zed::Window", [ref]$title, [ref]$visible)
         if ($title -notlike "*Rust Restore*") {
             throw "Unexpected main window title: '$title'"
         }
-        if (-not [RustRestoreWinVerify]::HasSizedChildClass($hwnd, "SysTabControl32", 200, 150)) {
-            throw "Main window layout verification failed: SysTabControl32 was not sized (broken DeferWindowPos layout)"
+        $w = 0
+        $h = 0
+        if (-not [RustRestoreWinVerify]::HasMinimumWindowSize($hwnd, 800, 500, [ref]$w, [ref]$h)) {
+            throw "GPUI main window bounds too small: ${w}x${h} (expected >= 800x500)"
         }
-        if (-not [RustRestoreWinVerify]::HasSizedChildClass($hwnd, "SysListView32", 200, 80)) {
-            throw "Main window layout verification failed: SysListView32 was not sized"
-        }
-        if (-not [RustRestoreWinVerify]::HasSizedChildClass($hwnd, "msctls_progress32", 80, 4)) {
-            throw "Main window layout verification failed: msctls_progress32 footer bar was not sized"
-        }
-        Write-Host "Verified window & layout: Class='RustRestoreMainWindow', HWND=0x$($hwnd.ToInt64().ToString('X')), Title='$title'"
+        Write-Host "Verified GPUI window & size: Class='Zed::Window', HWND=0x$($hwnd.ToInt64().ToString('X')), Size=${w}x${h}, Title='$title'"
 
         # WM_CLOSE = 0x0010
         $posted = [RustRestoreWinVerify]::PostMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
@@ -406,43 +396,42 @@ function Test-CliSmoke {
 
 function Get-DefaultPortableReadmeText {
     return @"
-Rust Restore v3.2.0 - Portable Windows Backup & Restore Tool
+Rust Restore v3.3.0 - Portable Windows Backup & Restore Tool
 =============================================================
 
 1. QUICK START
-   - Double-click "Rust Restore.exe" to launch the Windows GUI (no installation needed).
+   - Double-click "Rust Restore.exe" to launch the Windows GPUI GUI (no installation needed).
    - Standard user permissions handle user folders, browsers, SSH/Git/editor configs, and AppData.
-     Click "Run as Admin" only if restoring system hosts (%SystemRoot%\System32\drivers\etc\hosts),
+     Open Settings -> Run as Admin only when restoring system hosts (%SystemRoot%\System32\drivers\etc\hosts),
      HKLM startup registry keys, or %ProgramData%\Windhawk.
-   - Header: choose or drag-and-drop your Backup Folder ("Browse..." / "Open" / "▾" Recent),
-     click "?" (F1) for keyboard shortcuts, or open "Settings v" for Language (8 locales),
-     Dark/Light Theme, Manual GitHub Updates (SHA-256 verified), Package Managers Status,
-     Pre-Restore Backup folder, and AutoBackup.log.
+   - Header: choose or drag-and-drop your Backup Folder ("Browse..." / "Open" / Recent clock menu),
+     toggle Light/Dark Theme, click Info ("?", F1) for shortcuts, or open the Settings gear menu
+     for Language (8 locales), Package Managers Status, and Manual GitHub Updates (SHA-256 verified).
 
 2. TAB 1 - BACKUP
    - Live-probes 38 built-in user, browser, developer, network, and system targets.
-   - Streamlined toolbar: live Search (Ctrl+F with inline clear button), "Filter v" menu
-     (All / Found / Selected / Browsers / Dev / System / Extra + Hide Not Found),
-     "Profiles v" (5 presets, saved profiles, .rrprofile.json import/export), "+ Add Target"
-     (AppData & Custom Folders), and "..." (Recommended / All / None / Expand-Collapse / Rescan).
-   - Bottom options: switch "Mode" (Snapshot vs Incremental Sync) and optional AES-256-GCM
-     password protection pill, inspect estimated payload size, run "Preview..." (Dry Run),
-     or click "Start Backup".
-   - Expand rows (`▸` / double-click / Left-Right) up to 5 tree levels or right-click a row
-     for single-item backup / open folder. Drag folders onto the Backup list to add custom targets.
+   - Streamlined toolbar: "Filter v" (All / Found / Selected / Browsers / Dev / System / Extra +
+     Hide Not Found), "Select v" (Recommended / All / None), "Expand / Collapse All", "Profiles v"
+     (5 presets, saved profiles, .rrprofile.json import/export), "+ Add v" (AppData & Custom Paths),
+     "Password: Off/Set" AES-256-GCM pill, live Search (Ctrl+F), and "Start Backup".
+   - Footer: inspect estimated payload size & free disk space, run "Preview..." (Dry Run), or
+     toggle the "Activity Log" drawer (Ctrl+J).
+   - Expand rows (`>` chevron) up to 5 tree levels or right-click a row for single-item backup /
+     open source folder. Drag files or folders onto the Backup list to add custom targets.
 
 3. TAB 2 - RESTORE
-   - Pick any discovered Backup_* or Backup_Latest snapshot, click "Refresh" (F5),
-     or open "Actions v" (Verify, Compare..., Encrypt/Unlock, Open Folder, Delete).
-   - Search items (Ctrl+F), pick bulk selection via "Select v", and optionally open
-     "Reinstall Apps..." (Winget / Scoop / Chocolatey) when packages exist in the snapshot.
+   - Pick any discovered Backup_* or Backup_Latest snapshot, click Refresh (F5), or open the "..."
+     Snapshot Actions menu (Verify, Compare, Encrypt/Unlock, Delete).
+   - Search items (Ctrl+F), pick bulk selection via "Select v", and open "Reinstall Apps..."
+     (Winget / Scoop / Chocolatey) when packages exist in the snapshot.
    - Critical overwrites save safety backups under %LOCALAPPDATA%\RustRestore\PreRestoreBackup\
      (retaining the newest 15). Running apps prompt optional auto-close before restoring.
 
 4. TAB 3 - AUTO-BACKUP
-   - Single centered schedule card for Windows Task Scheduler (Daily, Weekly + Weekday picker,
-     or At Logon), mode & retention (All, 3, 5, 10), Mirror Sync, optional DPAPI-protected
-     encryption password, "Sync from Backup Tab", "Save & Enable", "Run Now", and "Disable".
+   - Switch between Snapshot mode and Incremental Sync (with optional Mirror Sync & AES-256-GCM
+     password protection), click "Sync from Backup Tab", then configure Windows Task Scheduler
+     (Daily, Weekly + Weekday picker, or At Logon), Keep Last retention (All, 3, 5, 10),
+     "Save & Enable", "Run Now", and "Disable".
 
 5. COMMAND-LINE AUTOMATION & SHORTCUTS
    - Shortcuts: Ctrl+F (Search), F5 (Refresh/Scan), Ctrl+1/2/3 (Tabs), Ctrl+L (Clear Log),
@@ -483,7 +472,7 @@ try {
     Invoke-Cargo -CargoExe $CargoExe -Arguments (@("build", "--release") + $OfflineArgs + @("--locked"))
 
     $ExeCandidates = @(
-        (Join-Path $RepoRoot "target\x86_64-pc-windows-gnu\release\rust-restore.exe"),
+        (Join-Path $RepoRoot "target\x86_64-pc-windows-msvc\release\rust-restore.exe"),
         (Join-Path $RepoRoot "target\release\rust-restore.exe")
     )
     $BuiltExe = $ExeCandidates |
@@ -492,7 +481,7 @@ try {
         Sort-Object LastWriteTimeUtc -Descending |
         Select-Object -First 1 -ExpandProperty FullName
     if (-not $BuiltExe) {
-        throw "Built release binary not found in target\x86_64-pc-windows-gnu\release or target\release"
+        throw "Built release binary not found in target\x86_64-pc-windows-msvc\release or target\release"
     }
 
     $BuiltSize = (Get-Item $BuiltExe).Length

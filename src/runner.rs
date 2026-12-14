@@ -165,6 +165,9 @@ fn stable_path_hash(path: &Path) -> u64 {
 }
 
 fn post_worker_wakeup(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
     unsafe {
         PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
     }

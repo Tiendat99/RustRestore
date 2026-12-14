@@ -20,26 +20,12 @@ fn main() {
     println!("cargo:rustc-link-arg-bins={}", res_obj.display());
 }
 
-fn parse_pkg_version(raw: &str) -> (u16, u16, u16) {
-    let core = raw.split(['-', '+']).next().unwrap_or("0.0.0");
-    let mut parts = core.split('.');
-    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-    (major, minor, patch)
-}
-
 fn app_manifest_xml(ver_quad: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="{ver_quad}" processorArchitecture="amd64" name="RustRestore.App" type="win32"/>
-  <description>Rust Restore - Windows User Data Backup and Restore</description>
-  <dependency>
-    <dependentAssembly>
-      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
-    </dependentAssembly>
-  </dependency>
+  <description>Rust Restore</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -47,16 +33,36 @@ fn app_manifest_xml(ver_quad: &str) -> String {
       </requestedPrivileges>
     </security>
   </trustInfo>
-  <asmv3:application>
-    <asmv3:windowsSettings>
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
+    </application>
+  </compatibility>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
       <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
-    </asmv3:windowsSettings>
-  </asmv3:application>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
 </assembly>
 "#
     )
+}
+
+fn parse_pkg_version(raw: &str) -> (u16, u16, u16) {
+    let core = raw.split(['-', '+']).next().unwrap_or("0.0.0");
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor, patch)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -424,7 +430,7 @@ fn build_version_info_resource(ver_quad: &str, ver: (u16, u16, u16)) -> Vec<u8> 
     })
 }
 
-fn build_rsrc_coff(frames: &[IconFrame], version_info: &[u8], manifest_xml: &[u8]) -> Vec<u8> {
+fn build_rsrc_coff(frames: &[IconFrame], version_info: &[u8], manifest: &[u8]) -> Vec<u8> {
     // Build GRPICONDIR payload for RT_GROUP_ICON
     let mut grp = Vec::new();
     grp.extend_from_slice(&0u16.to_le_bytes());
@@ -485,7 +491,7 @@ fn build_rsrc_coff(frames: &[IconFrame], version_info: &[u8], manifest_xml: &[u8
             type_id: 24, // RT_MANIFEST
             leaves: vec![Leaf {
                 res_id: 1,
-                data: manifest_xml,
+                data: manifest,
             }],
         },
     ];

@@ -837,43 +837,6 @@ pub fn browse_folder(owner: isize, title: &str) -> Option<PathBuf> {
     None
 }
 
-/// Open a native Windows Open File dialog with a custom "All Files" filter label.
-pub fn browse_file_with_filter(
-    owner: isize,
-    title: &str,
-    all_files_label: &str,
-) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::Controls::Dialogs::{
-            GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
-        };
-
-        // SAFETY: `OPENFILENAMEW` is zero-initialized with valid `lStructSize` and wide string buffers.
-        unsafe {
-            let mut file_buf = [0u16; 1024];
-            let filter_str = format!("{all_files_label}\0*.*\0");
-            let filter_w = to_wide(&filter_str);
-            let title_w = to_wide(title);
-            let mut ofn: OPENFILENAMEW = std::mem::zeroed();
-            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-            ofn.hwndOwner = owner as _;
-            ofn.lpstrFilter = filter_w.as_ptr();
-            ofn.lpstrFile = file_buf.as_mut_ptr();
-            ofn.nMaxFile = file_buf.len() as u32;
-            ofn.lpstrTitle = title_w.as_ptr();
-            ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-            if GetOpenFileNameW(&mut ofn) != 0 {
-                let s = from_wide_buf(&file_buf);
-                if !s.is_empty() {
-                    return Some(PathBuf::from(s));
-                }
-            }
-        }
-    }
-    None
-}
-
 /// Returns true if the current process is running with Administrator privileges via process token elevation.
 pub fn is_admin() -> bool {
     #[cfg(windows)]

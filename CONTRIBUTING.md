@@ -4,8 +4,8 @@ Contributions are welcome via Pull Requests to `main`.
 
 ## Development Setup
 
-- **OS**: Windows 10/11 (x64)
-- **Toolchain**: `stable-x86_64-pc-windows-gnu` (configured in [`rust-toolchain.toml`](rust-toolchain.toml) and [`.cargo/config.toml`](.cargo/config.toml))
+- **OS**: Windows 10/11 (x64) with Visual Studio Build Tools / Windows SDK
+- **Toolchain**: `stable-x86_64-pc-windows-msvc` with `+crt-static` (configured in [`rust-toolchain.toml`](rust-toolchain.toml) and [`.cargo/config.toml`](.cargo/config.toml))
 
 ## Required Verification
 

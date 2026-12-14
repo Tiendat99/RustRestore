@@ -1,4 +1,5 @@
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 pub enum K {
     // Window & Top Bar
     MainWindowTitle,

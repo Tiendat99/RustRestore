@@ -4,9 +4,9 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `3.2.x` | Yes       |
-| `3.1.x` | Upgrade to `3.2.x` |
-| `< 3.1` | No        |
+| `3.3.x` | Yes       |
+| `3.2.x` | Upgrade to `3.3.x` |
+| `<= 3.1` | No        |
 
 ## Reporting a Vulnerability
 
@@ -14,7 +14,7 @@ Please **do not** open a public GitHub issue for security vulnerabilities, crede
 
 Instead, report vulnerabilities privately through GitHub's **Security Advisories** (*Security -> Advisories -> Report a vulnerability*) on this repository. Include:
 
-- Affected version and build target (`x86_64-pc-windows-gnu`)
+- Affected version and build target (`x86_64-pc-windows-msvc`)
 - Windows version and privilege context (Standard user vs. Administrator)
 - Clear reproduction steps or proof-of-concept
 - Potential impact
