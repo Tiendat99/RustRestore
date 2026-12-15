@@ -24,7 +24,10 @@ use crate::targets::{
 use crate::theme::CellTone;
 use crate::win::{appdata_local, appdata_roaming};
 
-use super::state::{BackupFilter, RowKind, RustRestoreApp, SelectOption, VisibleRow};
+use super::state::{
+    BackupData, BackupFilter, BackupSelectMode, RestoreData, RestoreSelectMode, RowKind,
+    RustRestoreApp, SelectOption, VisibleRow,
+};
 
 pub fn apply_excluded_subkeys(nodes: &mut [TreeNode], excluded: &HashSet<String>) {
     for n in nodes {
@@ -288,20 +291,8 @@ impl RustRestoreApp {
             .is_empty()
             .then(|| self.backup.pending_builtin_ids.take())
             .flatten();
-        self.backup.checked = probed
-            .iter()
-            .map(|p| {
-                old_checks
-                    .get(&p.item.id)
-                    .copied()
-                    .or_else(|| {
-                        initial_saved
-                            .as_ref()
-                            .map(|ids| ids.iter().any(|id| id == &p.item.id))
-                    })
-                    .unwrap_or(p.item.default_on)
-            })
-            .collect();
+        self.backup.checked =
+            resolve_initial_backup_checked(&probed, &old_checks, initial_saved.as_deref());
         self.backup.probed = probed;
         self.backup.expandable = expandable;
         let valid_ids: HashSet<&str> = self
@@ -769,29 +760,13 @@ impl RustRestoreApp {
         self.rebuild_backup_tree(cx);
     }
 
-    pub fn set_all_backup_checks(&mut self, mode: i32, cx: &App) {
-        for (i, p) in self.backup.probed.iter().enumerate() {
-            let chk = match mode {
-                2 => p.item.default_on,
-                1 => true,
-                _ => false,
-            };
-            self.backup.checked[i] = chk;
-            if let Some(roots) = self.backup.tree.get_mut(&p.item.id) {
-                for r in roots.iter_mut() {
-                    set_subtree_checked(r, chk);
-                }
-            }
-        }
-        if mode == 0 {
-            for a in &mut self.backup.appdata {
-                a.checked = false;
-            }
-            for c in &mut self.backup.custom {
-                c.checked = false;
-            }
-        }
+    pub fn set_all_backup_checks(&mut self, mode: BackupSelectMode, cx: &App) {
+        apply_backup_select_mode(&mut self.backup, mode);
         self.rebuild_backup_tree(cx);
+    }
+
+    pub fn active_backup_select_mode(&self) -> Option<BackupSelectMode> {
+        detect_backup_select_mode(&self.backup)
     }
 
     pub fn on_backup_row_checked(&mut self, row_idx: usize, checked: bool, cx: &App) {
@@ -1186,26 +1161,13 @@ impl RustRestoreApp {
         self.rebuild_restore_tree(cx);
     }
 
-    pub fn set_all_restore_checks(&mut self, mode: i32, cx: &App) {
-        let Some(snap) = self.restore.snapshots.get(self.restore.active) else {
-            return;
-        };
-        let len = snap.manifest.items.len().min(self.restore.checked.len());
-        for i in 0..len {
-            let entry = &self.restore.snapshots[self.restore.active].manifest.items[i];
-            let chk = match mode {
-                2 => entry.restorable,
-                1 => true,
-                _ => false,
-            };
-            self.restore.checked[i] = chk;
-            if let Some(roots) = self.restore.tree.get_mut(&entry.id) {
-                for r in roots.iter_mut() {
-                    set_subtree_checked(r, chk);
-                }
-            }
-        }
+    pub fn set_all_restore_checks(&mut self, mode: RestoreSelectMode, cx: &App) {
+        apply_restore_select_mode(&mut self.restore, mode);
         self.rebuild_restore_tree(cx);
+    }
+
+    pub fn active_restore_select_mode(&self) -> Option<RestoreSelectMode> {
+        detect_restore_select_mode(&self.restore)
     }
 
     pub fn on_restore_row_checked(&mut self, row_idx: usize, checked: bool, cx: &App) {
@@ -1293,4 +1255,292 @@ fn propagate_ancestor_check(roots: &mut [TreeNode], child_path: &[usize], root_c
         }
     }
     *root_checked = roots.iter().any(|r| r.checked);
+}
+
+pub(crate) fn resolve_initial_backup_checked(
+    probed: &[ProbedItem],
+    old_checks: &HashMap<String, bool>,
+    initial_saved: Option<&[String]>,
+) -> Vec<bool> {
+    probed
+        .iter()
+        .map(|p| {
+            old_checks
+                .get(&p.item.id)
+                .copied()
+                .or_else(|| initial_saved.map(|ids| ids.iter().any(|id| id == &p.item.id)))
+                .unwrap_or(p.suggested_on)
+        })
+        .collect()
+}
+
+pub(crate) fn apply_backup_select_mode(data: &mut BackupData, mode: BackupSelectMode) {
+    for (i, p) in data.probed.iter().enumerate() {
+        let chk = match mode {
+            BackupSelectMode::Recommended => p.suggested_on,
+            BackupSelectMode::All => true,
+            BackupSelectMode::None => false,
+        };
+        data.checked[i] = chk;
+        if let Some(roots) = data.tree.get_mut(&p.item.id) {
+            for r in roots.iter_mut() {
+                set_subtree_checked(r, chk);
+            }
+        }
+    }
+    let extras_chk = matches!(mode, BackupSelectMode::All);
+    for a in &mut data.appdata {
+        a.checked = extras_chk;
+        if let Some(roots) = data.appdata_tree.get_mut(&appdata_tree_key(a)) {
+            for r in roots.iter_mut() {
+                set_subtree_checked(r, extras_chk);
+            }
+        }
+    }
+    for c in &mut data.custom {
+        c.checked = extras_chk;
+        if let Some(roots) = data.custom_tree.get_mut(&custom_tree_key(&c.path)) {
+            for r in roots.iter_mut() {
+                set_subtree_checked(r, extras_chk);
+            }
+        }
+    }
+}
+
+pub(crate) fn detect_backup_select_mode(data: &BackupData) -> Option<BackupSelectMode> {
+    if data.probed.is_empty() && data.appdata.is_empty() && data.custom.is_empty() {
+        return None;
+    }
+    let matches = |mode: BackupSelectMode| -> bool {
+        let builtins_ok = data
+            .probed
+            .iter()
+            .zip(data.checked.iter().copied())
+            .all(|(p, chk)| match mode {
+                BackupSelectMode::Recommended => chk == p.suggested_on,
+                BackupSelectMode::All => chk,
+                BackupSelectMode::None => !chk,
+            });
+        let extras_target = matches!(mode, BackupSelectMode::All);
+        let appdata_ok = data.appdata.iter().all(|a| a.checked == extras_target);
+        let custom_ok = data.custom.iter().all(|c| c.checked == extras_target);
+        builtins_ok && appdata_ok && custom_ok
+    };
+    if matches(BackupSelectMode::Recommended) {
+        Some(BackupSelectMode::Recommended)
+    } else if matches(BackupSelectMode::All) {
+        Some(BackupSelectMode::All)
+    } else if matches(BackupSelectMode::None) {
+        Some(BackupSelectMode::None)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn apply_restore_select_mode(data: &mut RestoreData, mode: RestoreSelectMode) {
+    let Some(snap) = data.snapshots.get(data.active) else {
+        return;
+    };
+    let len = snap.manifest.items.len().min(data.checked.len());
+    for i in 0..len {
+        let entry = &snap.manifest.items[i];
+        let chk = match mode {
+            RestoreSelectMode::Restorable => entry.restorable,
+            RestoreSelectMode::All => true,
+            RestoreSelectMode::None => false,
+        };
+        data.checked[i] = chk;
+        if let Some(roots) = data.tree.get_mut(&entry.id) {
+            for r in roots.iter_mut() {
+                set_subtree_checked(r, chk);
+            }
+        }
+    }
+}
+
+pub(crate) fn detect_restore_select_mode(data: &RestoreData) -> Option<RestoreSelectMode> {
+    let snap = data.snapshots.get(data.active)?;
+    if snap.manifest.items.is_empty() || data.checked.len() < snap.manifest.items.len() {
+        return None;
+    }
+    let matches = |mode: RestoreSelectMode| -> bool {
+        snap.manifest
+            .items
+            .iter()
+            .zip(data.checked.iter().copied())
+            .all(|(entry, chk)| match mode {
+                RestoreSelectMode::Restorable => chk == entry.restorable,
+                RestoreSelectMode::All => chk,
+                RestoreSelectMode::None => !chk,
+            })
+    };
+    if matches(RestoreSelectMode::Restorable) {
+        Some(RestoreSelectMode::Restorable)
+    } else if matches(RestoreSelectMode::All) {
+        Some(RestoreSelectMode::All)
+    } else if matches(RestoreSelectMode::None) {
+        Some(RestoreSelectMode::None)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::{AppDataChoice, CustomChoice};
+    use crate::targets::{BackupItem, EntryKind, ItemStrategy, Manifest, ManifestEntry};
+
+    fn make_probed(id: &str, default_on: bool, found: bool) -> ProbedItem {
+        ProbedItem {
+            item: BackupItem {
+                id: id.into(),
+                display: id.into(),
+                category: "Test".into(),
+                subdir: id.into(),
+                default_on,
+                restorable: true,
+                restore_note: String::new(),
+                needs_admin_restore: false,
+                strategy: ItemStrategy::AppsList,
+            },
+            status_badge: if found { "ready" } else { "not found" }.into(),
+            suggested_on: default_on && found,
+            found,
+            badge_tone: CellTone::Text,
+            est_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn initial_scan_checks_only_found_defaults() {
+        let probed = vec![
+            make_probed("desktop", true, true),
+            make_probed("firefox", true, false),
+            make_probed("pictures", false, true),
+        ];
+        let initial = resolve_initial_backup_checked(&probed, &HashMap::new(), None);
+        assert_eq!(initial, vec![true, false, false]);
+    }
+
+    #[test]
+    fn backup_select_modes_match_intended_semantics() {
+        let mut data = BackupData {
+            probed: vec![
+                make_probed("desktop", true, true),
+                make_probed("firefox", true, false),
+                make_probed("pictures", false, true),
+            ],
+            checked: vec![false, false, false],
+            appdata: vec![AppDataChoice {
+                scope_roaming: true,
+                folder: "Obsidian".into(),
+                badge: "10 B".into(),
+                checked: true,
+                bytes: 10,
+            }],
+            custom: vec![CustomChoice {
+                path: PathBuf::from("C:\\tmp\\Work"),
+                badge: "20 B".into(),
+                checked: true,
+                bytes: 20,
+            }],
+            ..Default::default()
+        };
+
+        apply_backup_select_mode(&mut data, BackupSelectMode::Recommended);
+        assert_eq!(data.checked, vec![true, false, false]);
+        assert!(!data.appdata[0].checked);
+        assert!(!data.custom[0].checked);
+        assert_eq!(
+            detect_backup_select_mode(&data),
+            Some(BackupSelectMode::Recommended)
+        );
+
+        apply_backup_select_mode(&mut data, BackupSelectMode::All);
+        assert_eq!(data.checked, vec![true, true, true]);
+        assert!(data.appdata[0].checked);
+        assert!(data.custom[0].checked);
+        assert_eq!(
+            detect_backup_select_mode(&data),
+            Some(BackupSelectMode::All)
+        );
+
+        apply_backup_select_mode(&mut data, BackupSelectMode::None);
+        assert_eq!(data.checked, vec![false, false, false]);
+        assert!(!data.appdata[0].checked);
+        assert!(!data.custom[0].checked);
+        assert_eq!(
+            detect_backup_select_mode(&data),
+            Some(BackupSelectMode::None)
+        );
+    }
+
+    #[test]
+    fn restore_select_modes_match_intended_semantics() {
+        let mut data = RestoreData {
+            snapshots: vec![SnapshotInfo {
+                snapshot_dir: PathBuf::from("C:\\tmp\\snap"),
+                display_name: "snap".into(),
+                manifest: Manifest {
+                    items: vec![
+                        ManifestEntry {
+                            id: "desktop".into(),
+                            display: "Desktop".into(),
+                            category: "User".into(),
+                            subdir: "Desktop".into(),
+                            restorable: true,
+                            restore_note: String::new(),
+                            kind: EntryKind::BuiltIn,
+                            target_name: None,
+                            original_path: None,
+                            needs_admin: false,
+                        },
+                        ManifestEntry {
+                            id: "store_apps".into(),
+                            display: "Store".into(),
+                            category: "Apps".into(),
+                            subdir: "Apps".into(),
+                            restorable: false,
+                            restore_note: "ref".into(),
+                            kind: EntryKind::BuiltIn,
+                            target_name: None,
+                            original_path: None,
+                            needs_admin: false,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                size_bytes: 100,
+                encrypted: false,
+                incomplete: false,
+                winget_packages: Vec::new(),
+                scoop_packages: Vec::new(),
+                choco_packages: Vec::new(),
+            }],
+            checked: vec![false, false],
+            ..Default::default()
+        };
+
+        apply_restore_select_mode(&mut data, RestoreSelectMode::Restorable);
+        assert_eq!(data.checked, vec![true, false]);
+        assert_eq!(
+            detect_restore_select_mode(&data),
+            Some(RestoreSelectMode::Restorable)
+        );
+
+        apply_restore_select_mode(&mut data, RestoreSelectMode::All);
+        assert_eq!(data.checked, vec![true, true]);
+        assert_eq!(
+            detect_restore_select_mode(&data),
+            Some(RestoreSelectMode::All)
+        );
+
+        apply_restore_select_mode(&mut data, RestoreSelectMode::None);
+        assert_eq!(data.checked, vec![false, false]);
+        assert_eq!(
+            detect_restore_select_mode(&data),
+            Some(RestoreSelectMode::None)
+        );
+    }
 }

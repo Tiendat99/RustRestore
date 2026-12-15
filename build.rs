@@ -12,6 +12,9 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let res_obj = out_dir.join("rust_restore_res.o");
     let frames = build_icon_frames();
+    let brand_png = encode_png_rgba(64, 64, &render_icon_rgba(64));
+    fs::write(out_dir.join("app_brand_icon.png"), &brand_png)
+        .expect("failed to write brand icon PNG");
     let version_info = build_version_info_resource(&ver_quad, ver);
     let manifest_xml = app_manifest_xml(&ver_quad);
     let coff = build_rsrc_coff(&frames, &version_info, manifest_xml.as_bytes());

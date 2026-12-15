@@ -396,7 +396,7 @@ function Test-CliSmoke {
 
 function Get-DefaultPortableReadmeText {
     return @"
-Rust Restore v3.3.0 - Portable Windows Backup & Restore Tool
+Rust Restore v3.3.1 - Portable Windows Backup & Restore Tool
 =============================================================
 
 1. QUICK START
@@ -416,8 +416,8 @@ Rust Restore v3.3.0 - Portable Windows Backup & Restore Tool
      "Password: Off/Set" AES-256-GCM pill, live Search (Ctrl+F), and "Start Backup".
    - Footer: inspect estimated payload size & free disk space, run "Preview..." (Dry Run), or
      toggle the "Activity Log" drawer (Ctrl+J).
-   - Expand rows (`>` chevron) up to 5 tree levels or right-click a row for single-item backup /
-     open source folder. Drag files or folders onto the Backup list to add custom targets.
+   - Expand rows (">" chevron or double-click) up to 5 tree levels or right-click a row for
+     single-item backup / open source folder. Drag files or folders onto the Backup list to add custom targets.
 
 3. TAB 2 - RESTORE
    - Pick any discovered Backup_* or Backup_Latest snapshot, click Refresh (F5), or open the "..."

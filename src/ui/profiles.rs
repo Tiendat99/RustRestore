@@ -165,7 +165,7 @@ impl RustRestoreApp {
     pub fn apply_preset(&mut self, preset: BuiltInPreset, cx: &App) {
         let mut count = 0usize;
         for (idx, probed) in self.backup.probed.iter().enumerate() {
-            let hit = preset.matches_item(&probed.item.id);
+            let hit = probed.found && preset.matches_item(&probed.item.id);
             if let Some(slot) = self.backup.checked.get_mut(idx) {
                 *slot = hit;
                 if hit {

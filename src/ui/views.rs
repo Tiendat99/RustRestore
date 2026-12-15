@@ -20,9 +20,9 @@ use gpui_kit::component::{
     Sizable as _, StyledExt as _, TitleBar,
 };
 use gpui_kit::gpui::{
-    div, prelude::FluentBuilder as _, px, size, Anchor, AnyElement, Context, ExternalPaths, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, Window,
+    div, img, prelude::FluentBuilder as _, px, size, Anchor, AnyElement, ClickEvent, Context,
+    ExternalPaths, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Window,
 };
 
 use crate::i18n::{fmt_reinstall_btn, tr, Lang, K};
@@ -30,7 +30,9 @@ use crate::theme::CellTone;
 use crate::updater::CURRENT_VERSION;
 
 use super::profiles::BuiltInPreset;
-use super::state::{BackupFilter, RowKind, RustRestoreApp, VisibleRow};
+use super::state::{
+    BackupFilter, BackupSelectMode, RestoreSelectMode, RowKind, RustRestoreApp, VisibleRow,
+};
 use super::{
     CancelActiveOp, ClearLogShortcut, FocusSearch, OpenHelp, RefreshTab, SwitchTab1, SwitchTab2,
     SwitchTab3, ToggleLogDrawer,
@@ -172,9 +174,10 @@ impl RustRestoreApp {
                         .gap_2()
                         .items_center()
                         .child(
-                            Icon::new(LucideIcon::ShieldCheck)
-                                .size(px(16.))
-                                .text_color(cx.theme().primary),
+                            img(self.brand_icon.clone())
+                                .w(px(18.))
+                                .h(px(18.))
+                                .rounded(px(4.)),
                         )
                         .child(
                             div()
@@ -428,21 +431,40 @@ impl RustRestoreApp {
             .child(
                 TabBar::new("main-tabs")
                     .segmented()
+                    .small()
                     .flex_shrink_0()
                     .selected_index(self.active_tab)
                     .on_click(cx.listener(|this, idx: &usize, win, cx| {
                         this.switch_tab(*idx, win, cx);
                     }))
                     .children([
-                        Tab::new()
-                            .prefix(Icon::new(LucideIcon::Archive).size(px(14.)))
-                            .label(tr(lang, K::TabBackup)),
-                        Tab::new()
-                            .prefix(Icon::new(LucideIcon::ArchiveRestore).size(px(14.)))
-                            .label(tr(lang, K::TabRestore)),
-                        Tab::new()
-                            .prefix(Icon::new(LucideIcon::Clock).size(px(14.)))
-                            .label(tr(lang, K::TabAutoBackup)),
+                        Tab::new().child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .justify_center()
+                                .px_1()
+                                .child(Icon::new(LucideIcon::Archive).size(px(13.)))
+                                .child(tr(lang, K::TabBackup)),
+                        ),
+                        Tab::new().child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .justify_center()
+                                .px_1()
+                                .child(Icon::new(LucideIcon::ArchiveRestore).size(px(13.)))
+                                .child(tr(lang, K::TabRestore)),
+                        ),
+                        Tab::new().child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .justify_center()
+                                .px_1()
+                                .child(Icon::new(LucideIcon::Clock).size(px(13.)))
+                                .child(tr(lang, K::TabAutoBackup)),
+                        ),
                     ]),
             )
     }
@@ -526,7 +548,8 @@ impl RustRestoreApp {
                                         )
                                     }),
                             )
-                            .child(
+                            .child({
+                                let active_sel = self.active_backup_select_mode();
                                 Button::new("bk-select-btn")
                                     .outline()
                                     .small()
@@ -537,32 +560,50 @@ impl RustRestoreApp {
                                         let e0 = entity_sel.clone();
                                         let e1 = entity_sel.clone();
                                         let e2 = entity_sel.clone();
-                                        menu.item(PopupMenuItem::new(tr(lang, K::BtnRecommended)).on_click(
-                                            move |_, _, cx| {
-                                                let _ = e0.update(cx, |this, cx| {
-                                                    this.set_all_backup_checks(0, cx);
-                                                    cx.notify();
-                                                });
-                                            },
-                                        ))
-                                        .item(PopupMenuItem::new(tr(lang, K::BtnAll)).on_click(
-                                            move |_, _, cx| {
-                                                let _ = e1.update(cx, |this, cx| {
-                                                    this.set_all_backup_checks(1, cx);
-                                                    cx.notify();
-                                                });
-                                            },
-                                        ))
-                                        .item(PopupMenuItem::new(tr(lang, K::BtnNone)).on_click(
-                                            move |_, _, cx| {
-                                                let _ = e2.update(cx, |this, cx| {
-                                                    this.set_all_backup_checks(2, cx);
-                                                    cx.notify();
-                                                });
-                                            },
-                                        ))
-                                    }),
-                            )
+                                        menu.item(
+                                            PopupMenuItem::new(tr(lang, K::BtnRecommended))
+                                                .checked(
+                                                    active_sel
+                                                        == Some(BackupSelectMode::Recommended),
+                                                )
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = e0.update(cx, |this, cx| {
+                                                        this.set_all_backup_checks(
+                                                            BackupSelectMode::Recommended,
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(tr(lang, K::BtnAll))
+                                                .checked(active_sel == Some(BackupSelectMode::All))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = e1.update(cx, |this, cx| {
+                                                        this.set_all_backup_checks(
+                                                            BackupSelectMode::All,
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(tr(lang, K::BtnNone))
+                                                .checked(active_sel == Some(BackupSelectMode::None))
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = e2.update(cx, |this, cx| {
+                                                        this.set_all_backup_checks(
+                                                            BackupSelectMode::None,
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                    })
+                            })
                             .child(
                                 Button::new("bk-expand-all")
                                     .outline()
@@ -724,7 +765,7 @@ impl RustRestoreApp {
                                 Button::new("bk-pw-pill")
                                     .outline()
                                     .small()
-                                    .selected(enc_on && enc_has_pw)
+                                    .selected(enc_on)
                                     .disabled(busy)
                                     .icon(if enc_on {
                                         LucideIcon::Lock
@@ -733,6 +774,8 @@ impl RustRestoreApp {
                                     })
                                     .label(if enc_on && enc_has_pw {
                                         tr(lang, K::BtnPwSet)
+                                    } else if enc_on {
+                                        tr(lang, K::PwStatPrompt)
                                     } else {
                                         tr(lang, K::BtnPwOff)
                                     })
@@ -954,7 +997,8 @@ impl RustRestoreApp {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(
+                            .child({
+                                let active_rs_sel = self.active_restore_select_mode();
                                 Button::new("rs-select-btn")
                                     .outline()
                                     .small()
@@ -969,34 +1013,55 @@ impl RustRestoreApp {
                                             let e2 = entity_sel.clone();
                                             menu.item(
                                                 PopupMenuItem::new(tr(lang, K::BtnRestorable))
+                                                    .checked(
+                                                        active_rs_sel
+                                                            == Some(RestoreSelectMode::Restorable),
+                                                    )
                                                     .on_click(move |_, _, cx| {
                                                         let _ = e0.update(cx, |this, cx| {
-                                                            this.set_all_restore_checks(0, cx);
+                                                            this.set_all_restore_checks(
+                                                                RestoreSelectMode::Restorable,
+                                                                cx,
+                                                            );
                                                             cx.notify();
                                                         });
                                                     }),
                                             )
-                                            .item(PopupMenuItem::new(tr(lang, K::BtnAll)).on_click(
-                                                move |_, _, cx| {
-                                                    let _ = e1.update(cx, |this, cx| {
-                                                        this.set_all_restore_checks(1, cx);
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            ))
                                             .item(
-                                                PopupMenuItem::new(tr(lang, K::BtnNone)).on_click(
-                                                    move |_, _, cx| {
-                                                        let _ = e2.update(cx, |this, cx| {
-                                                            this.set_all_restore_checks(2, cx);
+                                                PopupMenuItem::new(tr(lang, K::BtnAll))
+                                                    .checked(
+                                                        active_rs_sel
+                                                            == Some(RestoreSelectMode::All),
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = e1.update(cx, |this, cx| {
+                                                            this.set_all_restore_checks(
+                                                                RestoreSelectMode::All,
+                                                                cx,
+                                                            );
                                                             cx.notify();
                                                         });
-                                                    },
-                                                ),
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(tr(lang, K::BtnNone))
+                                                    .checked(
+                                                        active_rs_sel
+                                                            == Some(RestoreSelectMode::None),
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = e2.update(cx, |this, cx| {
+                                                            this.set_all_restore_checks(
+                                                                RestoreSelectMode::None,
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                    }),
                                             )
                                         },
-                                    ),
-                            )
+                                    )
+                            })
                             .child(
                                 Button::new("rs-expand-all")
                                     .outline()
@@ -1134,6 +1199,7 @@ impl RustRestoreApp {
         let is_selected = self.bk_selected_row == Some(idx);
         let lang = self.lang;
         let entity = cx.entity().downgrade();
+        let can_expand = row.expandable;
         let row_for_ctx = row.clone();
 
         h_flex()
@@ -1147,9 +1213,14 @@ impl RustRestoreApp {
             .border_color(cx.theme().border)
             .when(is_selected, |el| el.bg(cx.theme().list_active))
             .hover(|s| s.bg(cx.theme().list_hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, win, cx| {
                 this.bk_selected_row = Some(idx);
-                cx.notify();
+                this.focus_handle.focus(win, cx);
+                if ev.click_count() >= 2 && can_expand {
+                    this.toggle_backup_expand(idx, cx);
+                } else {
+                    cx.notify();
+                }
             }))
             .context_menu(move |menu, _, _| {
                 let e_chk = entity.clone();
@@ -1238,6 +1309,7 @@ impl RustRestoreApp {
         let is_selected = self.rs_selected_row == Some(idx);
         let lang = self.lang;
         let entity = cx.entity().downgrade();
+        let can_expand = row.expandable;
         let row_for_ctx = row.clone();
         let snap_encrypted = self
             .restore
@@ -1269,9 +1341,14 @@ impl RustRestoreApp {
             .border_color(cx.theme().border)
             .when(is_selected, |el| el.bg(cx.theme().list_active))
             .hover(|s| s.bg(cx.theme().list_hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, ev: &ClickEvent, win, cx| {
                 this.rs_selected_row = Some(idx);
-                cx.notify();
+                this.focus_handle.focus(win, cx);
+                if ev.click_count() >= 2 && can_expand {
+                    this.toggle_restore_expand(idx, cx);
+                } else {
+                    cx.notify();
+                }
             }))
             .context_menu(move |menu, _, _| {
                 let e_chk = entity.clone();

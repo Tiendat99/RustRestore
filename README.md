@@ -90,7 +90,7 @@ Use the top bar to pick or drag-and-drop your **Backup Folder** (`Browse...` / `
 
 1. Confirm or browse to your destination **Backup Folder** (dropping files/folders onto the Backup list adds them directly as custom targets).
 2. Narrow items with **Search** (`Ctrl+F`), **Filter ▾**, **Select ▾**, or apply a preset/profile via **Profiles ▾**; use **+ Add ▾** to include `%APPDATA%`/`%LOCALAPPDATA%` folders or custom paths.
-3. Expand any row (`>` chevron) to choose specific sub-items, click **Password: Off/Set** if AES-256-GCM encryption is desired, inspect size via **Preview...** (Dry Run) in the footer, and click **Start Backup**.
+3. Expand any row (`>` chevron or double-click) to choose specific sub-items, click **Password: Off/Set** if AES-256-GCM encryption is desired, inspect size via **Preview...** (Dry Run) in the footer, and click **Start Backup**.
 
 ### 2. Restore Tab
 

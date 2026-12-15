@@ -7,7 +7,7 @@ mod state;
 mod tree;
 mod views;
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use anyhow::Result;
 use gpui_kit::assets::AllAssets;
@@ -16,8 +16,8 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{SearchableVec, SelectEvent, SelectState};
 use gpui_kit::component::{IndexPath, Root, TitleBar, VirtualListScrollHandle, WindowExt as _};
 use gpui_kit::gpui::{
-    actions, point, px, size, App, AppContext as _, Bounds, Context, KeyBinding, Pixels, Window,
-    WindowBounds, WindowOptions,
+    actions, point, px, size, App, AppContext as _, Bounds, Context, Image, ImageFormat,
+    KeyBinding, Pixels, Window, WindowBounds, WindowOptions,
 };
 
 use crate::discovery::{clean_root_input, resolve_default_backup_root};
@@ -260,8 +260,14 @@ impl RustRestoreApp {
         };
         let _ = &mut backup;
 
+        let brand_icon = Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!(concat!(env!("OUT_DIR"), "/app_brand_icon.png")).to_vec(),
+        ));
+
         let mut app = Self {
             focus_handle: cx.focus_handle(),
+            brand_icon,
             theme_dark: prefs.dark_theme,
             lang,
             is_admin: admin,

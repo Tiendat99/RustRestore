@@ -4,6 +4,13 @@ All notable changes to **Rust Restore** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.1] - 2026-12-15
+
+### Fixed
+- **Unified Brand Icon (`build.rs`, `src/ui/mod.rs`, `src/ui/state.rs`, `src/ui/views.rs`)**: Exported `app_brand_icon.png` directly from `render_icon_rgba` in `build.rs` and rendered it in the GPUI custom TitleBar (`gpui::img`) so the in-app header badge matches the Windows `.exe` icon cleanly.
+- **Backup & Restore Selection Semantics (`src/ui/state.rs`, `src/ui/tree.rs`, `src/ui/profiles.rs`, `src/ui/views.rs`)**: Replaced integer selection modes with explicit `BackupSelectMode` (`Recommended`, `All`, `None`) and `RestoreSelectMode` (`Restorable`, `All`, `None`), fixed `apply_backup_scan_ready` and `apply_preset` so `not found` targets stay unchecked by default, synced AppData/Custom subtrees on bulk select, and displayed active checkmarks (`✓`) in the `Select ▾` dropdown menus.
+- **TabBar Alignment, Interactions & Labels (`src/ui/views.rs`, `src/i18n/translations.rs`)**: Compacted the segmented `Backup | Restore | Auto-Backup` `TabBar` to `.small()` height with centered icon+label contents, aligned `Password` pill prompt status (`PwStatPrompt`), enabled double-click row expand/collapse with focus restoration for keyboard shortcuts, standardized dropdown/log chevrons (`▾`/`▴`), and removed legacy `&&` escapes from `BtnSaveEnable` (`Save & Enable`).
+
 ## [3.3.0] - 2026-12-15
 
 ### Changed

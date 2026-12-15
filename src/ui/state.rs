@@ -2,12 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::select::{SearchableVec, SelectItem, SelectState};
 use gpui_kit::component::IndexPath;
 use gpui_kit::component::VirtualListScrollHandle;
-use gpui_kit::gpui::{App, Context, Entity, FocusHandle, SharedString, Window, WindowBounds};
+use gpui_kit::gpui::{
+    App, Context, Entity, FocusHandle, Image, SharedString, Window, WindowBounds,
+};
 
 use crate::cng::zeroize_string;
 use crate::discovery::{clean_root_input, SnapshotInfo};
@@ -69,6 +72,20 @@ pub struct VisibleRow {
     pub status_tone: CellTone,
     pub details: SharedString,
     pub details_tone: CellTone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupSelectMode {
+    Recommended,
+    All,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreSelectMode {
+    Restorable,
+    All,
+    None,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -180,6 +197,7 @@ impl Default for AdvancedData {
 
 pub struct RustRestoreApp {
     pub focus_handle: FocusHandle,
+    pub brand_icon: Arc<Image>,
     pub theme_dark: bool,
     pub lang: Lang,
     pub is_admin: bool,
