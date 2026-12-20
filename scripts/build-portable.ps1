@@ -396,7 +396,7 @@ function Test-CliSmoke {
 
 function Get-DefaultPortableReadmeText {
     return @"
-Rust Restore v3.3.1 - Portable Windows Backup & Restore Tool
+Rust Restore v3.3.2 - Portable Windows Backup & Restore Tool
 =============================================================
 
 1. QUICK START

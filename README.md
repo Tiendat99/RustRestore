@@ -27,7 +27,21 @@ A fast, standalone, zero-dependency native Windows GUI & CLI tool written in Rus
 | **Requirements** | Windows 10 / 11 (x64) — zero runtime dependencies, no installer |
 | **Self-Update** | Click **Settings ▾ → Check Update** anytime to download & verify new releases (`WinHTTP` + `SHA-256`) |
 
-<img width="1106" height="733" alt="Rust Restore Windows GUI" src="https://github.com/user-attachments/assets/5361b2df-918c-4d59-82b7-5b6d651f2938" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/backup-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/backup-light.png" />
+  <img width="1136" height="748" alt="Rust Restore Windows GUI — Backup Tab" src="docs/screenshots/backup-dark.png" />
+</picture>
+
+<details>
+<summary>More screenshots (Dark &amp; Light Mode — Backup &amp; Auto-Backup)</summary>
+
+| Dark Mode | Light Mode |
+| :---: | :---: |
+| ![Backup Tab (Dark Mode)](docs/screenshots/backup-dark.png) | ![Backup Tab (Light Mode)](docs/screenshots/backup-light.png) |
+| ![Auto-Backup Tab (Dark Mode)](docs/screenshots/auto-backup-dark.png) | ![Auto-Backup Tab (Light Mode)](docs/screenshots/auto-backup-light.png) |
+
+</details>
 
 ### Quick Start
 
@@ -63,7 +77,7 @@ Verify your downloaded ZIP against [`SHA256SUMS.txt`](https://github.com/Tiendat
   - **AppData**: Windhawk (`%ProgramData%\Windhawk`), UniGetUI, LocalSend, and Windows Sticky Notes.
   - **Licenses**: Windows/Office activation status (`slmgr.vbs` / `ospp.vbs`, reference only).
 - **GPUI GPU-Accelerated Desktop UI (`src/theme.rs`, `src/ui/`)**:
-  - Custom GPUI title bar + single calm header strip (`Backup Folder` with recent folder history, `Browse...`, `Open`, Admin UAC pill, Light/Dark Theme toggle, `?` Help, and unified **Settings ▾** menu for 8 languages, Manual GitHub Updates, and Package Managers Status) paired with a segmented **Backup · Restore · Auto-Backup** tab bar and Lucide SVG icons.
+  - Custom GPUI title bar + single calm header strip (`Backup Folder` with recent folder history, `Browse...`, `Open`, Admin UAC pill, Light/Dark Theme toggle, `?` Help, and unified **Settings ▾** menu for 8 languages, Manual GitHub Updates, and Package Managers Status) paired with an icon-derived accent palette (deep navy-slate Dark mode / cool-slate Light mode with Rust orange, cyan, amber, and mint accents), segmented **Backup · Restore · Auto-Backup** tab bar, and Lucide SVG icons.
   - Virtualized **Backup** and **Restore** tree views (`v_virtual_list`) with tri-state checkboxes, capsule category tags, centered empty state, unified **Auto-Backup** schedule cards, reactive modal dialogs (`Dialog` / `AlertDialog`), toast notifications, and collapsible monospace **Activity Log Drawer** (`Ctrl+J`).
 - **Minimalist Layout, Filters, Profiles & Persistence (`src/ui/profiles.rs`, `src/i18n/prefs.rs`)**:
   - Live Search (`Ctrl+F`) with inline clear `×`, **Filter ▾** popup (`All`, `Found`, `Selected`, `Browsers`, `Dev`, `System`, `Apps & Extra` + **Hide Not Found**), **Select ▾** (`Recommended`, `All`, `None`), **Profiles ▾** (5 presets, saved user profiles, `.rrprofile.json` import/export), **+ Add ▾** (AppData & Custom Folders), **Password: Off/Set** toggle pill, and live estimated size + destination free space summary in the footer alongside **Preview...** (Dry Run).

@@ -4,6 +4,15 @@ All notable changes to **Rust Restore** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.2] - 2026-12-21
+
+### Changed
+- **Icon-Derived Accent Theme (`src/theme.rs`, `src/ui/views.rs`)**: Replaced the neutral black-and-white default GPUI palette with dedicated Dark and Light palettes derived from the procedural app icon (`build.rs`):
+  - **Dark Mode**: Deep navy-slate surfaces (`#0E1422` background, `#151E32` cards/headers, `#23304A` borders) paired with Rust orange primary (`#FA751F` with `#0E1422` ink, 6.68:1 contrast), drive-tray cyan (`#29B4E8`), mint-emerald status (`#34D399`), and amber-gold warning (`#FBBF24`).
+  - **Light Mode**: Clean cool-slate surfaces (`#FFFFFF` / `#F1F5F9` / `#DDE4EE`) paired with WCAG AA burnt Rust orange (`#C44F09`, 4.70:1), cyan (`#097BA8`, 4.76:1), emerald (`#0C8059`, 4.94:1), and amber (`#9F6704`).
+  - **UI Accent Polish**: Added `category_icon_color` tinting for root-level rows (`Browsers`/`Network` cyan, `Dev`/`System` Rust orange, `Packages`/`AppData`/`Custom` amber, `Gaming` mint), active-tab icon accents on the segmented `TabBar` (`Backup` orange, `Restore` amber, `Auto-Backup` cyan), a `2px` cyan left accent bar on selected Backup/Restore rows, and cyan `Clock` icon pairing on the Auto-Backup schedule card.
+- **Documentation & Screenshots (`README.md`, `docs/screenshots/`)**: Replaced the external README preview image with repository-hosted Light/Dark screenshots (`backup-dark.png`, `backup-light.png`, `auto-backup-dark.png`, `auto-backup-light.png`) using a theme-aware `<picture>` hero and gallery table.
+
 ## [3.3.1] - 2026-12-15
 
 ### Fixed

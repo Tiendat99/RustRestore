@@ -51,6 +51,16 @@ fn category_icon(category_id: &str) -> LucideIcon {
     }
 }
 
+fn category_icon_color(category_id: &str, cx: &gpui_kit::gpui::App) -> Hsla {
+    match category_id {
+        "Browsers" | "Network" => cx.theme().info,
+        "Dev" | "System" => cx.theme().primary,
+        "Packages" | "AppData" | "Custom" => cx.theme().warning,
+        "Gaming" => cx.theme().success,
+        _ => cx.theme().info,
+    }
+}
+
 fn tone_text_color(tone: CellTone, cx: &gpui_kit::gpui::App) -> Hsla {
     match tone {
         CellTone::Green => cx.theme().success,
@@ -444,7 +454,13 @@ impl RustRestoreApp {
                                 .items_center()
                                 .justify_center()
                                 .px_1()
-                                .child(Icon::new(LucideIcon::Archive).size(px(13.)))
+                                .child(Icon::new(LucideIcon::Archive).size(px(13.)).text_color(
+                                    if self.active_tab == 0 {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    },
+                                ))
                                 .child(tr(lang, K::TabBackup)),
                         ),
                         Tab::new().child(
@@ -453,7 +469,15 @@ impl RustRestoreApp {
                                 .items_center()
                                 .justify_center()
                                 .px_1()
-                                .child(Icon::new(LucideIcon::ArchiveRestore).size(px(13.)))
+                                .child(
+                                    Icon::new(LucideIcon::ArchiveRestore)
+                                        .size(px(13.))
+                                        .text_color(if self.active_tab == 1 {
+                                            cx.theme().warning
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        }),
+                                )
                                 .child(tr(lang, K::TabRestore)),
                         ),
                         Tab::new().child(
@@ -462,7 +486,13 @@ impl RustRestoreApp {
                                 .items_center()
                                 .justify_center()
                                 .px_1()
-                                .child(Icon::new(LucideIcon::Clock).size(px(13.)))
+                                .child(Icon::new(LucideIcon::Clock).size(px(13.)).text_color(
+                                    if self.active_tab == 2 {
+                                        cx.theme().info
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    },
+                                ))
                                 .child(tr(lang, K::TabAutoBackup)),
                         ),
                     ]),
@@ -1204,6 +1234,7 @@ impl RustRestoreApp {
 
         h_flex()
             .id(("bk-row", idx))
+            .relative()
             .w_full()
             .h(px(34.))
             .px_4()
@@ -1211,7 +1242,17 @@ impl RustRestoreApp {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .when(is_selected, |el| el.bg(cx.theme().list_active))
+            .when(is_selected, |el| {
+                el.bg(cx.theme().list_active).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(cx.theme().info),
+                )
+            })
             .hover(|s| s.bg(cx.theme().list_hover))
             .on_click(cx.listener(move |this, ev: &ClickEvent, win, cx| {
                 this.bk_selected_row = Some(idx);
@@ -1332,6 +1373,7 @@ impl RustRestoreApp {
 
         h_flex()
             .id(("rs-row", idx))
+            .relative()
             .w_full()
             .h(px(34.))
             .px_4()
@@ -1339,7 +1381,17 @@ impl RustRestoreApp {
             .items_center()
             .border_b_1()
             .border_color(cx.theme().border)
-            .when(is_selected, |el| el.bg(cx.theme().list_active))
+            .when(is_selected, |el| {
+                el.bg(cx.theme().list_active).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(cx.theme().info),
+                )
+            })
             .hover(|s| s.bg(cx.theme().list_hover))
             .on_click(cx.listener(move |this, ev: &ClickEvent, win, cx| {
                 this.rs_selected_row = Some(idx);
@@ -1531,7 +1583,7 @@ impl RustRestoreApp {
                 r.child(Icon::new(icon).size(px(14.)).text_color(if muted {
                     cx.theme().muted_foreground
                 } else {
-                    cx.theme().primary
+                    category_icon_color(row.category_id.as_ref(), cx)
                 }))
             })
             .child(
@@ -1744,7 +1796,7 @@ impl RustRestoreApp {
                                             .child(
                                                 Icon::new(LucideIcon::Clock)
                                                     .size(px(16.))
-                                                    .text_color(cx.theme().primary),
+                                                    .text_color(cx.theme().info),
                                             )
                                             .child(
                                                 div()
