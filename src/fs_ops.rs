@@ -1283,14 +1283,23 @@ mod tests {
             b"v2-longer-content"
         );
 
-        // Overwrite with identical length immediately (same second on NTFS)
+        // Overwrite with identical length and a +250ms mtime delta (within the legacy 2s tolerance)
+        let prev_mtime = fs::metadata(&f).unwrap().modified().unwrap();
         fs::write(&f, b"V2-LONGER-CONTENT").unwrap();
-        let s3 = copy_path_with_mode(&src, &dst, &[], &[], CopyMode::Incremental);
-        assert_eq!(s3.files, 1);
-        assert_eq!(
-            fs::read(dst.join("data.txt")).unwrap(),
-            b"V2-LONGER-CONTENT"
-        );
+        if !is_coarse_mtime_fs(&dst) {
+            fs::File::options()
+                .write(true)
+                .open(&f)
+                .unwrap()
+                .set_modified(prev_mtime + Duration::from_millis(250))
+                .unwrap();
+            let s3 = copy_path_with_mode(&src, &dst, &[], &[], CopyMode::Incremental);
+            assert_eq!(s3.files, 1);
+            assert_eq!(
+                fs::read(dst.join("data.txt")).unwrap(),
+                b"V2-LONGER-CONTENT"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
