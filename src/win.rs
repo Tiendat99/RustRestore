@@ -1416,7 +1416,7 @@ pub fn is_process_running(exe_name: &str) -> bool {
     !find_running_processes(&[exe_name]).is_empty()
 }
 
-/// Gracefully terminate processes matching any executable name in `exe_names`, returning count closed.
+/// Forcefully terminate processes matching any executable name in `exe_names`, returning count closed.
 pub fn terminate_processes(exe_names: &[&str]) -> usize {
     if exe_names.is_empty() {
         return 0;

@@ -8,9 +8,10 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::gpui::{App, ClipboardItem, Context, PathPromptOptions, SharedString, Window};
 
 use crate::cng::dpapi_protect_str;
+use crate::crypto::ENCRYPTED_ARCHIVE_FILE;
 use crate::discovery::{
     clean_root_input, compare_snapshots_report, delete_entry_from_snapshot_lang,
-    delete_snapshot_dir_lang, update_custom_entry_target_lang,
+    update_custom_entry_target_lang,
 };
 use crate::fs_ops::{format_bytes, probe_path, CACHE_DIR_EXCLUDES};
 use crate::i18n::{
@@ -24,15 +25,16 @@ use crate::i18n::{
 };
 use crate::runner::{
     build_restore_warning_lang, collect_backup_selection, collect_restore_entries,
-    normalize_backup_target_root, running_restore_processes, spawn_appdata_scan_worker,
-    spawn_backup_worker, spawn_dry_run_worker, spawn_restore_worker, spawn_schedule_status_worker,
-    spawn_snapshot_crypto_worker, spawn_tools_status_worker, spawn_verify_snapshot_worker,
-    AppDataChoice, BackupOptions, BackupSelection, CustomChoice, RestoreOptions,
-    VerifySnapshotRequest, WorkerEvent,
+    normalize_backup_target_root, required_restore_temp_bytes, running_restore_processes,
+    spawn_appdata_scan_worker, spawn_backup_worker, spawn_delete_snapshot_worker,
+    spawn_dry_run_worker, spawn_restore_worker, spawn_schedule_disable_worker,
+    spawn_schedule_save_worker, spawn_schedule_status_worker, spawn_snapshot_crypto_worker,
+    spawn_tools_status_worker, spawn_verify_snapshot_worker, AppDataChoice, BackupOptions,
+    BackupSelection, CustomChoice, RestoreOptions, VerifySnapshotRequest, WorkerEvent,
+    WorkerOutcome,
 };
 use crate::schedule::{
-    default_config_path, execute_auto_backup_with_cancel, load_auto_config,
-    register_scheduled_task_with_day_lang, save_auto_config, unregister_scheduled_task,
+    default_config_path, execute_auto_backup_with_callbacks, load_auto_config, save_auto_config,
     validate_hhmm_lang, AutoBackupConfig, SavedAppData, ScheduleFrequency, AUTO_LOG_FILENAME,
 };
 use crate::targets::{
@@ -391,8 +393,20 @@ impl RustRestoreApp {
     }
 
     pub fn open_auto_backup_log(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let log_path = appdata_local().join("RustRestore").join(AUTO_LOG_FILENAME);
-        if !log_path.is_file() {
+        let mut candidates = Vec::new();
+        if let Ok(cfg) = load_auto_config(&default_config_path()) {
+            if !cfg.backup_root.as_os_str().is_empty() {
+                candidates
+                    .push(normalize_backup_target_root(cfg.backup_root).join(AUTO_LOG_FILENAME));
+            }
+        }
+        let ui_root = clean_root_input(&self.root_input_text(cx));
+        if !ui_root.as_os_str().is_empty() {
+            candidates.push(normalize_backup_target_root(ui_root).join(AUTO_LOG_FILENAME));
+        }
+        candidates.push(appdata_local().join("RustRestore").join(AUTO_LOG_FILENAME));
+
+        let Some(log_path) = candidates.into_iter().find(|p| p.is_file()) else {
             open_alert_dialog(
                 tr(self.lang, K::TitleAutoLog),
                 tr(self.lang, K::MsgAutoLogMissing),
@@ -402,7 +416,7 @@ impl RustRestoreApp {
                 cx,
             );
             return;
-        }
+        };
         match read_text_no_bom(&log_path) {
             Ok(txt) => {
                 open_text_viewer_dialog(tr(self.lang, K::TitleAutoLog), &txt, self.lang, window, cx)
@@ -767,7 +781,9 @@ impl RustRestoreApp {
         .to_string();
         let dir_disp = backup_dir.display().to_string();
 
-        let confirm_msg =
+        let downgrade_encrypted =
+            inc_active && password.is_none() && backup_dir.join(ENCRYPTED_ARCHIVE_FILE).is_file();
+        let mut confirm_msg =
             if let Some(free) = disk_free_bytes(&backup_root).filter(|&f| f < 256 * 1024 * 1024) {
                 format!(
                     "{}\n\n{}",
@@ -777,6 +793,12 @@ impl RustRestoreApp {
             } else {
                 fmt_confirm_backup(lang, total, &dir_disp, &mode_desc)
             };
+        if downgrade_encrypted {
+            confirm_msg.push_str(&format!(
+                "\n\nWARNING: '{}' currently contains an encrypted snapshot (snapshot.rrbak). Proceeding without encryption will replace and remove the encrypted archive.",
+                dir_disp
+            ));
+        }
 
         let opts = BackupOptions {
             incremental: inc_active,
@@ -787,15 +809,20 @@ impl RustRestoreApp {
             custom_subkeys: self.collect_custom_subkeys(),
             lang,
             cancel: None,
+            allow_downgrade_encrypted: downgrade_encrypted,
         };
         let entity = cx.entity().downgrade();
         open_confirm_dialog(
             tr(lang, K::TitleConfirmBackup),
             confirm_msg,
-            DialogTone::Info,
+            if downgrade_encrypted {
+                DialogTone::Warning
+            } else {
+                DialogTone::Info
+            },
             tr(lang, K::BtnStartBackup),
             tr(lang, K::BtnCancel),
-            false,
+            downgrade_encrypted,
             move |_, cx| {
                 let _ = entity.update(cx, |this, cx| {
                     let cancel = CancelToken::new();
@@ -880,6 +907,7 @@ impl RustRestoreApp {
             custom_subkeys: self.collect_custom_subkeys(),
             lang,
             cancel: Some(cancel),
+            allow_downgrade_encrypted: false,
         };
         let header = format!("[{}] {}", tr(lang, K::BtnDryRun), dest_dir.display());
         self.begin_worker(tr(lang, K::BtnDryRun), &header, cx);
@@ -1042,6 +1070,7 @@ impl RustRestoreApp {
                                 item_subkeys: item_subkeys.clone(),
                                 lang,
                                 cancel: None,
+                                allow_low_temp_space: false,
                             },
                             win,
                             cx,
@@ -1064,6 +1093,7 @@ impl RustRestoreApp {
                     item_subkeys,
                     lang,
                     cancel: None,
+                    allow_low_temp_space: false,
                 },
                 window,
                 cx,
@@ -1102,7 +1132,7 @@ impl RustRestoreApp {
             lang,
             move |should_close, win, cx| {
                 if opts.password.is_some() {
-                    let need = snap_bytes.saturating_add(128 * 1024 * 1024);
+                    let need = required_restore_temp_bytes(snap_bytes);
                     let tmp = std::env::temp_dir();
                     if let Some(free) = disk_free_bytes(&tmp).filter(|&f| f < need) {
                         let msg = fmt_low_disk_space_confirm(
@@ -1116,7 +1146,8 @@ impl RustRestoreApp {
                         let snap_dir2 = snap_dir.clone();
                         let old_u2 = old_username.clone();
                         let entries2 = entries.clone();
-                        let opts2 = opts.clone();
+                        let mut opts2 = opts.clone();
+                        opts2.allow_low_temp_space = true;
                         open_confirm_dialog(
                             tr(lang, K::TitleLowDiskSpace),
                             msg,
@@ -1586,24 +1617,17 @@ impl RustRestoreApp {
             tr(lang, K::BtnDeleteSnap),
             tr(lang, K::BtnCancel),
             true,
-            move |win, cx| {
-                let res = delete_snapshot_dir_lang(&dir, lang);
-                let _ = entity.update(cx, |this, cx| match res {
-                    Ok(()) => {
-                        this.append_log(fmt_log_deleted_snap(lang, &dir.display().to_string()));
-                        this.trigger_snapshots_refresh(cx);
-                        cx.notify();
+            move |_, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    if this.busy {
+                        return;
                     }
-                    Err(e) => {
-                        open_alert_dialog(
-                            tr(lang, K::TitleDeleteFailed),
-                            format!("{e:#}"),
-                            DialogTone::Danger,
-                            lang,
-                            win,
-                            cx,
-                        );
-                    }
+                    this.begin_worker(
+                        tr(lang, K::BtnDeleteSnap),
+                        &format!("[Delete] {}", dir.display()),
+                        cx,
+                    );
+                    spawn_delete_snapshot_worker(0, this.tx.clone(), dir.clone(), lang);
                 });
             },
             window,
@@ -1642,6 +1666,8 @@ impl RustRestoreApp {
                 if c.encrypt {
                     self.adv.encrypt_enabled = true;
                 }
+                self.adv.incremental = c.incremental;
+                self.adv.mirror = if c.incremental { c.mirror } else { false };
                 if !c.backup_root.as_os_str().is_empty()
                     && self.root_input_text(cx).trim().is_empty()
                 {
@@ -1666,7 +1692,7 @@ impl RustRestoreApp {
         self.refresh_schedule_status();
     }
 
-    pub fn build_auto_config_from_ui(&self, cx: &App) -> AutoBackupConfig {
+    pub fn build_auto_config_from_ui(&self, cx: &App) -> Result<AutoBackupConfig, String> {
         let freq_idx = self
             .select_adv_freq
             .read(cx)
@@ -1737,24 +1763,30 @@ impl RustRestoreApp {
             .collect();
 
         let encrypted_password_dpapi = if self.adv.encrypt_enabled {
-            self.adv
-                .password
-                .as_deref()
-                .and_then(|pw| dpapi_protect_str(pw).ok())
-                .or_else(|| {
-                    if self.adv.dpapi_saved {
-                        load_auto_config(&default_config_path())
-                            .ok()
-                            .and_then(|c| c.encrypted_password_dpapi)
-                    } else {
-                        None
-                    }
-                })
+            if let Some(pw) = self.adv.password.as_deref() {
+                let protected = dpapi_protect_str(pw).map_err(|e| {
+                    format!("Failed to protect auto-backup password with DPAPI: {e:#}")
+                })?;
+                Some(protected)
+            } else if self.adv.dpapi_saved {
+                let saved = load_auto_config(&default_config_path())
+                    .ok()
+                    .and_then(|c| c.encrypted_password_dpapi);
+                if saved.is_none() {
+                    return Err(
+                        "Encrypted auto-backup is enabled, but no saved DPAPI password was found. Please set the password again."
+                            .to_string(),
+                    );
+                }
+                saved
+            } else {
+                return Err("Encrypted auto-backup is enabled, but no password is set.".to_string());
+            }
         } else {
             None
         };
 
-        AutoBackupConfig {
+        Ok(AutoBackupConfig {
             backup_root,
             incremental: amode_idx == 0,
             mirror: self.adv.mirror,
@@ -1769,9 +1801,9 @@ impl RustRestoreApp {
             builtin_subkeys: self.collect_backup_subkeys(),
             appdata_subkeys: self.collect_appdata_subkeys(),
             custom_subkeys: self.collect_custom_subkeys(),
-            encrypt: self.adv.encrypt_enabled && encrypted_password_dpapi.is_some(),
+            encrypt: self.adv.encrypt_enabled,
             encrypted_password_dpapi,
-        }
+        })
     }
 
     pub fn save_and_enable_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1799,7 +1831,20 @@ impl RustRestoreApp {
             return;
         }
 
-        let mut cfg = self.build_auto_config_from_ui(cx);
+        let mut cfg = match self.build_auto_config_from_ui(cx) {
+            Ok(c) => c,
+            Err(e) => {
+                open_alert_dialog(
+                    tr(lang, K::TitleSaveCfgFailed),
+                    e,
+                    DialogTone::Danger,
+                    lang,
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
         let valid_time = if cfg.frequency == ScheduleFrequency::OnLogon {
             validate_hhmm_lang(&cfg.time_hhmm, lang).unwrap_or_else(|_| "03:00".to_string())
         } else {
@@ -1839,45 +1884,15 @@ impl RustRestoreApp {
         let Ok(exe_path) = std::env::current_exe() else {
             return;
         };
-        match register_scheduled_task_with_day_lang(
-            &exe_path,
-            &cfg_path,
-            cfg.frequency,
-            &cfg.weekly_day,
-            &cfg.time_hhmm,
-            lang,
-        ) {
-            Ok(msg) => {
-                self.append_log(fmt_sched_ok_log(
-                    lang,
-                    &msg,
-                    &cfg_path.display().to_string(),
-                ));
-                self.refresh_schedule_status();
-                let popup = fmt_auto_scheduled_msg(
-                    lang,
-                    &msg,
-                    &cfg.backup_root.display().to_string(),
-                    &cfg_path.display().to_string(),
-                );
-                open_alert_dialog(
-                    tr(lang, K::TitleAutoScheduled),
-                    popup,
-                    DialogTone::Success,
-                    lang,
-                    window,
-                    cx,
-                );
-            }
-            Err(e) => open_alert_dialog(
-                tr(lang, K::TitleSchedError),
-                format!("{e:#}"),
-                DialogTone::Danger,
-                lang,
-                window,
-                cx,
+        self.begin_worker(
+            tr(lang, K::BtnSaveEnable),
+            &format!(
+                "[AutoBackup] Registering scheduled task -> {}",
+                cfg_path.display()
             ),
-        }
+            cx,
+        );
+        spawn_schedule_save_worker(0, self.tx.clone(), exe_path, cfg_path, cfg, lang);
         cx.notify();
     }
 
@@ -1906,19 +1921,43 @@ impl RustRestoreApp {
             return;
         }
 
-        let cfg = self.build_auto_config_from_ui(cx);
+        let cfg = match self.build_auto_config_from_ui(cx) {
+            Ok(c) => c,
+            Err(e) => {
+                open_alert_dialog(
+                    tr(lang, K::TitleAutoFailed),
+                    e,
+                    DialogTone::Danger,
+                    lang,
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
         let cancel = CancelToken::new();
         self.active_cancel = Some(cancel.clone());
         self.begin_worker(tr(lang, K::BtnRunNow), tr(lang, K::LogAutoStarting), cx);
 
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let res = execute_auto_backup_with_cancel(&cfg, lang, Some(cancel.clone()));
+            let res = execute_auto_backup_with_callbacks(
+                &cfg,
+                lang,
+                Some(cancel.clone()),
+                |step, total, status| {
+                    let _ = tx.send(WorkerEvent::Progress(step, total, status.to_string()));
+                },
+                |line| {
+                    let _ = tx.send(WorkerEvent::Log(line.to_string()));
+                },
+            );
             match res {
                 Ok(msg) => {
                     let _ = tx.send(WorkerEvent::Log(format!("[AutoBackup OK] {msg}")));
                     let _ = tx.send(WorkerEvent::Finished {
                         was_backup: true,
+                        outcome: WorkerOutcome::Success,
                         title: tr(lang, K::TitleAutoComplete).into(),
                         message: msg,
                     });
@@ -1926,6 +1965,7 @@ impl RustRestoreApp {
                 Err(_) if cancel.is_cancelled() => {
                     let _ = tx.send(WorkerEvent::Finished {
                         was_backup: true,
+                        outcome: WorkerOutcome::Cancelled,
                         title: tr(lang, K::TitleCancelled).into(),
                         message: tr(lang, K::MsgOperationCancelled).into(),
                     });
@@ -1935,6 +1975,7 @@ impl RustRestoreApp {
                     let _ = tx.send(WorkerEvent::Log(format!("[AutoBackup ERROR] {msg}")));
                     let _ = tx.send(WorkerEvent::Finished {
                         was_backup: true,
+                        outcome: WorkerOutcome::Error,
                         title: tr(lang, K::TitleAutoFailed).into(),
                         message: msg,
                     });
@@ -1964,7 +2005,20 @@ impl RustRestoreApp {
             );
             return;
         }
-        let cfg = self.build_auto_config_from_ui(cx);
+        let cfg = match self.build_auto_config_from_ui(cx) {
+            Ok(c) => c,
+            Err(e) => {
+                open_alert_dialog(
+                    tr(lang, K::TitleSaveCfgFailed),
+                    e,
+                    DialogTone::Danger,
+                    lang,
+                    window,
+                    cx,
+                );
+                return;
+            }
+        };
         let cfg_path = default_config_path();
         match save_auto_config(&cfg_path, &cfg) {
             Ok(()) => {
@@ -1990,29 +2044,17 @@ impl RustRestoreApp {
         cx.notify();
     }
 
-    pub fn disable_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let lang = self.lang;
-        match unregister_scheduled_task() {
-            Ok(()) => {
-                self.append_log(tr(lang, K::LogAutoRemoved));
-                self.refresh_schedule_status();
-                self.push_toast_info(
-                    tr(lang, K::BtnDisable),
-                    tr(lang, K::LogAutoRemoved),
-                    window,
-                    cx,
-                );
-            }
-            Err(e) => open_alert_dialog(
-                tr(lang, K::TitleSchedError),
-                format!("{e:#}"),
-                DialogTone::Danger,
-                lang,
-                window,
-                cx,
-            ),
+    pub fn disable_schedule(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
         }
-        cx.notify();
+        let lang = self.lang;
+        self.begin_worker(
+            tr(lang, K::BtnDisable),
+            "[AutoBackup] Removing scheduled task...",
+            cx,
+        );
+        spawn_schedule_disable_worker(0, self.tx.clone());
     }
 
     pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
@@ -2168,28 +2210,22 @@ impl RustRestoreApp {
             }
             WorkerEvent::Finished {
                 was_backup,
+                outcome,
                 title,
                 message,
             } => {
-                let lower = message.to_ascii_lowercase();
-                let failed = lower.contains("err:") || lower.contains("failed");
-                self.finish_worker(!failed, cx);
+                let ok = outcome == WorkerOutcome::Success;
+                self.finish_worker(ok, cx);
                 self.trigger_snapshots_refresh(cx);
                 if was_backup {
                     self.trigger_backup_scan();
                 }
-                open_alert_dialog(
-                    title,
-                    message,
-                    if failed {
-                        DialogTone::Warning
-                    } else {
-                        DialogTone::Success
-                    },
-                    lang,
-                    window,
-                    cx,
-                );
+                let tone = match outcome {
+                    WorkerOutcome::Success => DialogTone::Success,
+                    WorkerOutcome::Warning | WorkerOutcome::Cancelled => DialogTone::Warning,
+                    WorkerOutcome::Error => DialogTone::Danger,
+                };
+                open_alert_dialog(title, message, tone, lang, window, cx);
             }
             WorkerEvent::DryRunReady(res) => {
                 self.finish_worker(res.is_ok(), cx);
@@ -2281,6 +2317,10 @@ impl RustRestoreApp {
                     .is_some_and(CancelToken::is_cancelled);
                 if open_picker {
                     self.finish_worker(!was_cancelled, cx);
+                    if was_cancelled {
+                        cx.notify();
+                        return;
+                    }
                 }
                 let prev_checked: HashSet<String> = self
                     .backup
@@ -2315,6 +2355,84 @@ impl RustRestoreApp {
             }
             WorkerEvent::ScheduleStatusReady(status) => {
                 self.adv.sched_status = status;
+                cx.notify();
+            }
+            WorkerEvent::ScheduleSaveFinished(res) => {
+                self.finish_worker(res.is_ok(), cx);
+                match res {
+                    Ok((msg, backup_root, cfg_path)) => {
+                        self.append_log(fmt_sched_ok_log(
+                            lang,
+                            &msg,
+                            &cfg_path.display().to_string(),
+                        ));
+                        self.refresh_schedule_status();
+                        let popup = fmt_auto_scheduled_msg(
+                            lang,
+                            &msg,
+                            &backup_root.display().to_string(),
+                            &cfg_path.display().to_string(),
+                        );
+                        open_alert_dialog(
+                            tr(lang, K::TitleAutoScheduled),
+                            popup,
+                            DialogTone::Success,
+                            lang,
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(e) => open_alert_dialog(
+                        tr(lang, K::TitleSchedError),
+                        e,
+                        DialogTone::Danger,
+                        lang,
+                        window,
+                        cx,
+                    ),
+                }
+                cx.notify();
+            }
+            WorkerEvent::ScheduleDisableFinished(res) => {
+                self.finish_worker(res.is_ok(), cx);
+                match res {
+                    Ok(()) => {
+                        self.append_log(tr(lang, K::LogAutoRemoved));
+                        self.refresh_schedule_status();
+                        self.push_toast_info(
+                            tr(lang, K::BtnDisable),
+                            tr(lang, K::LogAutoRemoved),
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(e) => open_alert_dialog(
+                        tr(lang, K::TitleSchedError),
+                        e,
+                        DialogTone::Danger,
+                        lang,
+                        window,
+                        cx,
+                    ),
+                }
+                cx.notify();
+            }
+            WorkerEvent::SnapshotDeleteFinished(res) => {
+                self.finish_worker(res.is_ok(), cx);
+                match res {
+                    Ok(dir) => {
+                        self.append_log(fmt_log_deleted_snap(lang, &dir.display().to_string()));
+                        self.trigger_snapshots_refresh(cx);
+                    }
+                    Err(e) => open_alert_dialog(
+                        tr(lang, K::TitleDeleteFailed),
+                        e,
+                        DialogTone::Danger,
+                        lang,
+                        window,
+                        cx,
+                    ),
+                }
                 cx.notify();
             }
             WorkerEvent::ToolsStatusReady(wg, sc, ch) => {

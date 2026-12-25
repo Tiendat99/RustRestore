@@ -60,11 +60,20 @@ const LOCAL_APPDATA_SYSTEM_SKIP: &[&str] = &[
     "crashdumps",
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerOutcome {
+    Success,
+    Warning,
+    Error,
+    Cancelled,
+}
+
 pub enum WorkerEvent {
     Log(String),
     Progress(usize, usize, String),
     Finished {
         was_backup: bool,
+        outcome: WorkerOutcome,
         title: String,
         message: String,
     },
@@ -87,6 +96,9 @@ pub enum WorkerEvent {
         open_picker: bool,
     },
     ScheduleStatusReady(String),
+    ScheduleSaveFinished(Result<(String, PathBuf, PathBuf), String>),
+    ScheduleDisableFinished(Result<(), String>),
+    SnapshotDeleteFinished(Result<PathBuf, String>),
     ToolsStatusReady(bool, bool, bool),
     DryRunReady(Result<String, String>),
     VerifyReady(Result<String, String>),
@@ -120,6 +132,12 @@ pub struct CustomChoice {
     pub bytes: u64,
 }
 
+pub const ENCRYPTED_RESTORE_TEMP_MARGIN_BYTES: u64 = 128 * 1024 * 1024;
+
+pub fn required_restore_temp_bytes(archive_bytes: u64) -> u64 {
+    archive_bytes.saturating_add(ENCRYPTED_RESTORE_TEMP_MARGIN_BYTES)
+}
+
 #[derive(Clone, Default)]
 pub struct BackupOptions {
     pub incremental: bool,
@@ -130,6 +148,7 @@ pub struct BackupOptions {
     pub custom_subkeys: HashMap<PathBuf, HashSet<String>>,
     pub lang: Lang,
     pub cancel: Option<CancelToken>,
+    pub allow_downgrade_encrypted: bool,
 }
 
 #[derive(Clone, Default)]
@@ -139,6 +158,7 @@ pub struct RestoreOptions {
     pub item_subkeys: HashMap<String, HashSet<String>>,
     pub lang: Lang,
     pub cancel: Option<CancelToken>,
+    pub allow_low_temp_space: bool,
 }
 
 struct InProgressMarker(PathBuf);
@@ -437,6 +457,12 @@ pub fn run_backup_sync(
         copy_mode = CopyMode::Incremental;
     } else {
         if opts.password.is_none() && rrbak.exists() {
+            if !opts.allow_downgrade_encrypted {
+                bail!(
+                    "Refusing to overwrite encrypted snapshot '{}' with an unencrypted backup. Enable encryption or explicitly allow downgrade.",
+                    backup_dir.display()
+                );
+            }
             remove_rrbak_after_plain_save = true;
         }
         marker = InProgressMarker::arm(backup_dir);
@@ -915,12 +941,18 @@ pub fn spawn_backup_worker(
         );
         match res {
             Ok((msg, sz)) => {
+                let outcome = if msg.contains("\n\nWarnings/Errors:") {
+                    WorkerOutcome::Warning
+                } else {
+                    WorkerOutcome::Success
+                };
                 let _ = tx.send(WorkerEvent::Log(fmt_log_backup_complete(
                     lang,
                     &format_bytes(sz),
                 )));
                 let _ = tx.send(WorkerEvent::Finished {
                     was_backup: true,
+                    outcome,
                     title: tr(lang, K::TitleBackupComplete).into(),
                     message: msg,
                 });
@@ -932,6 +964,7 @@ pub fn spawn_backup_worker(
                 )));
                 let _ = tx.send(WorkerEvent::Finished {
                     was_backup: true,
+                    outcome: WorkerOutcome::Cancelled,
                     title: tr(lang, K::TitleCancelled).into(),
                     message: tr(lang, K::MsgOperationCancelled).into(),
                 });
@@ -941,6 +974,7 @@ pub fn spawn_backup_worker(
                 let _ = tx.send(WorkerEvent::Log(fmt_log_backup_failed(lang, &err_str)));
                 let _ = tx.send(WorkerEvent::Finished {
                     was_backup: true,
+                    outcome: WorkerOutcome::Error,
                     title: tr(lang, K::TitleBackupFailed).into(),
                     message: fmt_msg_backup_failed(lang, &err_str),
                 });
@@ -979,28 +1013,33 @@ pub fn spawn_restore_worker(
         let source_root = if backup_dir.join(ENCRYPTED_ARCHIVE_FILE).is_file() {
             let rrbak_path = backup_dir.join(ENCRYPTED_ARCHIVE_FILE);
             let rrbak_size = fs::metadata(&rrbak_path).map(|m| m.len()).unwrap_or(0);
-            if let Some(free_tmp) = disk_free_bytes(&env::temp_dir()) {
-                if rrbak_size > 0 && free_tmp < rrbak_size.saturating_mul(2) {
-                    if let Some(ref mut pw) = pw_opt {
-                        zeroize_string(pw);
+            let required_tmp = required_restore_temp_bytes(rrbak_size);
+            if !opts.allow_low_temp_space {
+                if let Some(free_tmp) = disk_free_bytes(&env::temp_dir()) {
+                    if rrbak_size > 0 && free_tmp < required_tmp {
+                        if let Some(ref mut pw) = pw_opt {
+                            zeroize_string(pw);
+                        }
+                        let _ = tx.send(WorkerEvent::Log(format!(
+                            "[ERR] {}",
+                            tr(lang, K::MsgTempLowSpace)
+                        )));
+                        let _ = tx.send(WorkerEvent::Finished {
+                            was_backup: false,
+                            outcome: WorkerOutcome::Error,
+                            title: tr(lang, K::TitleLowDiskSpace).into(),
+                            message: tr(lang, K::MsgTempLowSpace).into(),
+                        });
+                        post();
+                        return;
                     }
-                    let _ = tx.send(WorkerEvent::Log(format!(
-                        "[ERR] {}",
-                        tr(lang, K::MsgTempLowSpace)
-                    )));
-                    let _ = tx.send(WorkerEvent::Finished {
-                        was_backup: false,
-                        title: tr(lang, K::TitleLowDiskSpace).into(),
-                        message: tr(lang, K::MsgTempLowSpace).into(),
-                    });
-                    post();
-                    return;
                 }
             }
             let Some(mut pw) = pw_opt.take() else {
                 let _ = tx.send(WorkerEvent::Log(tr(lang, K::LogPwMissing).into()));
                 let _ = tx.send(WorkerEvent::Finished {
                     was_backup: false,
+                    outcome: WorkerOutcome::Cancelled,
                     title: tr(lang, K::TitleRestoreCancelled).into(),
                     message: tr(lang, K::MsgPwRequiredDecrypt).into(),
                 });
@@ -1049,6 +1088,7 @@ pub fn spawn_restore_worker(
                 Err(_) if cancel.as_ref().is_some_and(CancelToken::is_cancelled) => {
                     let _ = tx.send(WorkerEvent::Finished {
                         was_backup: false,
+                        outcome: WorkerOutcome::Cancelled,
                         title: tr(lang, K::TitleCancelled).into(),
                         message: tr(lang, K::MsgOperationCancelled).into(),
                     });
@@ -1060,6 +1100,7 @@ pub fn spawn_restore_worker(
                     let _ = tx.send(WorkerEvent::Log(fmt_log_decrypt_failed(lang, &err_str)));
                     let _ = tx.send(WorkerEvent::Finished {
                         was_backup: false,
+                        outcome: WorkerOutcome::Error,
                         title: tr(lang, K::TitleDecryptionFailed).into(),
                         message: fmt_msg_decrypt_failed(lang, &err_str),
                     });
@@ -1159,10 +1200,16 @@ pub fn spawn_restore_worker(
             )));
             let _ = tx.send(WorkerEvent::Finished {
                 was_backup: false,
+                outcome: WorkerOutcome::Cancelled,
                 title: tr(lang, K::TitleCancelled).into(),
                 message: tr(lang, K::MsgOperationCancelled).into(),
             });
         } else {
+            let outcome = if warn_or_err_items > 0 {
+                WorkerOutcome::Warning
+            } else {
+                WorkerOutcome::Success
+            };
             let _ = tx.send(WorkerEvent::Log(tr(lang, K::LogRestoreFinished).into()));
             let mut done_msg = tr(lang, K::MsgRestoreComplete).to_string();
             if warn_or_err_items > 0 {
@@ -1170,6 +1217,7 @@ pub fn spawn_restore_worker(
             }
             let _ = tx.send(WorkerEvent::Finished {
                 was_backup: false,
+                outcome,
                 title: tr(lang, K::TitleRestoreComplete).into(),
                 message: done_msg,
             });
@@ -1237,14 +1285,34 @@ pub fn spawn_snapshot_crypto_worker(
                 if !rrbak.is_file() {
                     bail!("{}", tr(lang, K::ErrSnapNoArchive));
                 }
+                let st_dir = snapshot_dir.join(".unlock_staging");
+                let _ = fs::remove_dir_all(&st_dir);
+                fs::create_dir_all(&st_dir)?;
+                let _st_guard = TempDirGuard(st_dir.clone());
                 let st = decrypt_snapshot_archive_filtered(
                     &rrbak,
-                    &snapshot_dir,
+                    &st_dir,
                     &password,
                     None,
                     cancel.as_ref(),
                     |_, _| {},
                 )?;
+                // All chunks verified & extracted cleanly; promote entries into snapshot_dir.
+                for ent in fs::read_dir(&st_dir)? {
+                    let ent = ent?;
+                    let dst = snapshot_dir.join(ent.file_name());
+                    if dst.exists() {
+                        if dst.is_dir() {
+                            fs::remove_dir_all(&dst)?;
+                        } else {
+                            fs::remove_file(&dst)?;
+                        }
+                    }
+                    fs::rename(ent.path(), &dst).with_context(|| {
+                        format!("Failed to promote unlocked entry {}", dst.display())
+                    })?;
+                }
+                drop(_st_guard);
                 fs::remove_file(&rrbak).map_err(|e| {
                     anyhow::anyhow!(
                         "Decrypted snapshot files, but failed to remove {}: {e}",
@@ -1271,6 +1339,7 @@ pub fn spawn_snapshot_crypto_worker(
                 let _ = tx.send(WorkerEvent::Log(format!("[OK] {msg}")));
                 let _ = tx.send(WorkerEvent::Finished {
                     was_backup: false,
+                    outcome: WorkerOutcome::Success,
                     title: if encrypt {
                         tr(lang, K::TitleSnapEncrypted).into()
                     } else {
@@ -1279,10 +1348,23 @@ pub fn spawn_snapshot_crypto_worker(
                     message: msg,
                 });
             }
+            Err(_) if cancel.as_ref().is_some_and(CancelToken::is_cancelled) => {
+                let _ = tx.send(WorkerEvent::Log(format!(
+                    "[WARN] {}",
+                    tr(lang, K::TitleCancelled)
+                )));
+                let _ = tx.send(WorkerEvent::Finished {
+                    was_backup: false,
+                    outcome: WorkerOutcome::Cancelled,
+                    title: tr(lang, K::TitleCancelled).into(),
+                    message: tr(lang, K::MsgOperationCancelled).into(),
+                });
+            }
             Err(e) => {
                 let _ = tx.send(WorkerEvent::Log(format!("[ERR] {:#}", e)));
                 let _ = tx.send(WorkerEvent::Finished {
                     was_backup: false,
+                    outcome: WorkerOutcome::Error,
                     title: tr(lang, K::TitleSnapOpFailed).into(),
                     message: format!("{:#}", e),
                 });
@@ -1361,6 +1443,53 @@ pub fn spawn_schedule_status_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>, la
     thread::spawn(move || {
         let status = query_scheduled_task_status_lang(lang);
         let _ = tx.send(WorkerEvent::ScheduleStatusReady(status));
+        post_worker_wakeup(hwnd_raw);
+    });
+}
+
+pub fn spawn_schedule_save_worker(
+    hwnd_raw: isize,
+    tx: Sender<WorkerEvent>,
+    exe_path: PathBuf,
+    cfg_path: PathBuf,
+    cfg: crate::schedule::AutoBackupConfig,
+    lang: Lang,
+) {
+    thread::spawn(move || {
+        let res = crate::schedule::register_scheduled_task_with_day_lang(
+            &exe_path,
+            &cfg_path,
+            cfg.frequency,
+            &cfg.weekly_day,
+            &cfg.time_hhmm,
+            lang,
+        )
+        .map(|msg| (msg, cfg.backup_root, cfg_path))
+        .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(WorkerEvent::ScheduleSaveFinished(res));
+        post_worker_wakeup(hwnd_raw);
+    });
+}
+
+pub fn spawn_schedule_disable_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>) {
+    thread::spawn(move || {
+        let res = crate::schedule::unregister_scheduled_task().map_err(|e| format!("{e:#}"));
+        let _ = tx.send(WorkerEvent::ScheduleDisableFinished(res));
+        post_worker_wakeup(hwnd_raw);
+    });
+}
+
+pub fn spawn_delete_snapshot_worker(
+    hwnd_raw: isize,
+    tx: Sender<WorkerEvent>,
+    dir: PathBuf,
+    lang: Lang,
+) {
+    thread::spawn(move || {
+        let res = crate::discovery::delete_snapshot_dir_lang(&dir, lang)
+            .map(|()| dir)
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(WorkerEvent::SnapshotDeleteFinished(res));
         post_worker_wakeup(hwnd_raw);
     });
 }
@@ -1444,10 +1573,13 @@ pub fn estimate_backup_dry_run(
                 }
             }
             ItemStrategy::CodeEditor { user_dir, .. } => {
-                if user_dir.exists() {
-                    let pr = probe_path(user_dir, excl, PROBE_CAP);
-                    item_files += pr.files;
-                    item_bytes += pr.bytes;
+                for sub in ["settings.json", "keybindings.json", "snippets", "profiles"] {
+                    let sp = user_dir.join(sub);
+                    if sp.exists() {
+                        let pr = probe_path(&sp, &[], PROBE_CAP);
+                        item_files += pr.files;
+                        item_bytes += pr.bytes;
+                    }
                 }
             }
             ItemStrategy::UserFonts => {
@@ -1508,7 +1640,7 @@ pub fn estimate_backup_dry_run(
         if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             bail!("{}", tr(lang, K::MsgOperationCancelled));
         }
-        let pr = probe_path(&cu.path, CACHE_DIR_EXCLUDES, PROBE_CAP);
+        let pr = probe_path(&cu.path, &[], PROBE_CAP);
         est_files += pr.files;
         est_bytes += pr.bytes;
         breakdown.push(format!(
@@ -2423,5 +2555,116 @@ mod tests {
         let builtins = build_builtin_items();
         let fp = compute_selection_fingerprint(&builtins[..1], &[], &[], &BackupOptions::default());
         assert!(fp.is_none());
+    }
+
+    #[test]
+    fn refuses_silent_downgrade_of_encrypted_snapshot_unless_allowed() {
+        let base = std::env::temp_dir().join(format!("rr_run_downgrade_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"secret").unwrap();
+        let snap = base.join("Backup_Latest");
+        let sel = BackupSelection {
+            builtin: Vec::new(),
+            appdata: Vec::new(),
+            custom: vec![CustomChoice {
+                path: src.clone(),
+                badge: String::new(),
+                checked: true,
+                bytes: 0,
+            }],
+        };
+
+        let enc_opts = BackupOptions {
+            incremental: true,
+            password: Some("StrongPass!1".into()),
+            ..Default::default()
+        };
+        run_backup_sync(
+            &snap,
+            "2026-12-25T09:00:00",
+            sel.clone(),
+            &enc_opts,
+            |_, _, _| {},
+            |_| {},
+        )
+        .unwrap();
+        assert!(snap.join(ENCRYPTED_ARCHIVE_FILE).is_file());
+
+        let plain_opts = BackupOptions {
+            incremental: true,
+            password: None,
+            allow_downgrade_encrypted: false,
+            ..Default::default()
+        };
+        assert!(run_backup_sync(
+            &snap,
+            "2026-12-25T09:01:00",
+            sel.clone(),
+            &plain_opts,
+            |_, _, _| {},
+            |_| {}
+        )
+        .is_err());
+        assert!(snap.join(ENCRYPTED_ARCHIVE_FILE).is_file());
+
+        let allow_opts = BackupOptions {
+            incremental: true,
+            password: None,
+            allow_downgrade_encrypted: true,
+            ..Default::default()
+        };
+        run_backup_sync(
+            &snap,
+            "2026-12-25T09:02:00",
+            sel,
+            &allow_opts,
+            |_, _, _| {},
+            |_| {},
+        )
+        .unwrap();
+        assert!(!snap.join(ENCRYPTED_ARCHIVE_FILE).exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dry_run_custom_path_matches_actual_backup_cache_inclusion() {
+        let base = std::env::temp_dir().join(format!("rr_run_dry_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        fs::create_dir_all(src.join("Cache")).unwrap();
+        fs::write(src.join("data.txt"), b"hello").unwrap();
+        fs::write(src.join("Cache").join("junk.bin"), vec![1u8; 32]).unwrap();
+        let sel = BackupSelection {
+            builtin: Vec::new(),
+            appdata: Vec::new(),
+            custom: vec![CustomChoice {
+                path: src,
+                badge: String::new(),
+                checked: true,
+                bytes: 0,
+            }],
+        };
+        let report = estimate_backup_dry_run(
+            &base.join("Never"),
+            "Incremental",
+            &sel,
+            &BackupOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            report.contains("2 files") || report.contains("Est. Files:    2"),
+            "{report}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn required_restore_temp_bytes_matches_shared_margin() {
+        assert_eq!(
+            required_restore_temp_bytes(500),
+            500 + ENCRYPTED_RESTORE_TEMP_MARGIN_BYTES
+        );
     }
 }

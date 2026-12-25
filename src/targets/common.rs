@@ -196,7 +196,12 @@ pub(crate) fn create_pre_restore_dir_in(base: &Path, label: &str) -> Option<Path
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_millis())
         .unwrap_or(0);
-    let dir = base.join(format!("{}_{}_{:03}_{seq}", ts, safe_file_stem(label), ms));
+    let dir = base.join(format!(
+        "{}_{}_{:03}_{seq:04}",
+        ts,
+        safe_file_stem(label),
+        ms
+    ));
     fs::create_dir_all(&dir).ok()?;
     prune_pre_restore_dirs(base, 15);
     Some(dir)

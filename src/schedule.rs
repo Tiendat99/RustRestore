@@ -397,6 +397,16 @@ pub fn execute_auto_backup_with_cancel(
     lang: Lang,
     cancel: Option<CancelToken>,
 ) -> Result<String> {
+    execute_auto_backup_with_callbacks(cfg, lang, cancel, |_, _, _| {}, |_| {})
+}
+
+pub fn execute_auto_backup_with_callbacks(
+    cfg: &AutoBackupConfig,
+    lang: Lang,
+    cancel: Option<CancelToken>,
+    on_progress: impl FnMut(usize, usize, &str),
+    mut on_log: impl FnMut(&str),
+) -> Result<String> {
     let root = normalize_backup_target_root(cfg.backup_root.clone());
     fs::create_dir_all(&root).with_context(|| format!("create root {}", root.display()))?;
 
@@ -468,6 +478,7 @@ pub fn execute_auto_backup_with_cancel(
             custom_subkeys: cfg.custom_subkeys.clone(),
             lang,
             cancel,
+            allow_downgrade_encrypted: false,
         };
 
         let selection = BackupSelection {
@@ -482,8 +493,11 @@ pub fn execute_auto_backup_with_cancel(
             &created_iso,
             selection,
             &opts,
-            |_, _, _| {},
-            |line| logs.push(line.to_string()),
+            on_progress,
+            |line| {
+                on_log(line);
+                logs.push(line.to_string());
+            },
         );
         if let Some(ref mut pw) = opts.password {
             zeroize_string(pw);
@@ -497,11 +511,13 @@ pub fn execute_auto_backup_with_cancel(
         };
 
         let had_item_err = logs.iter().any(|l| l.starts_with("[ERR]"));
-        let pruned = if !cfg.incremental && cfg.keep_last_n > 0 && !had_item_err {
-            prune_old_snapshots(&root, cfg.keep_last_n).len()
-        } else {
-            0
-        };
+        let had_backed_up_item = logs.iter().any(|l| l.starts_with("[OK]"));
+        let pruned =
+            if !cfg.incremental && cfg.keep_last_n > 0 && !had_item_err && had_backed_up_item {
+                prune_old_snapshots(&root, cfg.keep_last_n).len()
+            } else {
+                0
+            };
 
         let mode_lbl = if cfg.incremental {
             tr(lang, K::SummaryModeInc)

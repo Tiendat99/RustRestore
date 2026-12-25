@@ -4,6 +4,21 @@ All notable changes to **Rust Restore** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.3.3] - 2026-12-25
+
+### Fixed
+- **Auto-Backup Log Path (`src/ui/actions.rs`)**: Resolved `open_auto_backup_log` against `<backup_root>\AutoBackup.log` (from saved `AutoBackupConfig` or current UI root, with legacy `%LOCALAPPDATA%\RustRestore\AutoBackup.log` fallback) to match where `schedule.rs` actually writes logs.
+- **Typed Worker Outcomes (`src/runner.rs`, `src/ui/actions.rs`)**: Added `WorkerOutcome` (`Success`, `Warning`, `Error`, `Cancelled`) to `WorkerEvent::Finished`, replacing fragile English substring checks (`"err:"` / `"failed"`) so localized errors, cancellations, and unlock failures display accurate status tones and progress.
+- **Encrypted Snapshot Protection (`src/runner.rs`, `src/ui/actions.rs`)**: Prevented silent downgrade/deletion of an encrypted `Backup_Latest` (`snapshot.rrbak`) during plaintext incremental/auto-backup runs unless explicitly confirmed in the GUI (`allow_downgrade_encrypted`), and surfaced DPAPI protection failures instead of silently disabling schedule encryption.
+- **Safe Snapshot Unlock Staging (`src/runner.rs`)**: Staged snapshot decryption into `.unlock_staging` before promoting files into `snapshot_dir` and deleting `snapshot.rrbak`, keeping snapshots intact on error or cancel, and emitted `WorkerOutcome::Cancelled` properly.
+- **Non-Blocking UI & Worker Consistency (`src/runner.rs`, `src/schedule.rs`, `src/ui/actions.rs`, `src/fs_ops.rs`)**:
+  - Moved `schtasks /Create`, `schtasks /Delete`, and snapshot folder deletion onto background workers.
+  - Unified encrypted restore `%TEMP%` free-space checks (`required_restore_temp_bytes`) between UI and worker and respected explicit user override (`allow_low_temp_space`).
+  - Forwarded live progress and log lines during **Run Now** auto-backup (`execute_auto_backup_with_callbacks`).
+  - Stopped cancelled first-time AppData scans from overwriting `backup.appdata` with partial results, synced `adv.incremental`/`adv.mirror` in `load_advanced_defaults`, aligned Dry Run exclusions for Custom paths and CodeEditor items, and guarded auto-backup retention pruning when no item succeeded.
+  - Used exact modified-timestamp matching on NTFS/ReFS volumes in `is_file_unchanged` (keeping 2s tolerance on FAT/exFAT) so same-second, same-size edits are not skipped during incremental backup.
+- **Minor Hygiene (`src/targets/common.rs`, `src/win.rs`)**: Zero-padded pre-restore slot sequence numbers (`{seq:04}`) for deterministic ordering and corrected `terminate_processes` doc comment.
+
 ## [3.3.2] - 2026-12-21
 
 ### Changed

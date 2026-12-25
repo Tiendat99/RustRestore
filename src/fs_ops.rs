@@ -226,7 +226,51 @@ fn probe_dir_inner(
     }
 }
 
-/// Check whether `dst` already matches `src` by size and modified timestamp (2s tolerance).
+fn is_coarse_mtime_fs(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+        let abs = path.to_path_buf();
+        let Some(root) = abs.components().next().map(|c| {
+            let mut s = c.as_os_str().to_string_lossy().to_string();
+            if !s.ends_with('\\') {
+                s.push('\\');
+            }
+            s
+        }) else {
+            return false;
+        };
+        if root.starts_with('\\') && !root.starts_with(r"\\?\") {
+            return false;
+        }
+        let root_w = crate::win::to_wide(&root);
+        let mut fs_name = [0u16; 32];
+        // SAFETY: `root_w` is NUL-terminated; `fs_name` receives the filesystem name.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root_w.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_name.as_mut_ptr(),
+                fs_name.len() as u32,
+            )
+        };
+        if ok != 0 {
+            let name = crate::win::from_wide_buf(&fs_name).to_ascii_uppercase();
+            return name.starts_with("FAT") || name == "EXFAT";
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    false
+}
+
+/// Check whether `dst` already matches `src` by size and modified timestamp.
+/// Uses exact timestamps on NTFS/ReFS (preventing silent skips of same-second,
+/// same-size edits) and a 2s tolerance on FAT/exFAT volumes.
 fn is_file_unchanged(src_meta: &fs::Metadata, dst: &Path) -> bool {
     let long_dst = to_long_path(dst);
     let Ok(dst_meta) = fs::symlink_metadata(&long_dst) else {
@@ -242,7 +286,12 @@ fn is_file_unchanged(src_meta: &fs::Metadata, dst: &Path) -> bool {
         .duration_since(dm)
         .or_else(|_| dm.duration_since(sm))
         .unwrap_or(Duration::MAX);
-    diff <= Duration::from_secs(2)
+    let tol = if is_coarse_mtime_fs(dst) {
+        Duration::from_secs(2)
+    } else {
+        Duration::ZERO
+    };
+    diff <= tol
 }
 
 fn copy_single_file(
@@ -1232,6 +1281,15 @@ mod tests {
         assert_eq!(
             fs::read(dst.join("data.txt")).unwrap(),
             b"v2-longer-content"
+        );
+
+        // Overwrite with identical length immediately (same second on NTFS)
+        fs::write(&f, b"V2-LONGER-CONTENT").unwrap();
+        let s3 = copy_path_with_mode(&src, &dst, &[], &[], CopyMode::Incremental);
+        assert_eq!(s3.files, 1);
+        assert_eq!(
+            fs::read(dst.join("data.txt")).unwrap(),
+            b"V2-LONGER-CONTENT"
         );
 
         let _ = fs::remove_dir_all(&base);
