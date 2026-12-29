@@ -71,9 +71,22 @@ fn tone_text_color(tone: CellTone, cx: &gpui_kit::gpui::App) -> Hsla {
 }
 
 fn log_line_color(line: &str, cx: &gpui_kit::gpui::App) -> Hsla {
-    if line.contains("ERROR") || line.contains("FAILED") || line.contains("[ERR]") {
+    let t = line.trim_start();
+    if t.starts_with("[ERR]") || t.starts_with("[ERROR]") {
         cx.theme().danger
-    } else if line.contains("WARN") || line.contains("Skipped") {
+    } else if t.starts_with("[WARN]") {
+        cx.theme().warning
+    } else if t.starts_with("[OK]") {
+        cx.theme().success
+    } else if t.starts_with("[INFO]") {
+        cx.theme().info
+    } else if line.contains("[ERR]")
+        || line.contains("[ERROR]")
+        || line.contains("ERROR")
+        || line.contains("FAILED")
+    {
+        cx.theme().danger
+    } else if line.contains("[WARN]") || line.contains("WARN") || line.contains("Skipped") {
         cx.theme().warning
     } else if line.contains("[OK]") || line.contains("Complete") || line.contains("SUCCESS") {
         cx.theme().success
@@ -350,7 +363,7 @@ impl RustRestoreApp {
             .w_full()
             .px_4()
             .py_2p5()
-            .gap_4()
+            .gap_3()
             .items_center()
             .justify_between()
             .bg(cx.theme().secondary)
@@ -361,7 +374,7 @@ impl RustRestoreApp {
                     .id("root-drop-zone")
                     .flex_1()
                     .min_w_0()
-                    .gap_2()
+                    .gap_1p5()
                     .items_center()
                     .rounded(cx.theme().radius)
                     .when(self.drag_over_root, |row| row.bg(cx.theme().list_active))
@@ -431,8 +444,9 @@ impl RustRestoreApp {
                         Button::new("root-open")
                             .ghost()
                             .small()
+                            .compact()
                             .icon(LucideIcon::ExternalLink)
-                            .label(tr(lang, K::OpenBtn))
+                            .tooltip(tr(lang, K::OpenBtn))
                             .on_click(cx.listener(|this, _, win, cx| {
                                 this.open_backup_root(win, cx);
                             })),
@@ -1613,6 +1627,18 @@ impl RustRestoreApp {
         } else {
             tr(lang, K::PwStatOff)
         };
+        let active_mode_title = tr(
+            lang,
+            if self.adv.incremental && self.adv.encrypt_enabled {
+                K::ModeLabelEncInc
+            } else if self.adv.incremental {
+                K::ModeLabelInc
+            } else if self.adv.encrypt_enabled {
+                K::ModeLabelEncSnap
+            } else {
+                K::ModeLabelSnap
+            },
+        );
 
         div()
             .size_full()
@@ -1635,53 +1661,23 @@ impl RustRestoreApp {
                             .border_color(cx.theme().border)
                             .child(
                                 h_flex()
-                                    .justify_between()
+                                    .gap_2()
                                     .items_center()
                                     .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                Icon::new(LucideIcon::Shield)
-                                                    .size(px(16.))
-                                                    .text_color(cx.theme().primary),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .child(tr(lang, K::ModeIncremental)),
-                                            ),
+                                        Icon::new(LucideIcon::Shield)
+                                            .size(px(16.))
+                                            .text_color(cx.theme().primary),
                                     )
-                                    .child(Tag::secondary().small().child(self.bk_sync_summary.clone())),
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child(active_mode_title),
+                                    ),
                             )
                             .child(
                                 v_flex()
                                     .gap_3()
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .child(tr(lang, K::ModeIncremental)),
-                                            )
-                                            .child(
-                                                Switch::new("adv-incremental")
-                                                    .checked(self.adv.incremental)
-                                                    .disabled(busy)
-                                                    .on_change(cx.listener(|this, next, win, cx| {
-                                                        this.adv.incremental = *next;
-                                                        if !*next {
-                                                            this.adv.mirror = false;
-                                                        }
-                                                        this.refresh_backup_summary();
-                                                        this.persist_ui_prefs(Some(win), cx);
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
                                     .child(
                                         h_flex()
                                             .justify_between()

@@ -62,12 +62,17 @@ Verify your downloaded ZIP against [`SHA256SUMS.txt`](https://github.com/Tiendat
 
 </details>
 
+> **Important Safety Notice**
+> - **Separate Backup Drive**: Store backups on a **separate physical drive or partition** from `C:` (avoid unencrypted `OneDrive`/cloud-synced folders, since snapshots may contain SSH private keys and plaintext WiFi credentials).
+> - **Browser Passwords & Cookies (DPAPI)**: Chromium saved passwords (`Login Data`) and cookies are encrypted with Windows DPAPI tied to the original Windows installation and are **not** exported. Export passwords via your browser or enable encrypted Sync before reinstalling Windows.
+> - **OneDrive Files On-Demand**: Dehydrated (cloud-only) OneDrive placeholders are skipped instead of silently hydrated. Mark folders as *Always keep on this device* and let them finish downloading before backing up.
+
 ---
 
 ## Key Features
 
 - **38 Built-in Windows Targets** across 9 categories:
-  - **Apps**: Installed Apps (`InstalledApps.csv`, `InstalledApps.txt`, `WingetApps.json`, `ScoopApps.json`, `ChocoApps.json`, plus Winget/Scoop/Chocolatey sub-item filters) and Microsoft Store / Appx packages (`StoreApps.csv`, reference only).
+  - **Apps**: Installed Apps (`Winget` / `Scoop` / `Chocolatey` — exports `InstalledApps.csv`, `InstalledApps.txt`, `WingetApps.json`, `ScoopApps.json`, and `ChocoApps.json` with per-manager sub-item filters) and Microsoft Store / Appx packages (`StoreApps.csv`, reference only).
   - **User Folders**: Desktop, Documents, Downloads, Pictures, Videos, and Music (resolved from Windows User Shell Folders with `%USERPROFILE%` fallback).
   - **Browsers**: Brave, Google Chrome, Microsoft Edge, Coc Coc, Vivaldi (`Bookmarks`, `Bookmarks.bak`, `Preferences`, `Secure Preferences`, `Extensions`, `Local Extension Settings`, `Sync Extension Settings`, `Shortcuts`, `Favicons`, `Web Data` across `Default` and `Profile *`), Opera / Opera GX (`Opera Stable` & `Opera GX Stable`), Firefox, and Zen Browser profiles.
   - **Gaming**: Steam (`config`, `userdata`, `libraryfolders.vdf`, `InstalledSteamGames.txt`) and Game Saves (`Saved Games`, `Documents\My Games`).
@@ -83,7 +88,7 @@ Verify your downloaded ZIP against [`SHA256SUMS.txt`](https://github.com/Tiendat
   - Live Search (`Ctrl+F`) with inline clear `×`, **Filter ▾** popup (`All`, `Found`, `Selected`, `Browsers`, `Dev`, `System`, `Apps & Extra` + **Hide Not Found**), **Select ▾** (`Recommended`, `All`, `None`), **Profiles ▾** (5 presets, saved user profiles, `.rrprofile.json` import/export), **+ Add ▾** (AppData & Custom Folders), **Password: Off/Set** toggle pill, and live estimated size + destination free space summary in the footer alongside **Preview...** (Dry Run).
   - Multi-level Tree View (up to 5 levels), tri-state `[-]` checkboxes, and smart **Drag & Drop** (drop files/folders onto the Backup list to add custom targets, or onto the Backup Folder bar to switch root).
 - **Package Manager Reinstall Picker (`Winget` / `Scoop` / `Chocolatey`)**:
-  - Reads `WingetApps.json`, `ScoopApps.json`, and `ChocoApps.json` from a snapshot with `All` / `Winget` / `Scoop` / `Choco` filters and reinstalls selected apps cleanly.
+  - Reads `WingetApps.json`, `ScoopApps.json`, and `ChocoApps.json` from a snapshot with `All` / `Winget` / `Scoop` / `Choco` filters. Scoop restore automatically runs `scoop bucket add <bucket>` for non-`main` buckets; Chocolatey installs require **Administrator** privileges.
 - **Incremental Sync, Mirror Pruning & AES-256-GCM Snapshot Protection**:
   - Switch in **Auto-Backup** between Timestamped Snapshots (`Backup_YYYY-MM-DD_HHMMSS`) and Incremental Sync (`Backup_Latest`, skipping unchanged files, with optional Mirror Sync pruning), or toggle optional `MSZIP` + `PBKDF2-HMAC-SHA256` (600,000 iterations) + `AES-256-GCM` encryption (`snapshot.rrbak`).
 - **Command-Line Automation & Scheduled Auto-Backup (`src/cli.rs`, `--auto-backup`)**:
@@ -152,6 +157,12 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 .\scripts\build-portable.ps1 -WriteChecksums -VerifyLive -OutputDir .\dist\portable
 ```
+
+## Security & Distribution Roadmap
+
+- **Code & Release Signing**: Authenticode code signing (SignPath Foundation / Azure Trusted Signing) and Ed25519 signature verification for `SHA256SUMS.txt` / self-updates are planned — track progress in [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md).
+- **Package Managers**: Draft **Winget** (`packaging/winget/`) and **Scoop** (`packaging/scoop/`) manifests are staged in [`packaging/`](packaging/) (with Chocolatey submission planned).
+- **Screenshots**: Current screenshots in `docs/screenshots/` reflect the **`v3.3.1`** UI and will be recaptured cleanly on Windows 11 before **`v3.4.0`**.
 
 ## Contributing & Security
 

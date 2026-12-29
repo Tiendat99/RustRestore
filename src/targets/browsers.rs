@@ -14,7 +14,10 @@ use crate::i18n::{
 };
 use crate::win::{is_process_running, read_text_no_bom, CancelToken};
 
-use super::common::{pre_backup_file_if_exists, summarize_copy_stats_lang};
+use super::common::{
+    create_pre_restore_dir_in, pre_backup_file_if_exists, pre_restore_root,
+    summarize_copy_stats_lang,
+};
 use super::tree::{entry_name_set, exclude_rel_set, subkey_allowed};
 use super::{BackupExecCtx, ItemOutcome};
 
@@ -193,19 +196,40 @@ pub(super) fn restore_chromium_opts(
         }
     }
     let excl_rels = exclude_rel_set(subkeys);
+    const PRE_BACKUP_PROFILE_FILES: &[&str] = &[
+        "Bookmarks",
+        "Bookmarks.bak",
+        "Preferences",
+        "Secure Preferences",
+        "Web Data",
+        "Favicons",
+    ];
+    let local_state_dst = user_data_dir.join("Local State");
+    if src.join("Local State").is_file() && local_state_dst.is_file() {
+        pre_backup_file_if_exists("browser_local_state", &local_state_dst);
+    }
     if let Ok(rd) = fs::read_dir(src) {
         for ent in rd.flatten() {
             let prof_name = ent.file_name().to_string_lossy().to_string();
             if ent.path().is_dir() && user_data_dir.join(&prof_name).is_dir() {
                 let dst_prof = user_data_dir.join(&prof_name);
-                pre_backup_file_if_exists(
-                    &format!("browser_{prof_name}_bookmarks"),
-                    &dst_prof.join("Bookmarks"),
-                );
-                pre_backup_file_if_exists(
-                    &format!("browser_{prof_name}_prefs"),
-                    &dst_prof.join("Preferences"),
-                );
+                let existing: Vec<(&str, std::path::PathBuf)> = PRE_BACKUP_PROFILE_FILES
+                    .iter()
+                    .filter_map(|&fname| {
+                        let p = dst_prof.join(fname);
+                        p.is_file().then_some((fname, p))
+                    })
+                    .collect();
+                if !existing.is_empty() {
+                    if let Some(dir) = create_pre_restore_dir_in(
+                        &pre_restore_root(),
+                        &format!("browser_{prof_name}"),
+                    ) {
+                        for (fname, src_file) in existing {
+                            let _ = fs::copy(&src_file, dir.join(fname));
+                        }
+                    }
+                }
             }
         }
     }

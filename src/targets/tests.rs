@@ -6,7 +6,7 @@ use crate::i18n::Lang;
 
 use super::browsers::{chromium_profile_display_label, detect_chromium_profiles};
 use super::common::{create_pre_restore_dir_in, prune_pre_restore_dirs};
-use super::packages::is_winget_already_present;
+use super::packages::{is_winget_already_present, unique_scoop_buckets};
 use super::system::{extract_xml_tag, parse_fonts_reg_entries, parse_netsh_profiles_output};
 use super::*;
 use crate::win::safe_file_stem;
@@ -600,6 +600,43 @@ fn winget_already_present_helper_recognizes_codes_and_text() {
         ""
     ));
     assert!(!is_winget_already_present(Some(1), "Network error", ""));
+}
+
+#[test]
+fn unique_scoop_buckets_deduplicates_and_filters_safely() {
+    use crate::win::{AppPackage, PackageSource};
+
+    let mk = |source, id: &str, extra: Option<&str>| AppPackage {
+        source,
+        id: id.into(),
+        version: None,
+        extra: extra.map(str::to_string),
+    };
+
+    let selected = vec![
+        mk(PackageSource::Scoop, "rg", Some("main")),
+        mk(PackageSource::Scoop, "git", Some(" MAIN ")),
+        mk(PackageSource::Scoop, "jq", Some("")),
+        mk(PackageSource::Scoop, "fd", Some("   ")),
+        mk(PackageSource::Scoop, "bat", None),
+        mk(PackageSource::Scoop, "vscode", Some("extras")),
+        mk(PackageSource::Scoop, "obsidian", Some("EXTRAS")),
+        mk(PackageSource::Scoop, "cascadia", Some(" nerd-fonts ")),
+        mk(PackageSource::Scoop, "pwsh", Some("versions")),
+        mk(PackageSource::Scoop, "evil1", Some("extras & calc")),
+        mk(PackageSource::Scoop, "evil2", Some("-flag")),
+        mk(PackageSource::Scoop, "evil3", Some("../evil")),
+        mk(PackageSource::Scoop, "evil4", Some("bad|pipe")),
+        mk(PackageSource::Scoop, "evil5", Some("%COMSPEC%")),
+        mk(PackageSource::Winget, "Git.Git", Some("winget-extra")),
+        mk(PackageSource::Chocolatey, "7zip", Some("choco-extra")),
+    ];
+
+    assert_eq!(
+        unique_scoop_buckets(&selected),
+        vec!["extras", "nerd-fonts", "versions"]
+    );
+    assert!(unique_scoop_buckets(&[]).is_empty());
 }
 
 #[test]

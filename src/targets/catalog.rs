@@ -30,12 +30,12 @@ pub fn build_builtin_items() -> Vec<BackupItem> {
         // ── Apps ──────────────────────────────────────────────────────────
         BackupItem {
             id: "apps_list".into(),
-            display: "Apps   | Installed Apps List (CSV + TXT + Winget)".into(),
+            display: "Apps   | Installed Apps List (Winget / Scoop / Choco)".into(),
             category: "Apps".into(),
             subdir: "Apps".into(),
             default_on: true,
             restorable: true,
-            restore_note: "winget reinstall picker".into(),
+            restore_note: "package reinstall picker".into(),
             needs_admin_restore: false,
             strategy: ItemStrategy::AppsList,
         },
@@ -216,7 +216,7 @@ pub fn build_builtin_items() -> Vec<BackupItem> {
             subdir: r"Browsers\Opera".into(),
             default_on: true,
             restorable: true,
-            restore_note: "copy back (close browser first)".into(),
+            restore_note: "copy back (close browser first; DPAPI logins OS-bound)".into(),
             needs_admin_restore: false,
             strategy: ItemStrategy::FolderPairs {
                 pairs: vec![

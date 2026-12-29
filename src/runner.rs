@@ -15,11 +15,13 @@ use crate::crypto::{
     decrypt_snapshot_archive_filtered, encrypt_snapshot_dir_with_progress, verify_snapshot_archive,
     ENCRYPTED_ARCHIVE_FILE, PBKDF2_ITERATIONS,
 };
-use crate::discovery::{discover_snapshots, save_manifest, SnapshotInfo};
+use crate::discovery::{
+    discover_snapshots, is_cloud_synced_path, is_same_drive_as_os, save_manifest, SnapshotInfo,
+};
 use crate::fs_ops::{
-    copy_path_with_options, copy_selected_entries_with_options, dir_size, dir_size_and_count,
-    format_bytes, is_reparse_point, probe_path, CopyMode, CopyOptions, CopyStats,
-    CACHE_DIR_EXCLUDES,
+    copy_path_with_options_excluding_root, copy_selected_entries_with_options, dir_size,
+    dir_size_and_count, format_bytes, is_reparse_point, is_same_or_inside, probe_path,
+    probe_path_excluding_root, CopyMode, CopyOptions, CopyStats, CACHE_DIR_EXCLUDES,
 };
 use crate::i18n::{
     builtin_item_texts, fmt_backup_finished_msg, fmt_copy_summary, fmt_dry_run_report,
@@ -133,9 +135,25 @@ pub struct CustomChoice {
 }
 
 pub const ENCRYPTED_RESTORE_TEMP_MARGIN_BYTES: u64 = 128 * 1024 * 1024;
+pub const MIN_BACKUP_FREE_BYTES: u64 = 64 * 1024 * 1024;
+pub const BACKUP_LOCK_FILE: &str = ".rr.lock";
+const STALE_LOCK_AGE_SECS: u64 = 24 * 60 * 60;
 
 pub fn required_restore_temp_bytes(archive_bytes: u64) -> u64 {
     archive_bytes.saturating_add(ENCRYPTED_RESTORE_TEMP_MARGIN_BYTES)
+}
+
+/// Minimum free space required on the backup destination drive for a given estimated size.
+/// Plaintext backups require 1.05x headroom; encrypted backups require 2.0x because
+/// `snapshot.rrbak` is staged or rewritten alongside plaintext/previous data.
+/// Always enforces at least `MIN_BACKUP_FREE_BYTES` (64 MB) when the estimate is tiny or zero.
+pub fn required_backup_free_bytes(estimated_bytes: u64, encrypted: bool) -> u64 {
+    let scaled = if encrypted {
+        estimated_bytes.saturating_mul(2)
+    } else {
+        estimated_bytes.saturating_add(estimated_bytes / 20)
+    };
+    scaled.max(MIN_BACKUP_FREE_BYTES)
 }
 
 #[derive(Clone, Default)]
@@ -159,6 +177,105 @@ pub struct RestoreOptions {
     pub lang: Lang,
     pub cancel: Option<CancelToken>,
     pub allow_low_temp_space: bool,
+}
+
+/// RAII lockfile guard (`.rr.lock`) preventing concurrent backup, restore, crypto, or delete
+/// operations on the same snapshot directory across GUI and `--auto-backup` instances.
+pub struct BackupLockGuard {
+    path: PathBuf,
+}
+
+fn current_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn parse_lock_field(content: &str, key: &str) -> Option<u64> {
+    content.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix(key)
+            .and_then(|rest| rest.trim().parse::<u64>().ok())
+    })
+}
+
+fn is_lock_stale(lock_path: &Path, now_secs: u64) -> bool {
+    if let Ok(content) = fs::read_to_string(lock_path) {
+        if let Some(ts) = parse_lock_field(&content, "ts=") {
+            return now_secs.saturating_sub(ts) >= STALE_LOCK_AGE_SECS;
+        }
+    }
+    fs::metadata(lock_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|mt| mt.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|d| now_secs.saturating_sub(d.as_secs()) >= STALE_LOCK_AGE_SECS)
+}
+
+fn try_create_lock_file(lock_path: &Path, now_secs: u64) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(lock_path)?;
+    if let Err(e) =
+        writeln!(file, "pid={}\nts={now_secs}", std::process::id()).and_then(|()| file.flush())
+    {
+        drop(file);
+        let _ = fs::remove_file(lock_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+impl BackupLockGuard {
+    pub fn acquire(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        Self::acquire_inner(dir)
+    }
+
+    pub fn acquire_if_exists(dir: &Path) -> Result<Option<Self>> {
+        if !dir.is_dir() {
+            return Ok(None);
+        }
+        Self::acquire_inner(dir).map(Some)
+    }
+
+    fn acquire_inner(dir: &Path) -> Result<Self> {
+        let lock_path = dir.join(BACKUP_LOCK_FILE);
+        let now_secs = current_epoch_secs();
+        match try_create_lock_file(&lock_path, now_secs) {
+            Ok(()) => Ok(Self { path: lock_path }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if is_lock_stale(&lock_path, now_secs) {
+                    let _ = fs::remove_file(&lock_path);
+                    try_create_lock_file(&lock_path, now_secs).with_context(|| {
+                        format!("Failed to reclaim stale lockfile '{}'", lock_path.display())
+                    })?;
+                    return Ok(Self { path: lock_path });
+                }
+                let holder = fs::read_to_string(&lock_path)
+                    .ok()
+                    .and_then(|s| parse_lock_field(&s, "pid="))
+                    .map_or_else(|| "unknown PID".to_string(), |p| format!("PID {p}"));
+                bail!(
+                    "Backup folder '{}' is locked by another running instance ({holder}). Wait for it to finish, or remove '{}' if no operation is active.",
+                    dir.display(),
+                    lock_path.display()
+                );
+            }
+            Err(e) => Err(e)
+                .with_context(|| format!("Failed to create lockfile '{}'", lock_path.display())),
+        }
+    }
+}
+
+impl Drop for BackupLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 struct InProgressMarker(PathBuf);
@@ -372,6 +489,169 @@ fn check_cancelled(cancel: Option<&CancelToken>, lang: Lang) -> Result<()> {
     Ok(())
 }
 
+fn normalize_abs_key(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('/', "\\");
+    let stripped = s
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or(s);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
+fn relative_exclude_key(src: &Path, target: &Path) -> Option<String> {
+    if !is_same_or_inside(target, src) || is_same_or_inside(src, target) {
+        return None;
+    }
+    let src_norm = normalize_abs_key(src);
+    let tgt_norm = normalize_abs_key(target);
+    let rel = tgt_norm.strip_prefix(&src_norm)?.strip_prefix('\\')?;
+    if rel.is_empty() {
+        return None;
+    }
+    Some(rel.replace('\\', "/"))
+}
+
+fn self_exclude_for_source<'a>(src: &Path, backup_dir: &'a Path) -> Option<&'a Path> {
+    if !is_same_or_inside(backup_dir, src) || is_same_or_inside(src, backup_dir) {
+        return None;
+    }
+    if let Some(parent) = backup_dir.parent() {
+        if is_same_or_inside(parent, src) && !is_same_or_inside(src, parent) {
+            let parent_is_backup_root = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains("backup"));
+            if parent_is_backup_root {
+                return Some(parent);
+            }
+        }
+    }
+    Some(backup_dir)
+}
+
+fn collect_source_folders(
+    builtin: &[BackupItem],
+    appdata: &[AppDataChoice],
+    custom: &[CustomChoice],
+) -> Vec<PathBuf> {
+    let mut sources = Vec::new();
+    for item in builtin {
+        match &item.strategy {
+            ItemStrategy::FolderPairs { pairs, .. } => {
+                for (_, p) in pairs {
+                    sources.push(p.clone());
+                }
+            }
+            ItemStrategy::ChromiumBrowser { user_data_dir, .. } => {
+                sources.push(user_data_dir.clone());
+            }
+            ItemStrategy::GeckoBrowser { root_dir, .. } => {
+                sources.push(root_dir.clone());
+            }
+            ItemStrategy::SteamConfig => {
+                if let Some(steam) = find_steam_dir() {
+                    sources.push(steam.join("config"));
+                    sources.push(steam.join("userdata"));
+                }
+            }
+            ItemStrategy::CodeEditor { user_dir, .. } => {
+                sources.push(user_dir.clone());
+            }
+            ItemStrategy::UserFonts => {
+                sources.push(
+                    appdata_local()
+                        .join("Microsoft")
+                        .join("Windows")
+                        .join("Fonts"),
+                );
+            }
+            _ => {}
+        }
+    }
+    for ap in appdata {
+        let base = if ap.scope_roaming {
+            appdata_roaming()
+        } else {
+            appdata_local()
+        };
+        sources.push(base.join(&ap.folder));
+    }
+    for cu in custom {
+        sources.push(cu.path.clone());
+    }
+    sources
+}
+
+fn check_self_backup_guard(
+    backup_dir: &Path,
+    builtin: &[BackupItem],
+    appdata: &[AppDataChoice],
+    custom: &[CustomChoice],
+    mut on_log: impl FnMut(&str),
+) -> Result<()> {
+    let mut warned = HashSet::new();
+    for src in collect_source_folders(builtin, appdata, custom) {
+        if is_same_or_inside(&src, backup_dir) {
+            bail!(
+                "Backup folder '{}' overlaps selected source folder '{}'. Choose a backup destination outside your source folders.",
+                backup_dir.display(),
+                src.display()
+            );
+        }
+        if let Some(excl) = self_exclude_for_source(&src, backup_dir) {
+            let key = (normalize_abs_key(&src), normalize_abs_key(excl));
+            if warned.insert(key) {
+                on_log(&format!(
+                    "[WARN] Backup folder '{}' is inside selected source '{}'; excluding '{}' to prevent recursive self-backup.",
+                    backup_dir.display(),
+                    src.display(),
+                    excl.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn builtin_subkeys_with_self_excludes(
+    item: &BackupItem,
+    base_sub: Option<&HashSet<String>>,
+    backup_dir: &Path,
+) -> Option<HashSet<String>> {
+    let ItemStrategy::FolderPairs { pairs, .. } = &item.strategy else {
+        return None;
+    };
+    let mut extras = Vec::new();
+    for (sub, src) in pairs {
+        if let Some(rel) =
+            self_exclude_for_source(src, backup_dir).and_then(|ex| relative_exclude_key(src, ex))
+        {
+            if sub.is_empty() {
+                extras.push(format!("exclude::{rel}"));
+            } else {
+                extras.push(format!("exclude::{sub}/{rel}"));
+            }
+        }
+    }
+    if extras.is_empty() {
+        return None;
+    }
+    let mut merged = base_sub.cloned().unwrap_or_default();
+    let is_single_root = pairs.len() == 1 && pairs[0].0.is_empty();
+    if base_sub.is_none() && !is_single_root {
+        // Multi-pair FolderPairs checks `subkey_allowed("pair::<sub>")`; preserve all pairs when
+        // transitioning from `None` (all allowed) to `Some(set)` solely to carry `exclude::` keys.
+        for (sub, _) in pairs {
+            merged.insert(format!("pair::{sub}"));
+        }
+    }
+    for ex in extras {
+        merged.insert(ex);
+    }
+    Some(merged)
+}
+
 /// Core synchronous backup execution shared by GUI worker and headless `--auto-backup`.
 pub fn run_backup_sync(
     backup_dir: &Path,
@@ -391,15 +671,70 @@ pub fn run_backup_sync(
         appdata: picked_appdata,
         custom: picked_custom,
     } = selection;
-    fs::create_dir_all(backup_dir)?;
 
+    check_self_backup_guard(
+        backup_dir,
+        &picked_builtin,
+        &picked_appdata,
+        &picked_custom,
+        &mut on_log,
+    )?;
+
+    fs::create_dir_all(backup_dir)?;
+    let _backup_lock = BackupLockGuard::acquire(backup_dir)?;
+
+    let is_enc = opts.password.is_some();
+    if is_same_drive_as_os(backup_dir) {
+        on_log(&format!(
+            "[WARN] Backup destination '{}' is on the Windows OS drive. Formatting or reinstalling Windows on this drive will erase your backups — prefer a separate drive (e.g. D:\\).",
+            backup_dir.display()
+        ));
+    }
+    if is_cloud_synced_path(backup_dir) {
+        if is_enc {
+            on_log(&format!(
+                "[WARN] Backup destination '{}' is inside a cloud-synced folder. Cloud placeholders may be skipped and large archives can exhaust cloud quota.",
+                backup_dir.display()
+            ));
+        } else {
+            on_log(&format!(
+                "[WARN] Backup destination '{}' is inside a cloud-synced folder with encryption OFF! Unencrypted secrets (SSH keys, configs, WiFi keys) may sync to the cloud.",
+                backup_dir.display()
+            ));
+        }
+    }
+
+    let estimated_bytes = estimate_selection_bytes(
+        &picked_builtin,
+        &picked_appdata,
+        &picked_custom,
+        backup_dir,
+        cancel,
+    );
+    let required_free = required_backup_free_bytes(estimated_bytes, is_enc);
     if let Some(free) = disk_free_bytes(backup_dir) {
-        if free < 16 * 1024 * 1024 {
-            bail!(
-                "{} ({} < 16 MB)",
+        if free < required_free {
+            let msg = format!(
+                "{} ({} free < {} required for ~{} estimated{})",
                 tr(lang, K::TitleLowDiskSpace),
-                format_bytes(free)
+                format_bytes(free),
+                format_bytes(required_free),
+                format_bytes(estimated_bytes),
+                if is_enc {
+                    ", encrypted 2.0x"
+                } else {
+                    ", 1.05x"
+                }
             );
+            on_log(&format!("[ERR] {msg}"));
+            bail!("{msg}");
+        } else if free < required_free.saturating_add(required_free / 10) {
+            on_log(&format!(
+                "[WARN] Tight disk space on '{}': {} free (estimated need {}).",
+                backup_dir.display(),
+                format_bytes(free),
+                format_bytes(required_free)
+            ));
         }
     }
 
@@ -435,7 +770,7 @@ pub fn run_backup_sync(
                 .context("Failed to verify existing incremental archive before updating")?;
             let sz = fs::metadata(&rrbak).map(|m| m.len()).unwrap_or(0);
             on_progress(total.max(1), total.max(1), tr(lang, K::ProgDone));
-            on_log("[OK] Source fingerprint unchanged — existing encrypted snapshot kept intact.");
+            on_log("[OK] Source fingerprint unchanged (encrypted snapshot kept).");
             let msg = fmt_backup_finished_msg(
                 lang,
                 &backup_dir.display().to_string(),
@@ -511,7 +846,9 @@ pub fn run_backup_sync(
 
         let item_dest = work_dir.join(&item.subdir);
         let _ = fs::create_dir_all(&item_dest);
-        let sub = opts.builtin_subkeys.get(&item.id);
+        let base_sub = opts.builtin_subkeys.get(&item.id);
+        let merged_sub = builtin_subkeys_with_self_excludes(&item, base_sub, backup_dir);
+        let sub = merged_sub.as_ref().or(base_sub);
         let ctx = BackupExecCtx {
             mode: copy_mode,
             mirror: mirror_active,
@@ -622,10 +959,14 @@ pub fn run_backup_sync(
                 );
             }
         };
+        let excl_root = self_exclude_for_source(&src, backup_dir);
         let stats = match opts.appdata_subkeys.get(&app_key) {
             Some(set) => {
                 let names = sub_entry_names(set);
-                let excl_rels = exclude_rel_set(Some(set));
+                let mut excl_rels = exclude_rel_set(Some(set));
+                if let Some(rel) = excl_root.and_then(|ex| relative_exclude_key(&src, ex)) {
+                    excl_rels.insert(rel);
+                }
                 let copy_opts = CopyOptions {
                     exclude_dirs: CACHE_DIR_EXCLUDES,
                     exclude_exts: &["log", "tmp"],
@@ -636,23 +977,28 @@ pub fn run_backup_sync(
                     cancel,
                 };
                 if names.is_empty() {
-                    copy_path_with_options(&src, &dst, &copy_opts, &mut on_cb)
+                    copy_path_with_options_excluding_root(
+                        &src, &dst, excl_root, &copy_opts, &mut on_cb,
+                    )
                 } else {
                     copy_selected_entries_with_options(&src, &dst, &names, &copy_opts, &mut on_cb)
                 }
             }
             None => {
-                let empty = HashSet::new();
+                let mut excl_rels = HashSet::new();
+                if let Some(rel) = excl_root.and_then(|ex| relative_exclude_key(&src, ex)) {
+                    excl_rels.insert(rel);
+                }
                 let copy_opts = CopyOptions {
                     exclude_dirs: CACHE_DIR_EXCLUDES,
                     exclude_exts: &["log", "tmp"],
-                    exclude_rel_paths: &empty,
+                    exclude_rel_paths: &excl_rels,
                     rel_prefix: "",
                     mode: copy_mode,
                     mirror: mirror_active,
                     cancel,
                 };
-                copy_path_with_options(&src, &dst, &copy_opts, &mut on_cb)
+                copy_path_with_options_excluding_root(&src, &dst, excl_root, &copy_opts, &mut on_cb)
             }
         };
         if stats.cancelled {
@@ -731,10 +1077,14 @@ pub fn run_backup_sync(
                 );
             }
         };
+        let excl_root = self_exclude_for_source(&custom.path, backup_dir);
         let stats = match opts.custom_subkeys.get(&custom.path) {
             Some(set) if custom.path.is_dir() => {
                 let names = sub_entry_names(set);
-                let excl_rels = exclude_rel_set(Some(set));
+                let mut excl_rels = exclude_rel_set(Some(set));
+                if let Some(rel) = excl_root.and_then(|ex| relative_exclude_key(&custom.path, ex)) {
+                    excl_rels.insert(rel);
+                }
                 let copy_opts = CopyOptions {
                     exclude_dirs: &[],
                     exclude_exts: &[],
@@ -745,7 +1095,13 @@ pub fn run_backup_sync(
                     cancel,
                 };
                 if names.is_empty() {
-                    copy_path_with_options(&custom.path, &dst, &copy_opts, &mut on_cb)
+                    copy_path_with_options_excluding_root(
+                        &custom.path,
+                        &dst,
+                        excl_root,
+                        &copy_opts,
+                        &mut on_cb,
+                    )
                 } else {
                     copy_selected_entries_with_options(
                         &custom.path,
@@ -757,17 +1113,26 @@ pub fn run_backup_sync(
                 }
             }
             _ => {
-                let empty = HashSet::new();
+                let mut excl_rels = HashSet::new();
+                if let Some(rel) = excl_root.and_then(|ex| relative_exclude_key(&custom.path, ex)) {
+                    excl_rels.insert(rel);
+                }
                 let copy_opts = CopyOptions {
                     exclude_dirs: &[],
                     exclude_exts: &[],
-                    exclude_rel_paths: &empty,
+                    exclude_rel_paths: &excl_rels,
                     rel_prefix: "",
                     mode: copy_mode,
                     mirror: mirror_active,
                     cancel,
                 };
-                copy_path_with_options(&custom.path, &dst, &copy_opts, &mut on_cb)
+                copy_path_with_options_excluding_root(
+                    &custom.path,
+                    &dst,
+                    excl_root,
+                    &copy_opts,
+                    &mut on_cb,
+                )
             }
         };
         if stats.cancelled {
@@ -1001,6 +1366,24 @@ pub fn spawn_restore_worker(
         let post = || post_worker_wakeup(hwnd_raw);
         let builtins = build_builtin_items();
         let mut pw_opt = opts.password.take();
+        let _backup_lock = match BackupLockGuard::acquire_if_exists(&backup_dir) {
+            Ok(guard) => guard,
+            Err(e) => {
+                if let Some(ref mut pw) = pw_opt {
+                    zeroize_string(pw);
+                }
+                let err_str = format!("{e:#}");
+                let _ = tx.send(WorkerEvent::Log(format!("[ERR] {err_str}")));
+                let _ = tx.send(WorkerEvent::Finished {
+                    was_backup: false,
+                    outcome: WorkerOutcome::Error,
+                    title: tr(lang, K::TitleSnapOpFailed).into(),
+                    message: err_str,
+                });
+                post();
+                return;
+            }
+        };
         let selected_subdirs: Vec<String> = entries
             .iter()
             .filter_map(|e| validate_manifest_subdir(&e.subdir).ok())
@@ -1251,6 +1634,7 @@ pub fn spawn_snapshot_crypto_worker(
         post();
 
         let res: Result<String> = (|| {
+            let _lock = BackupLockGuard::acquire_if_exists(&snapshot_dir)?;
             let mpath = snapshot_dir.join(MANIFEST_FILE);
             let content = read_text_no_bom(&mpath)?;
             let mut manifest: Manifest = serde_json::from_str(&content)?;
@@ -1486,9 +1870,12 @@ pub fn spawn_delete_snapshot_worker(
     lang: Lang,
 ) {
     thread::spawn(move || {
-        let res = crate::discovery::delete_snapshot_dir_lang(&dir, lang)
-            .map(|()| dir)
-            .map_err(|e| format!("{e:#}"));
+        let res = (|| {
+            let _lock = BackupLockGuard::acquire_if_exists(&dir)?;
+            crate::discovery::delete_snapshot_dir_lang(&dir, lang)?;
+            Ok::<PathBuf, anyhow::Error>(dir)
+        })()
+        .map_err(|e| format!("{e:#}"));
         let _ = tx.send(WorkerEvent::SnapshotDeleteFinished(res));
         post_worker_wakeup(hwnd_raw);
     });
@@ -1500,6 +1887,149 @@ pub fn spawn_tools_status_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>) {
         let _ = tx.send(WorkerEvent::ToolsStatusReady(wg, sc, ch));
         post_worker_wakeup(hwnd_raw);
     });
+}
+
+fn probe_builtin_item(item: &BackupItem, probe_cap: usize, exclude_dest: &Path) -> (usize, u64) {
+    let mut item_files = 0usize;
+    let mut item_bytes = 0u64;
+    let excl = if matches!(
+        item.strategy,
+        ItemStrategy::FolderPairs {
+            exclude_caches: true,
+            ..
+        } | ItemStrategy::ChromiumBrowser { .. }
+            | ItemStrategy::GeckoBrowser { .. }
+            | ItemStrategy::SteamConfig
+            | ItemStrategy::CodeEditor { .. }
+    ) {
+        CACHE_DIR_EXCLUDES
+    } else {
+        &[]
+    };
+    match &item.strategy {
+        ItemStrategy::FolderPairs { pairs, .. } => {
+            for (_, p) in pairs {
+                if p.exists() {
+                    let excl_root = self_exclude_for_source(p, exclude_dest);
+                    let pr = probe_path_excluding_root(p, excl, probe_cap, excl_root);
+                    item_files += pr.files;
+                    item_bytes += pr.bytes;
+                }
+            }
+        }
+        ItemStrategy::ChromiumBrowser { user_data_dir, .. } => {
+            if user_data_dir.exists() {
+                let excl_root = self_exclude_for_source(user_data_dir, exclude_dest);
+                let pr = probe_path_excluding_root(user_data_dir, excl, probe_cap, excl_root);
+                item_files += pr.files;
+                item_bytes += pr.bytes;
+            }
+        }
+        ItemStrategy::GeckoBrowser { root_dir, .. } => {
+            if root_dir.exists() {
+                let excl_root = self_exclude_for_source(root_dir, exclude_dest);
+                let pr = probe_path_excluding_root(root_dir, excl, probe_cap, excl_root);
+                item_files += pr.files;
+                item_bytes += pr.bytes;
+            }
+        }
+        ItemStrategy::SteamConfig => {
+            if let Some(p) = find_steam_dir() {
+                for sub in ["config", "userdata"] {
+                    let sd = p.join(sub);
+                    if sd.exists() {
+                        let excl_root = self_exclude_for_source(&sd, exclude_dest);
+                        let pr = probe_path_excluding_root(&sd, excl, probe_cap, excl_root);
+                        item_files += pr.files;
+                        item_bytes += pr.bytes;
+                    }
+                }
+            }
+        }
+        ItemStrategy::CodeEditor { user_dir, .. } => {
+            for sub in ["settings.json", "keybindings.json", "snippets", "profiles"] {
+                let sp = user_dir.join(sub);
+                if sp.exists() {
+                    let excl_root = self_exclude_for_source(&sp, exclude_dest);
+                    let pr = probe_path_excluding_root(&sp, &[], probe_cap, excl_root);
+                    item_files += pr.files;
+                    item_bytes += pr.bytes;
+                }
+            }
+        }
+        ItemStrategy::UserFonts => {
+            let p = appdata_local()
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts");
+            if p.exists() {
+                let excl_root = self_exclude_for_source(&p, exclude_dest);
+                let pr = probe_path_excluding_root(&p, excl, probe_cap, excl_root);
+                item_files += pr.files;
+                item_bytes += pr.bytes;
+            }
+        }
+        ItemStrategy::HostsFile => {
+            let p = hosts_file_path();
+            if let Ok(m) = fs::metadata(&p) {
+                item_files += 1;
+                item_bytes += m.len();
+            }
+        }
+        _ => {
+            item_files += 1;
+        }
+    }
+    (item_files, item_bytes)
+}
+
+fn estimate_selection_bytes(
+    builtin: &[BackupItem],
+    appdata: &[AppDataChoice],
+    custom: &[CustomChoice],
+    exclude_dest: &Path,
+    cancel: Option<&CancelToken>,
+) -> u64 {
+    const EST_PROBE_CAP: usize = 5_000;
+    let mut total = 0u64;
+    for item in builtin {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            break;
+        }
+        let (_, b) = probe_builtin_item(item, EST_PROBE_CAP, exclude_dest);
+        total = total.saturating_add(b);
+    }
+    for ap in appdata {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            break;
+        }
+        if ap.bytes > 0 {
+            total = total.saturating_add(ap.bytes);
+        } else {
+            let base = if ap.scope_roaming {
+                appdata_roaming()
+            } else {
+                appdata_local()
+            };
+            let src = base.join(&ap.folder);
+            let excl_root = self_exclude_for_source(&src, exclude_dest);
+            let pr = probe_path_excluding_root(&src, CACHE_DIR_EXCLUDES, EST_PROBE_CAP, excl_root);
+            total = total.saturating_add(pr.bytes);
+        }
+    }
+    for cu in custom {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            break;
+        }
+        if cu.bytes > 0 {
+            total = total.saturating_add(cu.bytes);
+        } else {
+            let excl_root = self_exclude_for_source(&cu.path, exclude_dest);
+            let pr = probe_path_excluding_root(&cu.path, &[], EST_PROBE_CAP, excl_root);
+            total = total.saturating_add(pr.bytes);
+        }
+    }
+    total
 }
 
 /// Non-mutating backup size/file estimate and drive-space report for Dry Run / Preview.
@@ -1516,94 +2046,20 @@ pub fn estimate_backup_dry_run(
     let mut breakdown = Vec::new();
     const PROBE_CAP: usize = 25_000;
 
+    let mut warnings = Vec::new();
+    check_self_backup_guard(
+        dest_dir,
+        &selection.builtin,
+        &selection.appdata,
+        &selection.custom,
+        |w| warnings.push(w.to_string()),
+    )?;
+
     for item in &selection.builtin {
         if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             bail!("{}", tr(lang, K::MsgOperationCancelled));
         }
-        let mut item_files = 0usize;
-        let mut item_bytes = 0u64;
-        let excl = if matches!(
-            item.strategy,
-            ItemStrategy::FolderPairs {
-                exclude_caches: true,
-                ..
-            } | ItemStrategy::ChromiumBrowser { .. }
-                | ItemStrategy::GeckoBrowser { .. }
-                | ItemStrategy::SteamConfig
-                | ItemStrategy::CodeEditor { .. }
-        ) {
-            CACHE_DIR_EXCLUDES
-        } else {
-            &[]
-        };
-        match &item.strategy {
-            ItemStrategy::FolderPairs { pairs, .. } => {
-                for (_, p) in pairs {
-                    if p.exists() {
-                        let pr = probe_path(p, excl, PROBE_CAP);
-                        item_files += pr.files;
-                        item_bytes += pr.bytes;
-                    }
-                }
-            }
-            ItemStrategy::ChromiumBrowser { user_data_dir, .. } => {
-                if user_data_dir.exists() {
-                    let pr = probe_path(user_data_dir, excl, PROBE_CAP);
-                    item_files += pr.files;
-                    item_bytes += pr.bytes;
-                }
-            }
-            ItemStrategy::GeckoBrowser { root_dir, .. } => {
-                if root_dir.exists() {
-                    let pr = probe_path(root_dir, excl, PROBE_CAP);
-                    item_files += pr.files;
-                    item_bytes += pr.bytes;
-                }
-            }
-            ItemStrategy::SteamConfig => {
-                if let Some(p) = find_steam_dir() {
-                    for sub in ["config", "userdata"] {
-                        let sd = p.join(sub);
-                        if sd.exists() {
-                            let pr = probe_path(&sd, excl, PROBE_CAP);
-                            item_files += pr.files;
-                            item_bytes += pr.bytes;
-                        }
-                    }
-                }
-            }
-            ItemStrategy::CodeEditor { user_dir, .. } => {
-                for sub in ["settings.json", "keybindings.json", "snippets", "profiles"] {
-                    let sp = user_dir.join(sub);
-                    if sp.exists() {
-                        let pr = probe_path(&sp, &[], PROBE_CAP);
-                        item_files += pr.files;
-                        item_bytes += pr.bytes;
-                    }
-                }
-            }
-            ItemStrategy::UserFonts => {
-                let p = appdata_local()
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Fonts");
-                if p.exists() {
-                    let pr = probe_path(&p, excl, PROBE_CAP);
-                    item_files += pr.files;
-                    item_bytes += pr.bytes;
-                }
-            }
-            ItemStrategy::HostsFile => {
-                let p = hosts_file_path();
-                if let Ok(m) = fs::metadata(&p) {
-                    item_files += 1;
-                    item_bytes += m.len();
-                }
-            }
-            _ => {
-                item_files += 1;
-            }
-        }
+        let (item_files, item_bytes) = probe_builtin_item(item, PROBE_CAP, dest_dir);
         est_files += item_files;
         est_bytes += item_bytes;
         let name = builtin_item_texts(lang, &item.id)
@@ -1625,7 +2081,8 @@ pub fn estimate_backup_dry_run(
             appdata_local()
         };
         let p = base.join(&ap.folder);
-        let pr = probe_path(&p, CACHE_DIR_EXCLUDES, PROBE_CAP);
+        let excl_root = self_exclude_for_source(&p, dest_dir);
+        let pr = probe_path_excluding_root(&p, CACHE_DIR_EXCLUDES, PROBE_CAP, excl_root);
         est_files += pr.files;
         est_bytes += pr.bytes;
         breakdown.push(format!(
@@ -1640,7 +2097,8 @@ pub fn estimate_backup_dry_run(
         if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
             bail!("{}", tr(lang, K::MsgOperationCancelled));
         }
-        let pr = probe_path(&cu.path, &[], PROBE_CAP);
+        let excl_root = self_exclude_for_source(&cu.path, dest_dir);
+        let pr = probe_path_excluding_root(&cu.path, &[], PROBE_CAP, excl_root);
         est_files += pr.files;
         est_bytes += pr.bytes;
         breakdown.push(format!(
@@ -1649,6 +2107,10 @@ pub fn estimate_backup_dry_run(
             pr.files,
             format_bytes(pr.bytes)
         ));
+    }
+    if !warnings.is_empty() {
+        breakdown.push(String::new());
+        breakdown.extend(warnings);
     }
 
     let free_str = disk_free_bytes(dest_dir)
@@ -2666,5 +3128,165 @@ mod tests {
             required_restore_temp_bytes(500),
             500 + ENCRYPTED_RESTORE_TEMP_MARGIN_BYTES
         );
+    }
+
+    #[test]
+    fn required_backup_free_bytes_applies_floor_and_mode_margins() {
+        assert_eq!(required_backup_free_bytes(0, false), MIN_BACKUP_FREE_BYTES);
+        assert_eq!(required_backup_free_bytes(0, true), MIN_BACKUP_FREE_BYTES);
+        assert_eq!(
+            required_backup_free_bytes(1024, false),
+            MIN_BACKUP_FREE_BYTES
+        );
+        assert_eq!(
+            required_backup_free_bytes(1024, true),
+            MIN_BACKUP_FREE_BYTES
+        );
+
+        let one_gib = 1024 * 1024 * 1024u64;
+        assert_eq!(
+            required_backup_free_bytes(one_gib, false),
+            one_gib + one_gib / 20
+        );
+        assert_eq!(required_backup_free_bytes(one_gib, true), one_gib * 2);
+        assert_eq!(required_backup_free_bytes(u64::MAX, false), u64::MAX);
+        assert_eq!(required_backup_free_bytes(u64::MAX, true), u64::MAX);
+    }
+
+    #[test]
+    fn backup_lock_guard_blocks_concurrent_and_cleans_up_on_drop() {
+        let base = std::env::temp_dir().join(format!("rr_lock_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let lock_file = base.join(BACKUP_LOCK_FILE);
+
+        assert!(BackupLockGuard::acquire_if_exists(&base).unwrap().is_none());
+        assert!(!base.exists());
+
+        {
+            let _guard = BackupLockGuard::acquire(&base).unwrap();
+            assert!(lock_file.is_file());
+            let content = fs::read_to_string(&lock_file).unwrap();
+            assert!(content.contains(&format!("pid={}", std::process::id())));
+            assert!(content.contains("ts="));
+
+            let err = BackupLockGuard::acquire(&base)
+                .err()
+                .expect("second lock must fail");
+            assert!(err.to_string().contains("locked"), "{err}");
+        }
+
+        assert!(!lock_file.exists());
+        let _guard2 = BackupLockGuard::acquire(&base).unwrap();
+        drop(_guard2);
+        assert!(!lock_file.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backup_lock_guard_reclaims_stale_lock_file() {
+        let base = std::env::temp_dir().join(format!("rr_lock_stale_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let lock_file = base.join(BACKUP_LOCK_FILE);
+
+        let old_ts = current_epoch_secs().saturating_sub(STALE_LOCK_AGE_SECS + 60);
+        fs::write(&lock_file, format!("pid=999999\nts={old_ts}\n")).unwrap();
+
+        {
+            let _guard = BackupLockGuard::acquire(&base).unwrap();
+            let content = fs::read_to_string(&lock_file).unwrap();
+            assert!(content.contains(&format!("pid={}", std::process::id())));
+        }
+
+        assert!(!lock_file.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn self_backup_guard_rejects_overlap_and_excludes_nested_backup_root() {
+        let base = std::env::temp_dir().join(format!("rr_self_guard_{}", std::process::id()));
+        let docs = base.join("Documents");
+        let backup_root = docs.join("RustRestore Backups");
+        let nested_snap = backup_root.join("Backup_Latest");
+        let unrelated = base.join("ExternalBackups").join("Backup_Latest");
+        let mk_custom = |p: &Path| {
+            vec![CustomChoice {
+                path: p.to_path_buf(),
+                badge: String::new(),
+                checked: true,
+                bytes: 0,
+            }]
+        };
+
+        // Identical source and backup dir must fail fast.
+        assert!(check_self_backup_guard(&docs, &[], &[], &mk_custom(&docs), |_| {}).is_err());
+
+        // Source inside backup dir must fail fast.
+        assert!(
+            check_self_backup_guard(&docs, &[], &[], &mk_custom(&nested_snap), |_| {}).is_err()
+        );
+
+        // Nested backup dir inside source warns and excludes the backup container root.
+        let mut logs = Vec::new();
+        check_self_backup_guard(&nested_snap, &[], &[], &mk_custom(&docs), |l| {
+            logs.push(l.to_string());
+        })
+        .unwrap();
+        assert!(logs.iter().any(|l| l.contains("[WARN]")), "{logs:?}");
+        assert_eq!(
+            self_exclude_for_source(&docs, &nested_snap),
+            Some(backup_root.as_path())
+        );
+        assert_eq!(
+            relative_exclude_key(&docs, &backup_root),
+            Some("rustrestore backups".to_string())
+        );
+
+        // Unrelated backup dir passes with no warnings.
+        let mut clean_logs = Vec::new();
+        check_self_backup_guard(&unrelated, &[], &[], &mk_custom(&docs), |l| {
+            clean_logs.push(l.to_string());
+        })
+        .unwrap();
+        assert!(clean_logs.is_empty(), "{clean_logs:?}");
+        assert_eq!(self_exclude_for_source(&docs, &unrelated), None);
+    }
+
+    #[test]
+    fn builtin_subkeys_with_self_excludes_preserves_multi_pair_keys() {
+        let base = std::env::temp_dir().join(format!("rr_builtin_excl_{}", std::process::id()));
+        let docs = base.join("Documents");
+        let other = base.join("Pictures");
+        let backup_root = docs.join("RustRestore Backups");
+        let snap = backup_root.join("Backup_2026-12-28");
+        let mk_item = |pairs: Vec<(String, PathBuf)>| BackupItem {
+            id: "docs".into(),
+            display: "Documents".into(),
+            category: "User".into(),
+            subdir: "UserFolders\\Documents".into(),
+            default_on: true,
+            restorable: true,
+            restore_note: String::new(),
+            needs_admin_restore: false,
+            strategy: ItemStrategy::FolderPairs {
+                pairs,
+                exclude_caches: false,
+            },
+        };
+
+        let single = mk_item(vec![(String::new(), docs.clone())]);
+        let single_out = builtin_subkeys_with_self_excludes(&single, None, &snap).unwrap();
+        assert!(single_out.contains("exclude::rustrestore backups"));
+        assert!(!single_out.iter().any(|k| k.starts_with("pair::")));
+
+        let multi = mk_item(vec![("Docs".into(), docs), ("Pics".into(), other)]);
+        let multi_out = builtin_subkeys_with_self_excludes(&multi, None, &snap).unwrap();
+        assert!(multi_out.contains("exclude::Docs/rustrestore backups"));
+        assert!(multi_out.contains("pair::Docs"));
+        assert!(multi_out.contains("pair::Pics"));
+
+        let external = base.join("External").join("Backup_Latest");
+        assert!(builtin_subkeys_with_self_excludes(&single, None, &external).is_none());
     }
 }

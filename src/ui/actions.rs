@@ -11,7 +11,7 @@ use crate::cng::dpapi_protect_str;
 use crate::crypto::ENCRYPTED_ARCHIVE_FILE;
 use crate::discovery::{
     clean_root_input, compare_snapshots_report, delete_entry_from_snapshot_lang,
-    update_custom_entry_target_lang,
+    is_cloud_synced_path, is_same_drive_as_os, update_custom_entry_target_lang,
 };
 use crate::fs_ops::{format_bytes, probe_path, CACHE_DIR_EXCLUDES};
 use crate::i18n::{
@@ -35,7 +35,8 @@ use crate::runner::{
 };
 use crate::schedule::{
     default_config_path, execute_auto_backup_with_callbacks, load_auto_config, save_auto_config,
-    validate_hhmm_lang, AutoBackupConfig, SavedAppData, ScheduleFrequency, AUTO_LOG_FILENAME,
+    validate_hhmm_lang, warn_if_volatile_portable_path, AutoBackupConfig, SavedAppData,
+    ScheduleFrequency, AUTO_LOG_FILENAME,
 };
 use crate::targets::{
     build_builtin_items, collect_tree_selection, find_steam_dir, EntryKind, ItemStrategy,
@@ -793,6 +794,25 @@ impl RustRestoreApp {
             } else {
                 fmt_confirm_backup(lang, total, &dir_disp, &mode_desc)
             };
+        let same_os_drive = is_same_drive_as_os(&backup_root);
+        let cloud_synced = is_cloud_synced_path(&backup_root);
+        let has_dest_warning = downgrade_encrypted || same_os_drive || cloud_synced;
+        if same_os_drive {
+            confirm_msg.push_str(
+                "\n\n[WARN] Destination is on the OS drive. Formatting or losing the OS drive will also lose this backup.",
+            );
+        }
+        if cloud_synced {
+            if password.is_some() {
+                confirm_msg.push_str(
+                    "\n\n[WARN] Destination appears to be inside a cloud-synced folder (OneDrive/Dropbox/Google Drive/iCloud).",
+                );
+            } else {
+                confirm_msg.push_str(
+                    "\n\n[WARN] Destination is inside a cloud-synced folder without encryption. Sensitive files may be uploaded in plaintext.",
+                );
+            }
+        }
         if downgrade_encrypted {
             confirm_msg.push_str(&format!(
                 "\n\nWARNING: '{}' currently contains an encrypted snapshot (snapshot.rrbak). Proceeding without encryption will replace and remove the encrypted archive.",
@@ -815,7 +835,7 @@ impl RustRestoreApp {
         open_confirm_dialog(
             tr(lang, K::TitleConfirmBackup),
             confirm_msg,
-            if downgrade_encrypted {
+            if has_dest_warning {
                 DialogTone::Warning
             } else {
                 DialogTone::Info
@@ -1667,7 +1687,7 @@ impl RustRestoreApp {
                     self.adv.encrypt_enabled = true;
                 }
                 self.adv.incremental = c.incremental;
-                self.adv.mirror = if c.incremental { c.mirror } else { false };
+                self.adv.mirror = c.incremental && c.mirror;
                 if !c.backup_root.as_os_str().is_empty()
                     && self.root_input_text(cx).trim().is_empty()
                 {
@@ -1678,11 +1698,22 @@ impl RustRestoreApp {
                 let dpapi = c.encrypt && c.encrypted_password_dpapi.is_some();
                 (fi, wd, am, ki, c.time_hhmm, dpapi)
             }
-            None => (0, 0, 0, 2, "22:00".to_string(), false),
+            None => (
+                0,
+                0,
+                if self.adv.incremental { 0 } else { 1 },
+                2,
+                "22:00".to_string(),
+                false,
+            ),
         };
         self.adv.freq_idx = freq_idx;
         self.adv.weekly_day = weekly_day;
         self.adv.amode_idx = amode_idx;
+        self.adv.incremental = amode_idx == 0;
+        if !self.adv.incremental {
+            self.adv.mirror = false;
+        }
         self.adv.keep_idx = keep_idx;
         self.adv.dpapi_saved = dpapi_saved;
         self.edit_adv_time
@@ -1786,10 +1817,11 @@ impl RustRestoreApp {
             None
         };
 
+        let incremental = amode_idx == 0;
         Ok(AutoBackupConfig {
             backup_root,
-            incremental: amode_idx == 0,
-            mirror: self.adv.mirror,
+            incremental,
+            mirror: incremental && self.adv.mirror,
             keep_last_n,
             frequency,
             weekly_day,
@@ -1884,6 +1916,21 @@ impl RustRestoreApp {
         let Ok(exe_path) = std::env::current_exe() else {
             return;
         };
+        if is_same_drive_as_os(&cfg.backup_root) {
+            self.append_log(
+                "[WARN] Scheduled backup destination is on the OS drive. Formatting or losing the OS drive will also lose these backups.",
+            );
+        }
+        if is_cloud_synced_path(&cfg.backup_root) {
+            self.append_log(if cfg.encrypt {
+                "[WARN] Scheduled backup destination appears to be inside a cloud-synced folder."
+            } else {
+                "[WARN] Scheduled backup destination is inside a cloud-synced folder without encryption."
+            });
+        }
+        if let Some(warn) = warn_if_volatile_portable_path(&exe_path) {
+            self.append_log(format!("[WARN] {warn}"));
+        }
         self.begin_worker(
             tr(lang, K::BtnSaveEnable),
             &format!(
@@ -2022,8 +2069,23 @@ impl RustRestoreApp {
         let cfg_path = default_config_path();
         match save_auto_config(&cfg_path, &cfg) {
             Ok(()) => {
+                self.adv.incremental = cfg.incremental;
+                self.adv.amode_idx = if cfg.incremental { 0 } else { 1 };
+                self.adv.mirror = cfg.incremental && cfg.mirror;
                 self.adv.dpapi_saved = cfg.encrypt && cfg.encrypted_password_dpapi.is_some();
                 self.refresh_backup_summary();
+                if is_same_drive_as_os(&cfg.backup_root) {
+                    self.append_log(
+                        "[WARN] Scheduled backup destination is on the OS drive. Formatting or losing the OS drive will also lose these backups.",
+                    );
+                }
+                if is_cloud_synced_path(&cfg.backup_root) {
+                    self.append_log(if cfg.encrypt {
+                        "[WARN] Scheduled backup destination appears to be inside a cloud-synced folder."
+                    } else {
+                        "[WARN] Scheduled backup destination is inside a cloud-synced folder without encryption."
+                    });
+                }
                 self.append_log(format!("[AutoBackup] Synced -> {}", cfg_path.display()));
                 self.push_toast_success(
                     tr(lang, K::BtnSyncFromBackup),

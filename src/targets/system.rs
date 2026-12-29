@@ -728,12 +728,18 @@ pub(super) fn backup_wifi_opts(
     let mut exported = 0usize;
     let mut pw_dump = String::new();
     let admin = is_admin();
+    const WIFI_PLAINTEXT_WARN: &str =
+        " (warning: plaintext WiFi keys written — enable backup encryption)";
 
     #[cfg(windows)]
     {
+        // NOTE: `wlanapi.dll` is queried with `WLAN_PROFILE_GET_PLAINTEXT_KEY`.
+        // When running elevated (or for unprotected profiles), both the XML files and
+        // `AllPasswords.txt` contain plaintext WiFi keys.
         let filter_set: HashSet<String> = ssids.iter().cloned().collect();
         if let Some(native_xmls) = wifi_native::export_profiles_xml(Some(&filter_set)) {
             let mut used_names = HashSet::<String>::new();
+            let mut has_plaintext_native = false;
             for (idx, (ssid, xml)) in native_xmls.into_iter().enumerate() {
                 if cancel.is_some_and(CancelToken::is_cancelled) {
                     return ItemOutcome::warn(tr(lang, K::TitleCancelled));
@@ -754,18 +760,30 @@ pub(super) fn backup_wifi_opts(
                             "Key Material (DPAPI encrypted — run as Admin to export plaintext): {key}\r\n\r\n"
                         ));
                     }
-                    Some(key) => pw_dump.push_str(&format!("Key Content: {key}\r\n\r\n")),
+                    Some(key) => {
+                        has_plaintext_native = true;
+                        pw_dump.push_str(&format!("Key Content: {key}\r\n\r\n"));
+                    }
                     None => pw_dump.push_str("Key Content: <open/enterprise>\r\n\r\n"),
                 }
             }
-            let _ = atomic_write(&dest.join("AllPasswords.txt"), pw_dump.as_bytes());
+            if !pw_dump.is_empty() {
+                let _ = atomic_write(&dest.join("AllPasswords.txt"), pw_dump.as_bytes());
+            }
             if exported == 0 {
                 return ItemOutcome::warn(tr(lang, K::OutWifiExportNone));
             }
-            return ItemOutcome::ok(fmt_wifi_exported(lang, exported));
+            let base = fmt_wifi_exported(lang, exported);
+            return if has_plaintext_native {
+                ItemOutcome::ok(format!("{base}{WIFI_PLAINTEXT_WARN}"))
+            } else {
+                ItemOutcome::ok(base)
+            };
         }
     }
 
+    // NOTE: `netsh wlan export/show profile ... key=clear` writes plaintext WiFi keys
+    // to the exported XML files and `AllPasswords.txt`. Skip creating an empty dump file.
     for ssid in &ssids {
         if cancel.is_some_and(CancelToken::is_cancelled) {
             return ItemOutcome::warn(tr(lang, K::TitleCancelled));
@@ -787,22 +805,29 @@ pub(super) fn backup_wifi_opts(
         {
             exported += 1;
         }
-        pw_dump.push_str(&format!("=== {ssid} ===\r\n"));
         let mut show_cmd = hidden_cmd("netsh");
         show_cmd.args(["wlan", "show", "profile", &name_arg, "key=clear"]);
         if let Ok((_, _, out, _)) =
             run_cmd_capture_timeout(show_cmd, Duration::from_secs(15), cancel)
         {
-            pw_dump.push_str(&out);
-            pw_dump.push_str("\r\n");
+            if !out.trim().is_empty() {
+                pw_dump.push_str(&format!("=== {ssid} ===\r\n"));
+                pw_dump.push_str(&out);
+                pw_dump.push_str("\r\n");
+            }
         }
     }
-    let _ = atomic_write(&dest.join("AllPasswords.txt"), pw_dump.as_bytes());
+    if !pw_dump.is_empty() {
+        let _ = atomic_write(&dest.join("AllPasswords.txt"), pw_dump.as_bytes());
+    }
 
     if exported == 0 {
         ItemOutcome::warn(tr(lang, K::OutWifiExportNone))
     } else {
-        ItemOutcome::ok(fmt_wifi_exported(lang, exported))
+        ItemOutcome::ok(format!(
+            "{}{WIFI_PLAINTEXT_WARN}",
+            fmt_wifi_exported(lang, exported)
+        ))
     }
 }
 
