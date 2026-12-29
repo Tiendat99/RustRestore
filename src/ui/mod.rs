@@ -1,4 +1,4 @@
-//! GPUI desktop application entrypoint, keyboard shortcuts, worker async relay, and lifecycle.
+//! GPUI desktop application entrypoint, keyboard shortcuts, worker event channel, and lifecycle.
 
 mod actions;
 mod modals;
@@ -7,7 +7,7 @@ mod state;
 mod tree;
 mod views;
 
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 
 use anyhow::Result;
 use gpui_kit::assets::AllAssets;
@@ -52,18 +52,7 @@ impl RustRestoreApp {
         let lang = Lang::from_code(&prefs.language).unwrap_or_else(detect_system_lang);
         let admin = is_admin();
 
-        let (sync_tx, sync_rx) = mpsc::channel::<WorkerEvent>();
         let (async_tx, async_rx) = async_channel::unbounded::<WorkerEvent>();
-        std::thread::Builder::new()
-            .name("worker-relay".to_string())
-            .spawn(move || {
-                while let Ok(ev) = sync_rx.recv() {
-                    if async_tx.send_blocking(ev).is_err() {
-                        break;
-                    }
-                }
-            })
-            .expect("spawn worker relay thread");
 
         let root_default = if prefs.last_root.trim().is_empty() {
             resolve_default_backup_root()
@@ -305,7 +294,7 @@ impl RustRestoreApp {
                 ..Default::default()
             },
             recent_roots: prefs.recent_roots,
-            tx: sync_tx.clone(),
+            tx: async_tx.clone(),
             log_lines: Vec::new(),
         };
 
@@ -313,7 +302,7 @@ impl RustRestoreApp {
         app.append_log(tr(lang, K::StartupLogTip));
         app.load_advanced_defaults(window, cx);
         app.trigger_backup_scan();
-        spawn_appdata_scan_worker(0, sync_tx, false, None);
+        spawn_appdata_scan_worker(async_tx, false, None);
         app.trigger_snapshots_refresh(cx);
         app.refresh_tools_status();
         app.focus_handle.focus(window, cx);

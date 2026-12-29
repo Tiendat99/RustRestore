@@ -191,7 +191,7 @@ impl RustRestoreApp {
         }
         if self.backup.appdata.is_empty() && !prof.appdata.is_empty() {
             self.backup.pending_appdata = prof.appdata.clone();
-            spawn_appdata_scan_worker(0, self.tx.clone(), false, None);
+            spawn_appdata_scan_worker(self.tx.clone(), false, None);
         } else {
             for ap in &mut self.backup.appdata {
                 let hit = prof.appdata.iter().any(|s| {

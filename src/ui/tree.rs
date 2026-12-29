@@ -271,7 +271,7 @@ impl RustRestoreApp {
         if !self.busy {
             self.status_text = tr(self.lang, K::StatusScanningTargets).to_string();
         }
-        spawn_backup_scan_worker(0, self.tx.clone(), self.lang);
+        spawn_backup_scan_worker(self.tx.clone(), self.lang);
     }
 
     pub fn apply_backup_scan_ready(
@@ -912,7 +912,7 @@ impl RustRestoreApp {
         if !self.busy {
             self.status_text = tr(self.lang, K::StatusLoadingSnapshots).to_string();
         }
-        spawn_snapshots_worker(0, self.tx.clone(), root);
+        spawn_snapshots_worker(self.tx.clone(), root);
     }
 
     pub fn apply_snapshots_ready(

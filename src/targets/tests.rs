@@ -844,3 +844,100 @@ fn dynamic_restore_rejects_unsafe_custom_paths() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn probe_all_lang_shows_counts_and_sizes_for_browsers() {
+    let base = crate::win::unique_temp_path("items_browser_probe");
+    let chrom_dir = base.join("ChromiumUserData");
+    let prof_dir = chrom_dir.join("Default");
+    let gecko_dir = base.join("ZenRoot");
+    let empty_chrom_dir = base.join("EmptyChrom");
+    let missing_dir = base.join("MissingChrom");
+    fs::create_dir_all(&prof_dir).unwrap();
+    fs::create_dir_all(gecko_dir.join("Profiles").join("abc.default")).unwrap();
+    fs::create_dir_all(empty_chrom_dir.join("Default")).unwrap();
+    fs::write(chrom_dir.join("Local State"), b"{}").unwrap();
+    fs::write(prof_dir.join("Bookmarks"), b"bookmarks-data").unwrap();
+    fs::write(
+        gecko_dir
+            .join("Profiles")
+            .join("abc.default")
+            .join("places.sqlite"),
+        b"sqlite-payload",
+    )
+    .unwrap();
+
+    let mk = |id: &str, strategy: ItemStrategy| BackupItem {
+        id: id.into(),
+        display: id.into(),
+        category: "Browsers".into(),
+        subdir: id.into(),
+        default_on: true,
+        restorable: true,
+        restore_note: "copy back (close browser first)".into(),
+        needs_admin_restore: false,
+        strategy,
+    };
+
+    let probed = probe_all_lang(
+        vec![
+            mk(
+                "chrom_ok",
+                ItemStrategy::ChromiumBrowser {
+                    user_data_dir: chrom_dir,
+                    process_exe: "brave.exe",
+                },
+            ),
+            mk(
+                "chrom_empty_prof",
+                ItemStrategy::ChromiumBrowser {
+                    user_data_dir: empty_chrom_dir,
+                    process_exe: "chrome.exe",
+                },
+            ),
+            mk(
+                "chrom_missing",
+                ItemStrategy::ChromiumBrowser {
+                    user_data_dir: missing_dir,
+                    process_exe: "msedge.exe",
+                },
+            ),
+            mk(
+                "gecko_ok",
+                ItemStrategy::GeckoBrowser {
+                    root_dir: gecko_dir,
+                    process_exe: "zen.exe",
+                },
+            ),
+        ],
+        Lang::En,
+    );
+
+    assert!(probed[0].found);
+    assert_eq!(probed[0].badge_tone, crate::theme::CellTone::Green);
+    assert_eq!(probed[0].est_bytes, 2 + 14);
+    assert!(
+        probed[0].status_badge.contains("2 files"),
+        "expected file count in badge, got: {}",
+        probed[0].status_badge
+    );
+
+    assert!(probed[1].found);
+    assert_eq!(probed[1].badge_tone, crate::theme::CellTone::Green);
+    assert_eq!(probed[1].status_badge, "found");
+
+    assert!(!probed[2].found);
+    assert_eq!(probed[2].badge_tone, crate::theme::CellTone::Muted);
+    assert_eq!(probed[2].status_badge, "not found");
+
+    assert!(probed[3].found);
+    assert_eq!(probed[3].badge_tone, crate::theme::CellTone::Green);
+    assert_eq!(probed[3].est_bytes, 14);
+    assert!(
+        probed[3].status_badge.contains("1 file"),
+        "expected file count in gecko badge, got: {}",
+        probed[3].status_badge
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

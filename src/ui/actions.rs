@@ -493,7 +493,7 @@ impl RustRestoreApp {
                 tr(self.lang, K::ScanningAppData),
                 cx,
             );
-            spawn_appdata_scan_worker(0, self.tx.clone(), true, Some(cancel));
+            spawn_appdata_scan_worker(self.tx.clone(), true, Some(cancel));
             return;
         }
         let lang = self.lang;
@@ -852,7 +852,6 @@ impl RustRestoreApp {
                     let hdr = fmt_log_starting_backup(lang, total, &mode_desc, &dir_disp);
                     this.begin_worker(tr(lang, K::BtnStartBackup), &hdr, cx);
                     spawn_backup_worker(
-                        0,
                         this.tx.clone(),
                         backup_dir.clone(),
                         created_iso.clone(),
@@ -931,7 +930,7 @@ impl RustRestoreApp {
         };
         let header = format!("[{}] {}", tr(lang, K::BtnDryRun), dest_dir.display());
         self.begin_worker(tr(lang, K::BtnDryRun), &header, cx);
-        spawn_dry_run_worker(0, self.tx.clone(), dest_dir, mode_desc, selection, opts);
+        spawn_dry_run_worker(self.tx.clone(), dest_dir, mode_desc, selection, opts);
     }
 
     pub fn verify_selected_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -990,7 +989,6 @@ impl RustRestoreApp {
             cx,
         );
         spawn_verify_snapshot_worker(
-            0,
             self.tx.clone(),
             VerifySnapshotRequest {
                 snap_dir,
@@ -1239,7 +1237,7 @@ impl RustRestoreApp {
         let dir_disp = snap_dir.display().to_string();
         let hdr = fmt_log_starting_restore(lang, entries.len(), &dir_disp);
         self.begin_worker(tr(lang, K::BtnRestoreSelected), &hdr, cx);
-        spawn_restore_worker(0, self.tx.clone(), snap_dir, old_username, entries, opts);
+        spawn_restore_worker(self.tx.clone(), snap_dir, old_username, entries, opts);
     }
 
     pub fn open_backup_item_source(
@@ -1604,7 +1602,6 @@ impl RustRestoreApp {
                     this.active_cancel = Some(cancel.clone());
                     this.begin_worker(title, "", cx);
                     spawn_snapshot_crypto_worker(
-                        0,
                         this.tx.clone(),
                         dir.clone(),
                         pw,
@@ -1647,7 +1644,7 @@ impl RustRestoreApp {
                         &format!("[Delete] {}", dir.display()),
                         cx,
                     );
-                    spawn_delete_snapshot_worker(0, this.tx.clone(), dir.clone(), lang);
+                    spawn_delete_snapshot_worker(this.tx.clone(), dir.clone(), lang);
                 });
             },
             window,
@@ -1656,13 +1653,13 @@ impl RustRestoreApp {
     }
 
     pub fn refresh_schedule_status(&self) {
-        spawn_schedule_status_worker(0, self.tx.clone(), self.lang);
+        spawn_schedule_status_worker(self.tx.clone(), self.lang);
     }
 
     pub fn refresh_tools_status(&mut self) {
         if !self.adv.tools_checked {
             self.adv.tools_checked = true;
-            spawn_tools_status_worker(0, self.tx.clone());
+            spawn_tools_status_worker(self.tx.clone());
         }
     }
 
@@ -1939,7 +1936,7 @@ impl RustRestoreApp {
             ),
             cx,
         );
-        spawn_schedule_save_worker(0, self.tx.clone(), exe_path, cfg_path, cfg, lang);
+        spawn_schedule_save_worker(self.tx.clone(), exe_path, cfg_path, cfg, lang);
         cx.notify();
     }
 
@@ -1993,16 +1990,17 @@ impl RustRestoreApp {
                 lang,
                 Some(cancel.clone()),
                 |step, total, status| {
-                    let _ = tx.send(WorkerEvent::Progress(step, total, status.to_string()));
+                    let _ =
+                        tx.send_blocking(WorkerEvent::Progress(step, total, status.to_string()));
                 },
                 |line| {
-                    let _ = tx.send(WorkerEvent::Log(line.to_string()));
+                    let _ = tx.send_blocking(WorkerEvent::Log(line.to_string()));
                 },
             );
             match res {
                 Ok(msg) => {
-                    let _ = tx.send(WorkerEvent::Log(format!("[AutoBackup OK] {msg}")));
-                    let _ = tx.send(WorkerEvent::Finished {
+                    let _ = tx.send_blocking(WorkerEvent::Log(format!("[AutoBackup OK] {msg}")));
+                    let _ = tx.send_blocking(WorkerEvent::Finished {
                         was_backup: true,
                         outcome: WorkerOutcome::Success,
                         title: tr(lang, K::TitleAutoComplete).into(),
@@ -2010,7 +2008,7 @@ impl RustRestoreApp {
                     });
                 }
                 Err(_) if cancel.is_cancelled() => {
-                    let _ = tx.send(WorkerEvent::Finished {
+                    let _ = tx.send_blocking(WorkerEvent::Finished {
                         was_backup: true,
                         outcome: WorkerOutcome::Cancelled,
                         title: tr(lang, K::TitleCancelled).into(),
@@ -2019,8 +2017,8 @@ impl RustRestoreApp {
                 }
                 Err(e) => {
                     let msg = format!("{e:#}");
-                    let _ = tx.send(WorkerEvent::Log(format!("[AutoBackup ERROR] {msg}")));
-                    let _ = tx.send(WorkerEvent::Finished {
+                    let _ = tx.send_blocking(WorkerEvent::Log(format!("[AutoBackup ERROR] {msg}")));
+                    let _ = tx.send_blocking(WorkerEvent::Finished {
                         was_backup: true,
                         outcome: WorkerOutcome::Error,
                         title: tr(lang, K::TitleAutoFailed).into(),
@@ -2116,7 +2114,7 @@ impl RustRestoreApp {
             "[AutoBackup] Removing scheduled task...",
             cx,
         );
-        spawn_schedule_disable_worker(0, self.tx.clone());
+        spawn_schedule_disable_worker(self.tx.clone());
     }
 
     pub fn check_for_updates(&mut self, cx: &mut Context<Self>) {
@@ -2133,7 +2131,7 @@ impl RustRestoreApp {
         );
         self.progress_pct = 20.0;
         self.progress_indeterminate = false;
-        spawn_check_update_worker(0, self.tx.clone(), cancel);
+        spawn_check_update_worker(self.tx.clone(), cancel);
     }
 
     fn handle_update_check_result(
@@ -2232,13 +2230,7 @@ impl RustRestoreApp {
                                 &format!("[Update] v{cur} -> v{lat}"),
                                 cx,
                             );
-                            spawn_apply_update_worker(
-                                0,
-                                this.tx.clone(),
-                                rel.clone(),
-                                lang,
-                                cancel,
-                            );
+                            spawn_apply_update_worker(this.tx.clone(), rel.clone(), lang, cancel);
                         });
                     },
                     window,

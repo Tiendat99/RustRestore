@@ -1,6 +1,6 @@
 use std::fs;
 
-use crate::fs_ops::{probe_path, CACHE_DIR_EXCLUDES};
+use crate::fs_ops::{probe_path, QuickProbe, CACHE_DIR_EXCLUDES};
 use crate::i18n::{fmt_custom_entries, tr, Lang, K};
 use crate::theme::CellTone;
 use crate::win::{
@@ -668,7 +668,7 @@ fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTo
             } else if total_files == 0 && !trunc {
                 (tr(lang, K::BadgeEmpty).into(), false, CellTone::Muted, 0)
             } else {
-                let probe = crate::fs_ops::QuickProbe {
+                let probe = QuickProbe {
                     exists: true,
                     files: total_files,
                     bytes: total_bytes,
@@ -685,29 +685,59 @@ fn probe_item_lang(strategy: &ItemStrategy, lang: Lang) -> (String, bool, CellTo
         ItemStrategy::ChromiumBrowser { user_data_dir, .. } => {
             let profiles = detect_chromium_profiles(user_data_dir);
             if !profiles.is_empty() {
-                let mut bytes: u64 = profiles
-                    .iter()
-                    .take(4)
-                    .map(|prof| {
-                        let pdir = user_data_dir.join(prof);
-                        CHROMIUM_FILES
-                            .iter()
-                            .map(|f| probe_path(&pdir.join(f), CACHE_DIR_EXCLUDES, 80).bytes)
-                            .sum::<u64>()
-                    })
-                    .sum();
-                if let Ok(m) = fs::metadata(user_data_dir.join("Local State")) {
-                    bytes = bytes.saturating_add(m.len());
+                const MAX_CHROMIUM_PROBE_ENTRIES: usize = 256;
+                let mut total_files = 0usize;
+                let mut total_bytes = 0u64;
+                let mut trunc = profiles.len() > 4;
+                let ls = probe_path(&user_data_dir.join("Local State"), &[], 1);
+                if ls.exists {
+                    total_files = total_files.saturating_add(ls.files);
+                    total_bytes = total_bytes.saturating_add(ls.bytes);
                 }
-                (tr(lang, K::BadgeFound).into(), true, CellTone::Green, bytes)
+                for prof in profiles.iter().take(4) {
+                    let pdir = user_data_dir.join(prof);
+                    for f in CHROMIUM_FILES {
+                        if total_files >= MAX_CHROMIUM_PROBE_ENTRIES {
+                            trunc = true;
+                            break;
+                        }
+                        let rem = (MAX_CHROMIUM_PROBE_ENTRIES - total_files).min(80);
+                        let p = probe_path(&pdir.join(f), CACHE_DIR_EXCLUDES, rem);
+                        if p.exists {
+                            total_files = total_files.saturating_add(p.files);
+                            total_bytes = total_bytes.saturating_add(p.bytes);
+                            trunc |= p.truncated;
+                        }
+                    }
+                    if total_files >= MAX_CHROMIUM_PROBE_ENTRIES {
+                        break;
+                    }
+                }
+                let badge = if total_files > 0 {
+                    QuickProbe {
+                        exists: true,
+                        files: total_files,
+                        bytes: total_bytes,
+                        truncated: trunc,
+                    }
+                    .format_badge_lang(lang)
+                } else {
+                    tr(lang, K::BadgeFound).into()
+                };
+                (badge, true, CellTone::Green, total_bytes)
             } else {
                 (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)
             }
         }
         ItemStrategy::GeckoBrowser { root_dir, .. } => {
             if root_dir.exists() {
-                let bytes = probe_path(root_dir, CACHE_DIR_EXCLUDES, 250).bytes;
-                (tr(lang, K::BadgeFound).into(), true, CellTone::Green, bytes)
+                let p = probe_path(root_dir, CACHE_DIR_EXCLUDES, 250);
+                let badge = if p.files > 0 {
+                    p.format_badge_lang(lang)
+                } else {
+                    tr(lang, K::BadgeFound).into()
+                };
+                (badge, true, CellTone::Green, p.bytes)
             } else {
                 (tr(lang, K::BadgeNotFound).into(), false, CellTone::Muted, 0)
             }

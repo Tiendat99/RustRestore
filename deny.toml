@@ -16,6 +16,8 @@ yanked = "warn"
 unmaintained = "all"
 ignore = [
     # Add temporary upstream advisory exceptions here with a justification and expiry note.
+    { id = "RUSTSEC-2024-0436", reason = "Transitive via gpui-kit; no upstream fix yet" }, # paste 1.0.15 (unmaintained)
+    { id = "RUSTSEC-2026-0192", reason = "Transitive via gpui-kit; no upstream fix yet" }, # ttf-parser 0.25.1 (unmaintained)
 ]
 
 [licenses]
@@ -24,6 +26,7 @@ confidence-threshold = 0.8
 allow = [
     "MIT",
     "MIT-0",
+    "0BSD", # enum-iterator / enum-iterator-derive
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
@@ -36,7 +39,6 @@ allow = [
     "NCSA",
     "OpenSSL",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
     "Unlicense",
     "Zlib",
 ]

@@ -2,13 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use async_channel::Sender;
 
 use crate::cng::zeroize_string;
 use crate::crypto::{
@@ -44,8 +42,6 @@ use crate::win::{
     has_choco, has_scoop, has_winget, hosts_file_path, read_text_no_bom, safe_file_stem,
     unique_temp_path, validate_manifest_subdir, AppPackage, CancelToken, TempDirGuard,
 };
-
-pub const WM_APP_WORKER: u32 = WM_APP + 1;
 
 const LOCAL_APPDATA_SYSTEM_SKIP: &[&str] = &[
     "microsoft",
@@ -299,15 +295,6 @@ fn stable_path_hash(path: &Path) -> u64 {
         .to_ascii_lowercase();
     fnv1a_step(&mut h, norm.as_bytes());
     h
-}
-
-fn post_worker_wakeup(hwnd_raw: isize) {
-    if hwnd_raw == 0 {
-        return;
-    }
-    unsafe {
-        PostMessageW(hwnd_raw as HWND, WM_APP_WORKER, 0, 0);
-    }
 }
 
 pub fn scan_appdata_choices() -> Vec<AppDataChoice> {
@@ -1280,7 +1267,6 @@ pub fn run_backup_sync(
 }
 
 pub fn spawn_backup_worker(
-    hwnd_raw: isize,
     tx: Sender<WorkerEvent>,
     backup_dir: PathBuf,
     created_iso: String,
@@ -1289,19 +1275,16 @@ pub fn spawn_backup_worker(
 ) {
     thread::spawn(move || {
         let lang = opts.lang;
-        let post = || post_worker_wakeup(hwnd_raw);
         let res = run_backup_sync(
             &backup_dir,
             &created_iso,
             selection,
             &opts,
             |step, total, status| {
-                let _ = tx.send(WorkerEvent::Progress(step, total, status.to_string()));
-                post();
+                let _ = tx.send_blocking(WorkerEvent::Progress(step, total, status.to_string()));
             },
             |line| {
-                let _ = tx.send(WorkerEvent::Log(line.to_string()));
-                post();
+                let _ = tx.send_blocking(WorkerEvent::Log(line.to_string()));
             },
         );
         match res {
@@ -1311,11 +1294,11 @@ pub fn spawn_backup_worker(
                 } else {
                     WorkerOutcome::Success
                 };
-                let _ = tx.send(WorkerEvent::Log(fmt_log_backup_complete(
+                let _ = tx.send_blocking(WorkerEvent::Log(fmt_log_backup_complete(
                     lang,
                     &format_bytes(sz),
                 )));
-                let _ = tx.send(WorkerEvent::Finished {
+                let _ = tx.send_blocking(WorkerEvent::Finished {
                     was_backup: true,
                     outcome,
                     title: tr(lang, K::TitleBackupComplete).into(),
@@ -1323,11 +1306,11 @@ pub fn spawn_backup_worker(
                 });
             }
             Err(_) if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) => {
-                let _ = tx.send(WorkerEvent::Log(format!(
+                let _ = tx.send_blocking(WorkerEvent::Log(format!(
                     "[WARN] {}",
                     tr(lang, K::TitleCancelled)
                 )));
-                let _ = tx.send(WorkerEvent::Finished {
+                let _ = tx.send_blocking(WorkerEvent::Finished {
                     was_backup: true,
                     outcome: WorkerOutcome::Cancelled,
                     title: tr(lang, K::TitleCancelled).into(),
@@ -1336,8 +1319,8 @@ pub fn spawn_backup_worker(
             }
             Err(e) => {
                 let err_str = format!("{:#}", e);
-                let _ = tx.send(WorkerEvent::Log(fmt_log_backup_failed(lang, &err_str)));
-                let _ = tx.send(WorkerEvent::Finished {
+                let _ = tx.send_blocking(WorkerEvent::Log(fmt_log_backup_failed(lang, &err_str)));
+                let _ = tx.send_blocking(WorkerEvent::Finished {
                     was_backup: true,
                     outcome: WorkerOutcome::Error,
                     title: tr(lang, K::TitleBackupFailed).into(),
@@ -1345,7 +1328,6 @@ pub fn spawn_backup_worker(
                 });
             }
         }
-        post();
         if let Some(ref mut pw) = opts.password {
             zeroize_string(pw);
         }
@@ -1353,7 +1335,6 @@ pub fn spawn_backup_worker(
 }
 
 pub fn spawn_restore_worker(
-    hwnd_raw: isize,
     tx: Sender<WorkerEvent>,
     backup_dir: PathBuf,
     old_username: String,
@@ -1363,7 +1344,6 @@ pub fn spawn_restore_worker(
     let total = entries.len();
     thread::spawn(move || {
         let lang = opts.lang;
-        let post = || post_worker_wakeup(hwnd_raw);
         let builtins = build_builtin_items();
         let mut pw_opt = opts.password.take();
         let _backup_lock = match BackupLockGuard::acquire_if_exists(&backup_dir) {
@@ -1373,14 +1353,13 @@ pub fn spawn_restore_worker(
                     zeroize_string(pw);
                 }
                 let err_str = format!("{e:#}");
-                let _ = tx.send(WorkerEvent::Log(format!("[ERR] {err_str}")));
-                let _ = tx.send(WorkerEvent::Finished {
+                let _ = tx.send_blocking(WorkerEvent::Log(format!("[ERR] {err_str}")));
+                let _ = tx.send_blocking(WorkerEvent::Finished {
                     was_backup: false,
                     outcome: WorkerOutcome::Error,
                     title: tr(lang, K::TitleSnapOpFailed).into(),
                     message: err_str,
                 });
-                post();
                 return;
             }
         };
@@ -1403,39 +1382,36 @@ pub fn spawn_restore_worker(
                         if let Some(ref mut pw) = pw_opt {
                             zeroize_string(pw);
                         }
-                        let _ = tx.send(WorkerEvent::Log(format!(
+                        let _ = tx.send_blocking(WorkerEvent::Log(format!(
                             "[ERR] {}",
                             tr(lang, K::MsgTempLowSpace)
                         )));
-                        let _ = tx.send(WorkerEvent::Finished {
+                        let _ = tx.send_blocking(WorkerEvent::Finished {
                             was_backup: false,
                             outcome: WorkerOutcome::Error,
                             title: tr(lang, K::TitleLowDiskSpace).into(),
                             message: tr(lang, K::MsgTempLowSpace).into(),
                         });
-                        post();
                         return;
                     }
                 }
             }
             let Some(mut pw) = pw_opt.take() else {
-                let _ = tx.send(WorkerEvent::Log(tr(lang, K::LogPwMissing).into()));
-                let _ = tx.send(WorkerEvent::Finished {
+                let _ = tx.send_blocking(WorkerEvent::Log(tr(lang, K::LogPwMissing).into()));
+                let _ = tx.send_blocking(WorkerEvent::Finished {
                     was_backup: false,
                     outcome: WorkerOutcome::Cancelled,
                     title: tr(lang, K::TitleRestoreCancelled).into(),
                     message: tr(lang, K::MsgPwRequiredDecrypt).into(),
                 });
-                post();
                 return;
             };
-            let _ = tx.send(WorkerEvent::Progress(
+            let _ = tx.send_blocking(WorkerEvent::Progress(
                 0,
                 total.max(1),
                 tr(lang, K::ProgDecrypting).into(),
             ));
-            let _ = tx.send(WorkerEvent::Log(tr(lang, K::LogDecrypting).into()));
-            post();
+            let _ = tx.send_blocking(WorkerEvent::Log(tr(lang, K::LogDecrypting).into()));
 
             let temp_dir = unique_temp_path("rust_restore_dec");
             _temp_guard = Some(TempDirGuard(temp_dir.clone()));
@@ -1448,46 +1424,43 @@ pub fn spawn_restore_worker(
                 |done, tot| {
                     if tot > 0 {
                         let step = ((done as u128 * total.max(1) as u128) / tot as u128) as usize;
-                        let _ = tx.send(WorkerEvent::Progress(
+                        let _ = tx.send_blocking(WorkerEvent::Progress(
                             step.min(total.max(1)),
                             total.max(1),
                             format!("{} ({})", tr(lang, K::ProgDecrypting), format_bytes(done)),
                         ));
-                        post();
                     }
                 },
             );
             zeroize_string(&mut pw);
             match dec_res {
                 Ok(st) => {
-                    let _ = tx.send(WorkerEvent::Log(fmt_log_decrypted_files(
+                    let _ = tx.send_blocking(WorkerEvent::Log(fmt_log_decrypted_files(
                         lang,
                         st.files,
                         &format_bytes(st.raw_bytes),
                     )));
-                    post();
                     temp_dir
                 }
                 Err(_) if cancel.as_ref().is_some_and(CancelToken::is_cancelled) => {
-                    let _ = tx.send(WorkerEvent::Finished {
+                    let _ = tx.send_blocking(WorkerEvent::Finished {
                         was_backup: false,
                         outcome: WorkerOutcome::Cancelled,
                         title: tr(lang, K::TitleCancelled).into(),
                         message: tr(lang, K::MsgOperationCancelled).into(),
                     });
-                    post();
                     return;
                 }
                 Err(e) => {
                     let err_str = format!("{:#}", e);
-                    let _ = tx.send(WorkerEvent::Log(fmt_log_decrypt_failed(lang, &err_str)));
-                    let _ = tx.send(WorkerEvent::Finished {
+                    let _ =
+                        tx.send_blocking(WorkerEvent::Log(fmt_log_decrypt_failed(lang, &err_str)));
+                    let _ = tx.send_blocking(WorkerEvent::Finished {
                         was_backup: false,
                         outcome: WorkerOutcome::Error,
                         title: tr(lang, K::TitleDecryptionFailed).into(),
                         message: fmt_msg_decrypt_failed(lang, &err_str),
                     });
-                    post();
                     return;
                 }
             }
@@ -1507,25 +1480,22 @@ pub fn spawn_restore_worker(
                 break;
             }
             let step = idx + 1;
-            let _ = tx.send(WorkerEvent::Progress(
+            let _ = tx.send_blocking(WorkerEvent::Progress(
                 step,
                 total,
                 fmt_prog_applying(lang, &entry.display),
             ));
-            post();
 
             let Ok(safe_subdir) = validate_manifest_subdir(&entry.subdir) else {
-                let _ = tx.send(WorkerEvent::Log(format!(
+                let _ = tx.send_blocking(WorkerEvent::Log(format!(
                     "[ERR] {}: invalid manifest subdir ({})",
                     entry.display, entry.subdir
                 )));
-                post();
                 continue;
             };
             let src = source_root.join(&safe_subdir);
             let mut log_fn = |msg: &str| {
-                let _ = tx.send(WorkerEvent::Log(msg.to_string()));
-                post();
+                let _ = tx.send_blocking(WorkerEvent::Log(msg.to_string()));
             };
             let sub = opts.item_subkeys.get(&entry.id);
 
@@ -1563,13 +1533,12 @@ pub fn spawn_restore_worker(
             ) {
                 warn_or_err_items += 1;
             }
-            let _ = tx.send(WorkerEvent::Log(format!(
+            let _ = tx.send_blocking(WorkerEvent::Log(format!(
                 "[{}] {}: {}",
                 status_tag(&outcome.status),
                 entry.display,
                 outcome.message
             )));
-            post();
             if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
                 was_cancelled = true;
                 break;
@@ -1577,11 +1546,11 @@ pub fn spawn_restore_worker(
         }
 
         if was_cancelled {
-            let _ = tx.send(WorkerEvent::Log(format!(
+            let _ = tx.send_blocking(WorkerEvent::Log(format!(
                 "[WARN] {}",
                 tr(lang, K::TitleCancelled)
             )));
-            let _ = tx.send(WorkerEvent::Finished {
+            let _ = tx.send_blocking(WorkerEvent::Finished {
                 was_backup: false,
                 outcome: WorkerOutcome::Cancelled,
                 title: tr(lang, K::TitleCancelled).into(),
@@ -1593,25 +1562,23 @@ pub fn spawn_restore_worker(
             } else {
                 WorkerOutcome::Success
             };
-            let _ = tx.send(WorkerEvent::Log(tr(lang, K::LogRestoreFinished).into()));
+            let _ = tx.send_blocking(WorkerEvent::Log(tr(lang, K::LogRestoreFinished).into()));
             let mut done_msg = tr(lang, K::MsgRestoreComplete).to_string();
             if warn_or_err_items > 0 {
                 done_msg.push_str(&format!("\n\nWarnings/Errors: {warn_or_err_items} item(s). See Activity Log for details."));
             }
-            let _ = tx.send(WorkerEvent::Finished {
+            let _ = tx.send_blocking(WorkerEvent::Finished {
                 was_backup: false,
                 outcome,
                 title: tr(lang, K::TitleRestoreComplete).into(),
                 message: done_msg,
             });
         }
-        post();
     });
 }
 
 /// Encrypt or decrypt an existing snapshot directory in the background.
 pub fn spawn_snapshot_crypto_worker(
-    hwnd_raw: isize,
     tx: Sender<WorkerEvent>,
     snapshot_dir: PathBuf,
     mut password: String,
@@ -1620,18 +1587,16 @@ pub fn spawn_snapshot_crypto_worker(
     cancel: Option<CancelToken>,
 ) {
     thread::spawn(move || {
-        let post = || post_worker_wakeup(hwnd_raw);
-        let _ = tx.send(WorkerEvent::Progress(
+        let _ = tx.send_blocking(WorkerEvent::Progress(
             0,
             1,
             fmt_snap_crypto_progress(lang, encrypt),
         ));
-        let _ = tx.send(WorkerEvent::Log(fmt_snap_crypto_log(
+        let _ = tx.send_blocking(WorkerEvent::Log(fmt_snap_crypto_log(
             lang,
             encrypt,
             &snapshot_dir.display().to_string(),
         )));
-        post();
 
         let res: Result<String> = (|| {
             let _lock = BackupLockGuard::acquire_if_exists(&snapshot_dir)?;
@@ -1719,9 +1684,9 @@ pub fn spawn_snapshot_crypto_worker(
 
         match res {
             Ok(msg) => {
-                let _ = tx.send(WorkerEvent::Progress(1, 1, tr(lang, K::ProgDone).into()));
-                let _ = tx.send(WorkerEvent::Log(format!("[OK] {msg}")));
-                let _ = tx.send(WorkerEvent::Finished {
+                let _ = tx.send_blocking(WorkerEvent::Progress(1, 1, tr(lang, K::ProgDone).into()));
+                let _ = tx.send_blocking(WorkerEvent::Log(format!("[OK] {msg}")));
+                let _ = tx.send_blocking(WorkerEvent::Finished {
                     was_backup: false,
                     outcome: WorkerOutcome::Success,
                     title: if encrypt {
@@ -1733,11 +1698,11 @@ pub fn spawn_snapshot_crypto_worker(
                 });
             }
             Err(_) if cancel.as_ref().is_some_and(CancelToken::is_cancelled) => {
-                let _ = tx.send(WorkerEvent::Log(format!(
+                let _ = tx.send_blocking(WorkerEvent::Log(format!(
                     "[WARN] {}",
                     tr(lang, K::TitleCancelled)
                 )));
-                let _ = tx.send(WorkerEvent::Finished {
+                let _ = tx.send_blocking(WorkerEvent::Finished {
                     was_backup: false,
                     outcome: WorkerOutcome::Cancelled,
                     title: tr(lang, K::TitleCancelled).into(),
@@ -1745,8 +1710,8 @@ pub fn spawn_snapshot_crypto_worker(
                 });
             }
             Err(e) => {
-                let _ = tx.send(WorkerEvent::Log(format!("[ERR] {:#}", e)));
-                let _ = tx.send(WorkerEvent::Finished {
+                let _ = tx.send_blocking(WorkerEvent::Log(format!("[ERR] {:#}", e)));
+                let _ = tx.send_blocking(WorkerEvent::Finished {
                     was_backup: false,
                     outcome: WorkerOutcome::Error,
                     title: tr(lang, K::TitleSnapOpFailed).into(),
@@ -1754,7 +1719,6 @@ pub fn spawn_snapshot_crypto_worker(
                 });
             }
         }
-        post();
     });
 }
 
@@ -1785,54 +1749,48 @@ pub fn running_restore_processes(entries: &[ManifestEntry]) -> Vec<String> {
     find_running_processes(&watch)
 }
 
-pub fn spawn_backup_scan_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>, lang: Lang) {
+pub fn spawn_backup_scan_worker(tx: Sender<WorkerEvent>, lang: Lang) {
     thread::spawn(move || {
         let probed = probe_all_lang(build_builtin_items(), lang);
         let expandable = probed.iter().map(has_expandable_subitems).collect();
-        let _ = tx.send(WorkerEvent::BackupScanReady { probed, expandable });
-        post_worker_wakeup(hwnd_raw);
+        let _ = tx.send_blocking(WorkerEvent::BackupScanReady { probed, expandable });
     });
 }
 
-pub fn spawn_snapshots_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>, root: PathBuf) {
+pub fn spawn_snapshots_worker(tx: Sender<WorkerEvent>, root: PathBuf) {
     thread::spawn(move || {
         let snaps = discover_snapshots(&root);
         let free_bytes = disk_free_bytes(&root);
-        let _ = tx.send(WorkerEvent::SnapshotsReady {
+        let _ = tx.send_blocking(WorkerEvent::SnapshotsReady {
             root,
             snaps,
             free_bytes,
         });
-        post_worker_wakeup(hwnd_raw);
     });
 }
 
 pub fn spawn_appdata_scan_worker(
-    hwnd_raw: isize,
     tx: Sender<WorkerEvent>,
     open_picker: bool,
     cancel: Option<CancelToken>,
 ) {
     thread::spawn(move || {
         let choices = scan_appdata_choices_cancellable(cancel.as_ref());
-        let _ = tx.send(WorkerEvent::AppDataReady {
+        let _ = tx.send_blocking(WorkerEvent::AppDataReady {
             choices,
             open_picker,
         });
-        post_worker_wakeup(hwnd_raw);
     });
 }
 
-pub fn spawn_schedule_status_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>, lang: Lang) {
+pub fn spawn_schedule_status_worker(tx: Sender<WorkerEvent>, lang: Lang) {
     thread::spawn(move || {
         let status = query_scheduled_task_status_lang(lang);
-        let _ = tx.send(WorkerEvent::ScheduleStatusReady(status));
-        post_worker_wakeup(hwnd_raw);
+        let _ = tx.send_blocking(WorkerEvent::ScheduleStatusReady(status));
     });
 }
 
 pub fn spawn_schedule_save_worker(
-    hwnd_raw: isize,
     tx: Sender<WorkerEvent>,
     exe_path: PathBuf,
     cfg_path: PathBuf,
@@ -1850,25 +1808,18 @@ pub fn spawn_schedule_save_worker(
         )
         .map(|msg| (msg, cfg.backup_root, cfg_path))
         .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(WorkerEvent::ScheduleSaveFinished(res));
-        post_worker_wakeup(hwnd_raw);
+        let _ = tx.send_blocking(WorkerEvent::ScheduleSaveFinished(res));
     });
 }
 
-pub fn spawn_schedule_disable_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>) {
+pub fn spawn_schedule_disable_worker(tx: Sender<WorkerEvent>) {
     thread::spawn(move || {
         let res = crate::schedule::unregister_scheduled_task().map_err(|e| format!("{e:#}"));
-        let _ = tx.send(WorkerEvent::ScheduleDisableFinished(res));
-        post_worker_wakeup(hwnd_raw);
+        let _ = tx.send_blocking(WorkerEvent::ScheduleDisableFinished(res));
     });
 }
 
-pub fn spawn_delete_snapshot_worker(
-    hwnd_raw: isize,
-    tx: Sender<WorkerEvent>,
-    dir: PathBuf,
-    lang: Lang,
-) {
+pub fn spawn_delete_snapshot_worker(tx: Sender<WorkerEvent>, dir: PathBuf, lang: Lang) {
     thread::spawn(move || {
         let res = (|| {
             let _lock = BackupLockGuard::acquire_if_exists(&dir)?;
@@ -1876,16 +1827,14 @@ pub fn spawn_delete_snapshot_worker(
             Ok::<PathBuf, anyhow::Error>(dir)
         })()
         .map_err(|e| format!("{e:#}"));
-        let _ = tx.send(WorkerEvent::SnapshotDeleteFinished(res));
-        post_worker_wakeup(hwnd_raw);
+        let _ = tx.send_blocking(WorkerEvent::SnapshotDeleteFinished(res));
     });
 }
 
-pub fn spawn_tools_status_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>) {
+pub fn spawn_tools_status_worker(tx: Sender<WorkerEvent>) {
     thread::spawn(move || {
         let (wg, sc, ch) = (has_winget(), has_scoop(), has_choco());
-        let _ = tx.send(WorkerEvent::ToolsStatusReady(wg, sc, ch));
-        post_worker_wakeup(hwnd_raw);
+        let _ = tx.send_blocking(WorkerEvent::ToolsStatusReady(wg, sc, ch));
     });
 }
 
@@ -2186,7 +2135,6 @@ pub fn verify_snapshot_dir(
 }
 
 pub fn spawn_dry_run_worker(
-    hwnd_raw: isize,
     tx: Sender<WorkerEvent>,
     dest_dir: PathBuf,
     mode_desc: String,
@@ -2196,8 +2144,7 @@ pub fn spawn_dry_run_worker(
     thread::spawn(move || {
         let res = estimate_backup_dry_run(&dest_dir, &mode_desc, &selection, &opts)
             .map_err(|e| format!("{:#}", e));
-        let _ = tx.send(WorkerEvent::DryRunReady(res));
-        post_worker_wakeup(hwnd_raw);
+        let _ = tx.send_blocking(WorkerEvent::DryRunReady(res));
     });
 }
 
@@ -2210,13 +2157,8 @@ pub struct VerifySnapshotRequest {
     pub cancel: Option<CancelToken>,
 }
 
-pub fn spawn_verify_snapshot_worker(
-    hwnd_raw: isize,
-    tx: Sender<WorkerEvent>,
-    mut req: VerifySnapshotRequest,
-) {
+pub fn spawn_verify_snapshot_worker(tx: Sender<WorkerEvent>, mut req: VerifySnapshotRequest) {
     thread::spawn(move || {
-        let post = || post_worker_wakeup(hwnd_raw);
         let mut last_tick = Instant::now();
         let lang = req.lang;
         let res = verify_snapshot_dir(
@@ -2234,7 +2176,7 @@ pub fn spawn_verify_snapshot_worker(
                     } else {
                         0
                     };
-                    let _ = tx.send(WorkerEvent::Progress(
+                    let _ = tx.send_blocking(WorkerEvent::Progress(
                         scaled,
                         1000,
                         format!(
@@ -2244,7 +2186,6 @@ pub fn spawn_verify_snapshot_worker(
                             format_bytes(total)
                         ),
                     ));
-                    post();
                 }
             },
         )
@@ -2252,8 +2193,7 @@ pub fn spawn_verify_snapshot_worker(
         if let Some(ref mut pw) = req.password {
             zeroize_string(pw);
         }
-        let _ = tx.send(WorkerEvent::VerifyReady(res));
-        post();
+        let _ = tx.send_blocking(WorkerEvent::VerifyReady(res));
     });
 }
 

@@ -1416,6 +1416,75 @@ pub fn is_process_running(exe_name: &str) -> bool {
     !find_running_processes(&[exe_name]).is_empty()
 }
 
+#[cfg(windows)]
+struct ProcessHandleGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for ProcessHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Closes a valid process handle acquired from `OpenProcess` once on Drop.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Check whether a process image path contains `substr` (case-insensitive, `/` normalized to `\`).
+pub(crate) fn image_path_matches_substr(image_path: &str, substr: &str) -> bool {
+    let path_norm = image_path.replace('/', "\\").to_lowercase();
+    let sub_norm = substr.replace('/', "\\").to_lowercase();
+    path_norm.contains(&sub_norm)
+}
+
+/// Check whether a process matching `exe_name` is running, optionally requiring its full
+/// executable image path to contain `image_path_substr` (case-insensitive).
+pub fn is_process_running_matching(exe_name: &str, image_path_substr: Option<&str>) -> bool {
+    let Some(substr) = image_path_substr else {
+        return is_process_running(exe_name);
+    };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let mut matched = false;
+        for_each_process_entry(|pid, proc_name| {
+            if matched || !proc_name.eq_ignore_ascii_case(exe_name) {
+                return;
+            }
+            // SAFETY: Opens target PID with query-limited access; wrapped in `ProcessHandleGuard` for cleanup.
+            let proc_h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if proc_h.is_null() {
+                return;
+            }
+            let guard = ProcessHandleGuard(proc_h);
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            // SAFETY: `guard.0` is a valid open process handle and `buf`/`len` describe a writable UTF-16 buffer.
+            let ok = unsafe {
+                QueryFullProcessImageNameW(guard.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len)
+            };
+            if ok != 0 {
+                let n = (len as usize).min(buf.len());
+                let image_path = from_wide_buf(&buf[..n]);
+                if image_path_matches_substr(&image_path, substr) {
+                    matched = true;
+                }
+            }
+        });
+        matched
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe_name, substr);
+        false
+    }
+}
+
 /// Forcefully terminate processes matching any executable name in `exe_names`, returning count closed.
 pub fn terminate_processes(exe_names: &[&str]) -> usize {
     if exe_names.is_empty() {
@@ -2307,6 +2376,35 @@ mod tests {
         assert!(!docs.as_os_str().is_empty());
         let long = to_long_path(&PathBuf::from(format!(r"C:\{}", "a".repeat(250))));
         assert!(long.to_string_lossy().starts_with(r"\\?\C:\"));
+    }
+
+    #[test]
+    fn image_path_matches_substr_handles_case_and_slashes() {
+        assert!(image_path_matches_substr(
+            r"C:\Program Files\CocCoc\Browser\Application\browser.exe",
+            "coccoc"
+        ));
+        assert!(image_path_matches_substr(
+            r"C:\Program Files\CocCoc\Browser\Application\browser.exe",
+            "COCCOC/BROWSER"
+        ));
+        assert!(image_path_matches_substr(
+            "C:/Program Files/CocCoc/Browser/Application/browser.exe",
+            r"coccoc\browser"
+        ));
+        assert!(!image_path_matches_substr(
+            r"C:\Program Files\OtherApp\browser.exe",
+            "coccoc"
+        ));
+        assert!(!image_path_matches_substr("", "coccoc"));
+        assert!(!is_process_running_matching(
+            "definitely_not_a_running_exe_xyz_999.exe",
+            Some("coccoc")
+        ));
+        assert!(!is_process_running_matching(
+            "definitely_not_a_running_exe_xyz_999.exe",
+            None
+        ));
     }
 
     #[test]

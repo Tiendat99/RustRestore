@@ -48,11 +48,7 @@ impl ScheduleFrequency {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct SavedAppData {
-    pub scope_roaming: bool,
-    pub folder: String,
-}
+pub use crate::i18n::SavedAppDataPref as SavedAppData;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AutoBackupConfig {

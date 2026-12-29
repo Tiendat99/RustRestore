@@ -12,7 +12,7 @@ use crate::i18n::{
     fmt_backed_up_profiles, fmt_cannot_create_dir, fmt_process_running, fmt_profile_label, tr,
     Lang, K,
 };
-use crate::win::{is_process_running, read_text_no_bom, CancelToken};
+use crate::win::{is_process_running_matching, read_text_no_bom, CancelToken};
 
 use super::common::{
     create_pre_restore_dir_in, pre_backup_file_if_exists, pre_restore_root,
@@ -187,7 +187,12 @@ pub(super) fn restore_chromium_opts(
     lang: Lang,
     cancel: Option<&CancelToken>,
 ) -> ItemOutcome {
-    if is_process_running(process_exe) {
+    let path_filter = if process_exe.eq_ignore_ascii_case("browser.exe") {
+        Some("coccoc")
+    } else {
+        None
+    };
+    if is_process_running_matching(process_exe, path_filter) {
         return ItemOutcome::warn(fmt_process_running(lang, process_exe));
     }
     if !user_data_dir.exists() {

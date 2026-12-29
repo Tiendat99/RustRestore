@@ -1,9 +1,9 @@
 //! Shared GPUI application state, table row models, selection types, and UiPrefs persistence.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
+use async_channel::Sender;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::select::{SearchableVec, SelectItem, SelectState};
 use gpui_kit::component::IndexPath;

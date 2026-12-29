@@ -18,11 +18,11 @@ use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use async_channel::Sender;
 use serde::Deserialize;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::{
@@ -33,11 +33,10 @@ use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_URL, WINHTTP_QUERY_CONTENT_LENGTH,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub use crate::cng::sha256_file;
 use crate::i18n::{fmt_update_applying_log, tr, Lang, K};
-use crate::runner::{WorkerEvent, WM_APP_WORKER};
+use crate::runner::WorkerEvent;
 use crate::win::{
     from_wide_buf, hidden_cmd, powershell_exe_path, ps_quote, run_ps_with_timeout, to_wide,
     unique_temp_path, validate_single_segment_name, CancelToken,
@@ -199,16 +198,6 @@ impl Drop for StagingCleanupGuard {
         if let Some(p) = &self.path {
             let _ = fs::remove_dir_all(p);
         }
-    }
-}
-
-fn post_wakeup(hwnd_raw: isize) {
-    if hwnd_raw == 0 {
-        return;
-    }
-    // SAFETY: `hwnd_raw` is the main window handle; `PostMessageW` is thread-safe.
-    unsafe {
-        PostMessageW(hwnd_raw as _, WM_APP_WORKER, 0, 0);
     }
 }
 
@@ -1366,16 +1355,14 @@ fn apply_update_sync(
     Ok(release.tag_name.clone())
 }
 
-pub fn spawn_check_update_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>, cancel: CancelToken) {
+pub fn spawn_check_update_worker(tx: Sender<WorkerEvent>, cancel: CancelToken) {
     thread::spawn(move || {
         let res = check_latest_release_with_cancel(Some(&cancel)).map_err(|e| format!("{e:#}"));
-        let _ = tx.send(WorkerEvent::UpdateCheckFinished(res));
-        post_wakeup(hwnd_raw);
+        let _ = tx.send_blocking(WorkerEvent::UpdateCheckFinished(res));
     });
 }
 
 pub fn spawn_apply_update_worker(
-    hwnd_raw: isize,
     tx: Sender<WorkerEvent>,
     release: GitHubRelease,
     lang: Lang,
@@ -1387,23 +1374,20 @@ pub fn spawn_apply_update_worker(
             lang,
             Some(&cancel),
             |step, total, status| {
-                let _ = tx.send(WorkerEvent::Progress(step, total, status));
-                post_wakeup(hwnd_raw);
+                let _ = tx.send_blocking(WorkerEvent::Progress(step, total, status));
             },
             |line| {
-                let _ = tx.send(WorkerEvent::Log(line));
-                post_wakeup(hwnd_raw);
+                let _ = tx.send_blocking(WorkerEvent::Log(line));
             },
         );
         match res {
             Ok(version) => {
-                let _ = tx.send(WorkerEvent::UpdateReadyToRestart { version });
+                let _ = tx.send_blocking(WorkerEvent::UpdateReadyToRestart { version });
             }
             Err(err) => {
-                let _ = tx.send(WorkerEvent::UpdateFailed(format!("{err:#}")));
+                let _ = tx.send_blocking(WorkerEvent::UpdateFailed(format!("{err:#}")));
             }
         }
-        post_wakeup(hwnd_raw);
     });
 }
 

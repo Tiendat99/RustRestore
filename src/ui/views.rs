@@ -70,6 +70,33 @@ fn tone_text_color(tone: CellTone, cx: &gpui_kit::gpui::App) -> Hsla {
     }
 }
 
+/// Strip standalone localized `"copy back"` boilerplate from Backup tab Details
+/// while preserving actionable notes (browser close, Admin, DPAPI, reinstall picker,
+/// reference-only) and `[picked/total ...]` sub-item scope prefixes.
+fn format_backup_details(details: &str) -> &str {
+    const BOILERPLATE_NOTES: [&str; 8] = [
+        "copy back",
+        "chép trả lại",
+        "复制恢复",
+        "書き戻し",
+        "복사 복원",
+        "copiar de vuelta",
+        "recopier",
+        "zurückkopieren",
+    ];
+    let trimmed = details.trim();
+    if BOILERPLATE_NOTES.contains(&trimmed) {
+        return "";
+    }
+    if let Some((prefix, _)) = trimmed
+        .split_once(']')
+        .filter(|(p, r)| p.starts_with('[') && BOILERPLATE_NOTES.contains(&r.trim()))
+    {
+        return &trimmed[..=prefix.len()];
+    }
+    details
+}
+
 fn log_line_color(line: &str, cx: &gpui_kit::gpui::App) -> Hsla {
     let t = line.trim_start();
     if t.starts_with("[ERR]") || t.starts_with("[ERROR]") {
@@ -837,8 +864,19 @@ impl RustRestoreApp {
                             )
                             .child(
                                 div()
-                                    .w(px(190.))
+                                    .w(px(170.))
                                     .child(Input::new(&self.edit_bk_search).small().cleanable(true)),
+                            )
+                            .child(
+                                Button::new("bk-dry-run")
+                                    .outline()
+                                    .small()
+                                    .disabled(busy || self.bk_selected_count == 0)
+                                    .icon(LucideIcon::Eye)
+                                    .label(tr(lang, K::BtnDryRun))
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        this.run_dry_run_preview(win, cx);
+                                    })),
                             )
                             .child(
                                 Button::new("bk-start")
@@ -1345,15 +1383,20 @@ impl RustRestoreApp {
                     .truncate()
                     .child(row.status.clone()),
             )
-            .child(
+            .child({
+                let details_text: SharedString = match format_backup_details(row.details.as_ref()) {
+                    s if s.is_empty() => SharedString::from(""),
+                    s if s.len() == row.details.len() => row.details.clone(),
+                    s => SharedString::from(s.to_string()),
+                };
                 div()
                     .flex_1()
                     .min_w_0()
                     .text_xs()
                     .text_color(tone_text_color(row.details_tone, cx))
                     .truncate()
-                    .child(row.details.clone()),
-            )
+                    .child(details_text)
+            })
             .into_any_element()
     }
 
@@ -2109,18 +2152,6 @@ impl RustRestoreApp {
                                     this.cancel_active_operation(cx);
                                 })),
                         )
-                    })
-                    .when(!busy && self.active_tab == 0, |row| {
-                        row.child(
-                            Button::new("footer-dry-run")
-                                .ghost()
-                                .xsmall()
-                                .icon(LucideIcon::Eye)
-                                .label(tr(lang, K::BtnDryRun))
-                                .on_click(cx.listener(|this, _, win, cx| {
-                                    this.run_dry_run_preview(win, cx);
-                                })),
-                        )
                     }),
             )
             .child(
@@ -2157,5 +2188,49 @@ impl RustRestoreApp {
                             })),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_backup_details;
+
+    #[test]
+    fn format_backup_details_strips_only_boilerplate() {
+        assert_eq!(format_backup_details("copy back"), "");
+        assert_eq!(format_backup_details("chép trả lại"), "");
+        assert_eq!(format_backup_details("复制恢复"), "");
+        assert_eq!(format_backup_details("書き戻し"), "");
+        assert_eq!(format_backup_details("복사 복원"), "");
+        assert_eq!(format_backup_details("copiar de vuelta"), "");
+        assert_eq!(format_backup_details("recopier"), "");
+        assert_eq!(format_backup_details("zurückkopieren"), "");
+        assert_eq!(
+            format_backup_details("[2/5 sub-items] copy back"),
+            "[2/5 sub-items]"
+        );
+        assert_eq!(
+            format_backup_details("[partial sub-items] chép trả lại"),
+            "[partial sub-items]"
+        );
+        assert_eq!(
+            format_backup_details("copy back (close browser first)"),
+            "copy back (close browser first)"
+        );
+        assert_eq!(
+            format_backup_details("[1/3 sub-items] copy back (close browser first)"),
+            "[1/3 sub-items] copy back (close browser first)"
+        );
+        assert_eq!(
+            format_backup_details("copy back (needs Admin)"),
+            "copy back (needs Admin)"
+        );
+        assert_eq!(
+            format_backup_details("package reinstall picker"),
+            "package reinstall picker"
+        );
+        assert_eq!(format_backup_details("reference only"), "reference only");
+        assert_eq!(format_backup_details(""), "");
+        assert_eq!(format_backup_details("] copy back"), "] copy back");
     }
 }
