@@ -1775,6 +1775,12 @@ mod tests {
             stats.errors
         );
 
+        // probe_path_excluding_root ignores backup_root contents.
+        let pr = probe_path_excluding_root(&src, &[], 100, Some(&backup_root));
+        assert!(pr.exists);
+        assert_eq!(pr.files, 1);
+        assert_eq!(pr.bytes, 5);
+
         // Even without explicit exclude_root, copying into a nested destination stops recursion.
         let dst2 = src.join("NestedDst");
         let stats2 = copy_path_with_options(&src, &dst2, &opts, &mut |_| {});
@@ -1785,12 +1791,6 @@ mod tests {
         let same_stats = copy_path_with_options(&src, &src, &opts, &mut |_| {});
         assert_eq!(same_stats.files, 0);
         assert_eq!(same_stats.skipped, 1);
-
-        // probe_path_excluding_root ignores backup_root contents.
-        let pr = probe_path_excluding_root(&src, &[], 100, Some(&backup_root));
-        assert!(pr.exists);
-        assert_eq!(pr.files, 1);
-        assert_eq!(pr.bytes, 5);
 
         let _ = fs::remove_dir_all(&base);
     }
