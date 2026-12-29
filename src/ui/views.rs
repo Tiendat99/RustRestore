@@ -1385,7 +1385,7 @@ impl RustRestoreApp {
             )
             .child({
                 let details_text: SharedString = match format_backup_details(row.details.as_ref()) {
-                    s if s.is_empty() => SharedString::from(""),
+                    "" => SharedString::from(""),
                     s if s.len() == row.details.len() => row.details.clone(),
                     s => SharedString::from(s.to_string()),
                 };
