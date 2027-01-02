@@ -952,7 +952,7 @@ fn backup_apps_list_respects_pre_cancel_and_csv_wraps_embedded_newlines() {
     token.cancel();
     let sub = HashSet::from(["apps::reg".to_string()]);
     let outcome = super::packages::backup_apps_list_opts(&base, Some(&sub), Lang::En, Some(&token));
-    assert!(matches!(outcome.status, OutcomeStatus::Warn));
+    assert!(matches!(outcome.status, OutcomeStatus::Warning));
     assert!(!base.join("InstalledApps.csv").exists());
     assert!(!base.join("InstalledApps.txt").exists());
 
