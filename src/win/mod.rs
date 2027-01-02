@@ -60,8 +60,6 @@ pub fn from_wide_buf(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-#[cfg(windows)]
-
 /// Return current local time as `(YYYY-MM-DD_HHMMSS, YYYY-MM-DDTHH:MM:SS)`.
 pub fn local_timestamps() -> (String, String) {
     #[cfg(windows)]

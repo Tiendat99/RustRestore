@@ -202,6 +202,7 @@ pub fn run_cmd_capture_timeout(
     Ok((status.success(), status.code(), stdout, stderr))
 }
 
+#[cfg(windows)]
 struct ComInitGuard(bool);
 
 #[cfg(windows)]
