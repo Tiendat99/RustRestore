@@ -160,8 +160,9 @@ cargo test --locked
 
 ## Security & Distribution Roadmap
 
-- **Code & Release Signing**: Authenticode code signing (SignPath Foundation / Azure Trusted Signing) and Ed25519 signature verification for `SHA256SUMS.txt` / self-updates are planned — track progress in [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md).
-- **Package Managers**: Draft **Winget** (`packaging/winget/`) and **Scoop** (`packaging/scoop/`) manifests are staged in [`packaging/`](packaging/) (with Chocolatey submission planned).
+- **100% Free Open-Source on GitHub**: Rust Restore stays free, MIT-licensed, and distributed directly via **GitHub Releases** — no paid SaaS, no paid certificates, and no Microsoft/big-tech app stores.
+- **Release Trust**: Free offline **Ed25519** signature verification for `SHA256SUMS.txt` / self-updates (plus optional free **SignPath Foundation** OSS signing) is tracked in [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md).
+- **Optional Community Package Manager**: A draft **Scoop** manifest is staged at [`packaging/scoop/rust-restore.json`](packaging/scoop/rust-restore.json) (git-based, free).
 - **Screenshots**: Current screenshots in `docs/screenshots/` reflect the **`v3.3.1`** UI and will be recaptured cleanly on Windows 11 before **`v3.4.0`**.
 
 ## Contributing & Security
