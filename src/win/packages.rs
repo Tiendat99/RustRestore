@@ -8,6 +8,7 @@ use serde_json::Value;
 use super::path::read_text_no_bom;
 use super::process::{hidden_cmd, run_cmd_capture_timeout};
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WingetPackage {
     pub id: String,
     pub version: Option<String>,

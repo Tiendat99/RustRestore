@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::collections::HashSet;
 use std::env;
 #[cfg(windows)]
 use std::ffi::c_void;

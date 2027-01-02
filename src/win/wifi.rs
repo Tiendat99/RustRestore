@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 
 #[cfg(windows)]
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 #[cfg(windows)]
 use super::{from_wide_buf, to_wide};
@@ -12,7 +12,7 @@ use super::{from_wide_buf, to_wide};
 /// Native Windows WiFi profile list & XML export via dynamically loaded `wlanapi.dll` (locale-independent).
 #[cfg(windows)]
 pub mod wifi_native {
-    use super::{bail, c_void, from_wide_buf, to_wide, HashSet, Result};
+    use super::{bail, c_void, from_wide_buf, to_wide, Context, HashSet, Result};
     use windows_sys::core::GUID;
     use windows_sys::Win32::Foundation::{FreeLibrary, HANDLE};
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};

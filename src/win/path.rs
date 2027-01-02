@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 
@@ -27,8 +27,6 @@ pub fn safe_file_stem(name: &str) -> String {
         trimmed.to_string()
     }
 }
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 
 pub fn read_text_no_bom(path: &Path) -> std::io::Result<String> {
     let text = fs::read_to_string(path)?;
