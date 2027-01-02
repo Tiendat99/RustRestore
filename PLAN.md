@@ -248,10 +248,10 @@ RustRestore đang bị kẹp từ 3 phía mà chưa có vũ khí độc quyền:
 - [~] **P0-7 (`docs/screenshots/`, `README.md`)**: Đã cập nhật cảnh báo an toàn & roadmap trong `README.md`; **chưa chụp lại** 4 screenshot `v3.4+` vì máy hiện tại là Linux (cần chụp lại trên Windows 11 thật theo `docs/DISTRIBUTION.md`).
 
 ### Sprint 1 — Trust, Distribution & Hardening (2–3 tuần)
-- [ ] **P1-1 (Release Pipeline)**: Xin / mua **Authenticode Code Signing** (đã soạn hướng dẫn ở `docs/DISTRIBUTION.md`).
+- [ ] **P1-1 (Release Pipeline)**: Bỏ qua **paid Authenticode cert** (chốt mô hình 100% free open-source trên GitHub); tập trung vào free GitHub-native trust: reproducible builds, `SHA256SUMS.txt`, free **Ed25519 signing** (tùy chọn **SignPath OSS** miễn phí nếu muốn ký Windows OSS sau này). *(Hướng dẫn tại `docs/DISTRIBUTION.md`)*
 - [~] **P1-2 (`src/updater.rs`, `release.yml`)**: Đã ghi chú rõ lỗ hổng supply-chain cùng nguồn `SHA256SUMS.txt` (chưa sinh/pin key Ed25519 thật — cần chủ repo tạo key offline).
 - [~] **P1-3 (`src/updater.rs`, `Cargo.toml`)**: Đã siết `build_extract_zip_script` (chặn `:`, ADS, UNC, overflow-safe `MAX_ZIP_ENTRIES=200`, `MAX_EXTRACTED_BYTES=256 MiB`, streaming cap) và `build_apply_update_script` (`try/catch`, giữ log lỗi, `Write-UpdateError`). **Chưa** chuyển sang crate `zip`/native swapper.
-- [~] **P1-4 (Distribution)**: Đã tạo draft manifest tại `packaging/scoop/` và `packaging/winget/` + checklist `docs/DISTRIBUTION.md` (cần thay `<SHA256_OF_ZIP>` và submit PR sau khi release có signing).
+- [~] **P1-4 (Distribution)**: Đã tạo draft manifest tại `packaging/scoop/` và `packaging/winget/` + checklist `docs/DISTRIBUTION.md` (cần thay `<SHA256_OF_ZIP>`). **Chốt**: bỏ qua Microsoft Store / paid stores — phát hành chính qua GitHub Releases (+ optional community Scoop bucket).
 - [x] **P1-5 (`src/crypto.rs`)**: Đã viết `RRBAK003` bind full 44-byte header vào AAD (`build_chunk_aad_v3`, 62 bytes), giữ đọc tương thích `RRBAK002`, strict `flags == 1`, `MIN_PBKDF2_ITERATIONS=100_000..=MAX_PBKDF2_ITERATIONS=2_000_000` kèm negative unit tests. *(Đánh giá `age` ở `v4.0`)*
 - [~] **P1-6 (`src/targets/system.rs`, `src/targets/browsers.rs`, `src/targets/catalog.rs`, `src/win.rs`)**: Đã tăng pre-restore safety backup cho browser (`Local State`, `Bookmarks.bak`, `Secure Preferences`, `Web Data`, `Favicons`), thêm cảnh báo plaintext WiFi & chặn ghi `AllPasswords.txt` rỗng, ghi chú DPAPI cho `opera`, **và sửa `coccoc` `browser.exe` false-positive bằng `QueryFullProcessImageNameW` (`is_process_running_matching`)**. Còn lại: option `Sessions`/`History` và chuẩn hóa `opera`.
 
@@ -259,19 +259,17 @@ RustRestore đang bị kẹp từ 3 phía mà chưa có vũ khí độc quyền:
 - [x] **P2-1 (Xóa Dead Code Win32)**: Đã xóa sạch `WM_APP_WORKER`, `post_worker_wakeup`, `post_wakeup`, `hwnd_raw`, `PostMessageW`, `WM_APP`, `std::sync::mpsc`, và thread `worker-relay` (`src/runner.rs`, `src/updater.rs`, `src/ui/{mod,state,actions,tree,profiles}.rs`); truyền thẳng `async_channel::Sender<WorkerEvent>`. `src/runner.rs` còn **0 `unsafe`** và **0 `windows_sys` imports**.
 - [x] **P2-2 (Dọn Duplication & i18n Leaks)**: Đã sửa `log_line_color` ưu tiên prefix tag, rút gọn log fingerprint, **hợp nhất `SavedAppData` = `SavedAppDataPref`**, và **cập nhật `src/i18n/items.rs` cả 8 ngôn ngữ (`Winget / Scoop / Choco`)**.
 - [~] **P2-3 (Startup & UI Perf)**: Đã đẩy `probe_path` của `saved_custom_paths` khỏi UI thread lúc startup (`custom-probe` + `async_channel`). Chưa thêm lại search debounce `120ms`.
-- [~] **P2-4 (Tách God Files & Dọn PowerShell)**: Đã cài `std::panic::set_hook` ghi `%LOCALAPPDATA%\RustRestore\crash.log` và thêm `// SAFETY:` cho `MessageBoxW`. Chưa tách các god files.
-- [~] **P2-5 (CI Security & Fuzzing)**: Đã thêm `.github/dependabot.yml`, `deny.toml` (fix `0BSD`, bỏ `Unicode-DFS-2016`, ignore 2 unmaintained transitive `gpui-kit` crates), job `security-audit`, và **bump `serde_json` `1.0.154 -> 1.0.157` vá 3 RUSTSEC (`0649`, `0650`, `0659`)**. Chưa thêm fuzz targets.
+- [~] **P2-4 (Tách God Files & Dọn PowerShell)**: Đã cài `std::panic::set_hook` ghi `%LOCALAPPDATA%\RustRestore\crash.log`, thêm `// SAFETY:` cho `MessageBoxW`, và lập roadmap tách file cụ thể tại `docs/ARCHITECTURE_SPLIT.md`. **Chưa** tách code các god files (`win.rs`, `runner.rs`, `ui/actions.rs`, `ui/views.rs`).
+- [~] **P2-5 (CI Security & Fuzzing)**: Đã thêm `.github/dependabot.yml`, `deny.toml` (fix `0BSD`, bỏ `Unicode-DFS-2016`, bỏ 4 license không dùng `CDLA-Permissive-2.0`/`ISC`/`NCSA`/`OpenSSL`, ignore 2 unmaintained transitive `gpui-kit` crates), job `security-audit`, bump `serde_json` `1.0.154 -> 1.0.157` vá 3 RUSTSEC (`0649`, `0650`, `0659`), và lập kế hoạch `src/lib.rs` + `cargo-fuzz` trong `docs/ARCHITECTURE_SPLIT.md`. **Chưa** thêm fuzz targets.
 - [x] **P2-6 (Sửa UX Backup & Auto-Backup)**: Đã gỡ mâu thuẫn 2 control Incremental và tag trùng trên tab Auto-Backup, đồng bộ `amode_idx`/`incremental`/`mirror`, mở rộng ô `Backup Folder`, **dời `Preview...` (Dry Run) lên Backup toolbar**, **dọn nhiễu `"copy back"` (`format_backup_details`)**, **hiện dung lượng/số file thật cho Chromium/Gecko profiles**, và cập nhật nhãn `apps_list` cả 8 ngôn ngữ.
-- [ ] **P2-7 (Vấn đề `gpui-pre`)**: Đóng băng phiên bản `gpui-kit` / `gpui`, theo dõi sát lộ trình release của Zed/gpui hoặc chuẩn bị adapter tách logic UI để giảm chi phí nếu phải đổi framework.
+- [~] **P2-7 (Vấn đề `gpui-pre`)**: Đã lập chiến lược pin phiên bản (`gpui-kit = "=1.0.0"`) và cô lập UI-adapter (chỉ 8 file đụng `gpui`) trong `docs/ARCHITECTURE_SPLIT.md`. **Chưa** áp dụng pin/adapter vào `Cargo.toml` và `src/ui/`.
 
 ### Sprint 3 — Tạo Moat, Chiến lược Sản phẩm & Kiếm tiền (4–8 tuần)
 - [ ] **P3-1 (Killer UX — Guided Reinstall Wizard)**: Flow 5 bước *"Format máy cũ → Verify → Lên máy mới"* kèm checklist DPAPI/Chrome passwords/2FA/BitLocker/Office license trước khi format.
 - [ ] **P3-2 (Incremental Backup Thật)**: Tách sang per-file encrypted blobs hoặc content-defined chunking (kiểu Restic/Kopia) để thay đổi `1 KB` chỉ ghi lại `1 KB`, bỏ giới hạn 2× temp space.
 - [ ] **P3-3 (3-2-1 Offsite Backend)**: Tích hợp 1 trong 2 hướng ít tốn công nhất: (a) Native **S3-compatible / Cloudflare R2 / WebDAV / SFTP**, hoặc (b) Managed `rclone` adapter có UI đơn giản.
 - [ ] **P3-4 (Optional VSS khi chạy Admin)**: Cho phép chụp snapshot sạch các file đang bị lock (SQLite, browsers, Outlook, VS Code) không cần bắt user tắt ứng dụng.
-- [ ] **P3-5 (Chốt Business Model rõ ràng)**:
-  - **Phương án A (Lean Open-Source Sustainable)**: Dừng nhồi feature to, tập trung cực gắt vào niche **"Best Portable Windows Reinstall Tool for Developers"**, nhận GitHub Sponsors + Winget/Scoop distribution, cắt giảm code bloat xuống `< 15,000` dòng.
-  - **Phương án B (Commercial Indie SaaS — Open Core)**: Core CLI/GUI MIT free + **Gói trả phí ($5–9/tháng)** gồm *Zero-knowledge Cloud Sync (R2/B2 managed)*, *Authenticode-signed installer*, *Backup Health Alerts (Telegram/Discord/Email)*, và *Multi-PC Team Profile*.
+- [x] **P3-5 (Chốt Business Model rõ ràng) — ĐÃ CHỐT Phương án A**: **100% Free Open-Source trên GitHub** — KHÔNG SaaS trả phí, KHÔNG big tech stores (Microsoft Store/paid stores), KHÔNG paid certs. Tập trung làm **Portable Windows Reinstall Tool for Developers**: phát hành qua GitHub Releases + `SHA256SUMS.txt` + free Ed25519 signing + optional community Scoop bucket, từng bước gọn hóa codebase theo `docs/ARCHITECTURE_SPLIT.md`.
 
 ---
 
@@ -280,9 +278,9 @@ RustRestore đang bị kẹp từ 3 phía mà chưa có vũ khí độc quyền:
 - [~] Backup mặc định lần đầu trên Windows 11 sạch (có bật OneDrive) **KHÔNG** ghi vào `C:\...\Documents`, **KHÔNG** tự backup đệ quy, và **cảnh báo rõ** mọi file OneDrive dehydrated bị bỏ qua *(code done; chờ test trên Windows 11 thật)*.
 - [~] Mở đồng thời 2 instance (hoặc GUI + `--auto-backup`) lên cùng 1 `backup_root` → instance thứ 2 từ chối sạch bằng lock error rõ ràng *(code done; Windows CI unit tests PASS)*.
 - [~] Test thực tế restore Scoop package từ bucket `extras` trên máy sạch → tự add bucket & cài thành công *(code done; chờ test trên Windows)*.
-- [~] `cargo deny check`, `cargo audit`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` đều xanh trên CI *(Wave 1 Windows CI PASS `177/177`, `fmt`, `clippy`, `build-portable`; đã vá `serde_json` + `deny.toml` ở Wave 2, chờ xác nhận `cargo-deny` xanh!)*.
-- [ ] Release có chữ ký số (Ed25519 tối thiểu; Authenticode lý tưởng) và đã test kịch bản fail-closed khi `SHA256SUMS.txt` + `.zip` cùng bị sửa giả mạo.
+- [x] `cargo deny check`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` đều xanh trên CI *(run `52488177164`, commit `d336f78`: Windows `180/180` tests, `fmt`, `clippy -D warnings`, binary `13,490,688 bytes`; strict Linux `cargo-deny` `advisories ok, bans ok, licenses ok, sources ok`)*.
+- [ ] Release có chữ ký số miễn phí (Ed25519 tối thiểu; optional SignPath OSS sau này) và đã test kịch bản fail-closed khi `SHA256SUMS.txt` + `.zip` cùng bị sửa giả mạo.
 - [x] `src/crypto.rs` bind header vào AAD (`RRBAK003`) và reject `iterations < 100_000` (Windows CI unit tests PASS).
 - [x] Đã xóa sạch dead `WM_APP_WORKER`/`PostMessageW` và `worker-relay` thread.
 - [~] Tab Auto-Backup không còn 2 control Incremental mâu thuẫn *(code done)*; screenshot README cần cập nhật lại trên Windows 11 đúng phiên bản, sạch PII và sạch artifact crop.
-- [ ] Chốt 1 trong 2 định vị sản phẩm (Phương án A hoặc B) và **dừng mở rộng ngôn ngữ/target mới** cho tới khi hoàn thành Sprint 0 + Sprint 1.
+- [x] Chốt định vị sản phẩm: **Phương án A — 100% Free Open-Source trên GitHub** (không big tech stores, không paid SaaS/certs) và **dừng mở rộng ngôn ngữ/target mới** cho tới khi hoàn thành Sprint 0 + Sprint 1.

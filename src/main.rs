@@ -9,6 +9,7 @@ mod discovery;
 mod e2e_tests;
 mod fs_ops;
 mod i18n;
+mod readiness;
 mod runner;
 mod schedule;
 mod targets;

@@ -941,3 +941,29 @@ fn probe_all_lang_shows_counts_and_sizes_for_browsers() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn backup_apps_list_respects_pre_cancel_and_csv_wraps_embedded_newlines() {
+    let base = std::env::temp_dir().join(format!("items_apps_reg_cancel_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let token = crate::win::CancelToken::new();
+    token.cancel();
+    let sub = HashSet::from(["apps::reg".to_string()]);
+    let outcome = super::packages::backup_apps_list_opts(&base, Some(&sub), Lang::En, Some(&token));
+    assert!(matches!(outcome.status, OutcomeStatus::Warn));
+    assert!(!base.join("InstalledApps.csv").exists());
+    assert!(!base.join("InstalledApps.txt").exists());
+
+    let csv = crate::win::format_installed_apps_csv(&[crate::win::InstalledAppEntry {
+        display_name: "Line1\r\nLine2".into(),
+        display_version: "1.0".into(),
+        publisher: "Pub".into(),
+        install_date: "20260101".into(),
+        install_location: String::new(),
+    }]);
+    assert!(csv.contains("\"Line1\r\nLine2\",\"1.0\",\"Pub\",\"20260101\",\"\"\r\n"));
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -281,6 +281,17 @@ impl RustRestoreApp {
                                 })),
                         )
                         .child(
+                            Button::new("title-readiness")
+                                .ghost()
+                                .small()
+                                .compact()
+                                .icon(LucideIcon::ShieldCheck)
+                                .tooltip("Pre-Format Readiness Checklist")
+                                .on_click(cx.listener(|this, _, win, cx| {
+                                    this.show_readiness_checklist(win, cx);
+                                })),
+                        )
+                        .child(
                             Button::new("titlebar-help")
                                 .ghost()
                                 .small()

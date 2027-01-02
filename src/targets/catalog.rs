@@ -216,7 +216,7 @@ pub fn build_builtin_items() -> Vec<BackupItem> {
             subdir: r"Browsers\Opera".into(),
             default_on: true,
             restorable: true,
-            restore_note: "copy back (close browser first; DPAPI logins OS-bound)".into(),
+            restore_note: "copy back (close browser first; logins/cookies excluded)".into(),
             needs_admin_restore: false,
             strategy: ItemStrategy::FolderPairs {
                 pairs: vec![

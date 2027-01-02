@@ -369,6 +369,67 @@ impl RustRestoreApp {
         );
     }
 
+    pub fn show_readiness_checklist(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let root_raw = self.root_input_text(cx);
+        let root_path = clean_root_input(&root_raw);
+        let backup_root = root_path.to_string_lossy().to_string();
+        let has_root = !root_path.as_os_str().is_empty();
+        let same_drive_as_os = has_root && is_same_drive_as_os(&root_path);
+        let cloud_synced = has_root && is_cloud_synced_path(&root_path);
+
+        let mut wifi_selected = false;
+        let mut chromium_selected = false;
+        let mut ssh_selected = false;
+        let mut package_list_selected = false;
+        for (p, chk) in self
+            .backup
+            .probed
+            .iter()
+            .zip(self.backup.checked.iter().copied())
+        {
+            if !chk {
+                continue;
+            }
+            match p.item.strategy {
+                ItemStrategy::WiFiProfiles => wifi_selected = true,
+                ItemStrategy::ChromiumBrowser { .. } => chromium_selected = true,
+                ItemStrategy::AppsList => package_list_selected = true,
+                _ => {}
+            }
+            if p.item.id == "ssh" {
+                ssh_selected = true;
+            }
+        }
+
+        let latest = self.restore.snapshots.first();
+        let input = crate::readiness::ReadinessInput {
+            backup_root,
+            same_drive_as_os,
+            cloud_synced,
+            encrypted_enabled: self.adv.encrypt_enabled,
+            has_snapshot: latest.is_some(),
+            latest_snapshot_name: latest.map(|s| s.display_name.clone()),
+            latest_snapshot_encrypted: latest.is_some_and(|s| s.encrypted),
+            latest_snapshot_incomplete: latest.is_some_and(|s| s.incomplete),
+            wifi_selected,
+            chromium_selected,
+            ssh_selected,
+            package_list_selected,
+            winget_count: latest.map_or(0, |s| s.winget_packages.len()),
+            scoop_count: latest.map_or(0, |s| s.scoop_packages.len()),
+            choco_count: latest.map_or(0, |s| s.choco_packages.len()),
+            is_admin: self.is_admin,
+        };
+        let report = crate::readiness::format_readiness_report(&input);
+        open_text_viewer_dialog(
+            "Pre-Format Readiness Checklist",
+            &report,
+            self.lang,
+            window,
+            cx,
+        );
+    }
+
     pub fn show_cli_tools_dialog(&self, window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.lang;
         let (wg, sc, ch) = self.adv.tools_status.unwrap_or((false, false, false));

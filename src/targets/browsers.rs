@@ -21,6 +21,11 @@ use super::common::{
 use super::tree::{entry_name_set, exclude_rel_set, subkey_allowed};
 use super::{BackupExecCtx, ItemOutcome};
 
+/// Profile entries copied for Chromium-based browsers.
+/// OS-bound DPAPI credential databases (`Login Data`, `Login Data For Account`,
+/// `Cookies`, and their `-journal` files) are intentionally excluded so snapshots
+/// never carry non-portable credentials (see `SECURITY.md` and `DPAPI_BROWSER_CRED_FILES`
+/// for Opera in `common.rs`).
 pub(super) const CHROMIUM_FILES: &[&str] = &[
     "Bookmarks",
     "Bookmarks.bak",

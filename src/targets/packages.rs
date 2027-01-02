@@ -7,7 +7,8 @@ use crate::i18n::{
     fmt_pkg_install_log, fmt_pkg_installed, fmt_store_exported, tr, Lang, K,
 };
 use crate::win::{
-    atomic_write, has_choco, has_scoop, has_winget, hidden_cmd, parse_winget_packages, ps_quote,
+    atomic_write, enum_installed_apps, format_installed_apps_csv, format_installed_apps_txt,
+    has_choco, has_scoop, has_winget, hidden_cmd, parse_winget_packages, ps_quote,
     run_cmd_capture_timeout, run_ps_with_timeout, validate_safe_cli_id, AppPackage, CancelToken,
     PackageSource,
 };
@@ -25,35 +26,29 @@ pub(super) fn backup_apps_list_opts(
     let mut warnings: Vec<String> = Vec::new();
 
     if subkey_allowed(subkeys, "apps::reg") {
-        let ps = format!(
-            r#"
-$paths = @(
-    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
-)
-$apps = Get-ItemProperty $paths -ErrorAction SilentlyContinue |
-    Where-Object {{ $_.DisplayName }} |
-    Select-Object DisplayName, DisplayVersion, Publisher, InstallDate, InstallLocation |
-    Sort-Object DisplayName -Unique
-$dest = {dest}
-$apps | Export-Csv (Join-Path $dest 'InstalledApps.csv') -NoTypeInformation -Encoding UTF8
-$apps | Format-Table -AutoSize | Out-String -Width 240 | Out-File (Join-Path $dest 'InstalledApps.txt') -Encoding UTF8
-Write-Output ("APPS=" + $apps.Count)
-"#,
-            dest = ps_quote(dest)
-        );
-
-        match run_ps_with_timeout(&ps, Duration::from_secs(45), cancel) {
-            Ok((true, out)) => {
-                let count_str = out
-                    .lines()
-                    .find(|l| l.starts_with("APPS="))
-                    .and_then(|l| l.strip_prefix("APPS="))
-                    .unwrap_or("?");
-                notes.push(fmt_apps_reg_count(lang, count_str));
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+        }
+        match enum_installed_apps() {
+            Ok(apps) => {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+                }
+                let csv = format_installed_apps_csv(&apps);
+                let txt = format_installed_apps_txt(&apps);
+                let mut write_failed = false;
+                if let Err(e) = atomic_write(&dest.join("InstalledApps.csv"), csv.as_bytes()) {
+                    warnings.push(format!("registry csv: {e}"));
+                    write_failed = true;
+                }
+                if let Err(e) = atomic_write(&dest.join("InstalledApps.txt"), txt.as_bytes()) {
+                    warnings.push(format!("registry txt: {e}"));
+                    write_failed = true;
+                }
+                if !write_failed {
+                    notes.push(fmt_apps_reg_count(lang, &apps.len().to_string()));
+                }
             }
-            Ok((false, out)) => warnings.push(format!("registry: {out}")),
             Err(e) => warnings.push(format!("registry: {e}")),
         }
     }

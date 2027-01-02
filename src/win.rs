@@ -1142,6 +1142,335 @@ pub fn reg_set_hkcu_string(subkey: &str, name: &str, value: &str, expand_sz: boo
     }
 }
 
+/// Installed application entry read directly from Windows Uninstall registry keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledAppEntry {
+    pub display_name: String,
+    pub display_version: String,
+    pub publisher: String,
+    pub install_date: String,
+    pub install_location: String,
+}
+
+#[cfg(windows)]
+struct RegKeyGuard(windows_sys::Win32::System::Registry::HKEY);
+
+#[cfg(windows)]
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Closes a valid registry handle acquired from `RegOpenKeyExW` once on Drop.
+            unsafe {
+                windows_sys::Win32::System::Registry::RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn reg_open_key_string(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    value_name: &str,
+) -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+
+    let val_w = to_wide(value_name);
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let mut bytes_needed = 0u32;
+    // SAFETY: First `RegGetValueW` queries required byte length with null data pointer.
+    let rc = unsafe {
+        RegGetValueW(
+            hkey,
+            std::ptr::null(),
+            val_w.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes_needed,
+        )
+    };
+    if rc != ERROR_SUCCESS || bytes_needed < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes_needed as usize).div_ceil(2) + 1];
+    let mut actual_bytes = (buf.len() * 2) as u32;
+    // SAFETY: `buf` is large enough for `actual_bytes`; `RegGetValueW` writes NUL-terminated UTF-16.
+    let rc2 = unsafe {
+        RegGetValueW(
+            hkey,
+            std::ptr::null(),
+            val_w.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut actual_bytes,
+        )
+    };
+    if rc2 != ERROR_SUCCESS {
+        return None;
+    }
+    let s = from_wide_buf(&buf);
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+#[cfg(any(windows, test))]
+fn dedup_and_sort_installed_apps(apps: Vec<InstalledAppEntry>) -> Vec<InstalledAppEntry> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(apps.len());
+    for entry in apps {
+        let name = entry.display_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let key = name.to_lowercase();
+        if seen.insert(key) {
+            out.push(InstalledAppEntry {
+                display_name: name.to_string(),
+                ..entry
+            });
+        }
+    }
+    out.sort_by_key(|a| a.display_name.to_lowercase());
+    out
+}
+
+/// Enumerate installed desktop applications from HKLM (64-bit & 32-bit views) and HKCU Uninstall keys.
+pub fn enum_installed_apps() -> Result<Vec<InstalledAppEntry>> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+        use windows_sys::Win32::System::Registry::{
+            RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+            KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+        };
+
+        const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+        let roots = [
+            (
+                HKEY_LOCAL_MACHINE,
+                UNINSTALL_KEY,
+                KEY_READ | KEY_WOW64_64KEY,
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                UNINSTALL_KEY,
+                KEY_READ | KEY_WOW64_32KEY,
+            ),
+            (HKEY_CURRENT_USER, UNINSTALL_KEY, KEY_READ),
+        ];
+
+        let mut entries = Vec::new();
+        let mut opened_any = false;
+        let mut last_rc = 0u32;
+
+        for (root, subkey, access) in roots {
+            let sub_w = to_wide(subkey);
+            let mut root_hkey: HKEY = std::ptr::null_mut();
+            // SAFETY: Read-only open of Uninstall registry key; owned immediately by `RegKeyGuard`.
+            let rc = unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, access, &mut root_hkey) };
+            if rc != ERROR_SUCCESS || root_hkey.is_null() {
+                last_rc = rc;
+                continue;
+            }
+            opened_any = true;
+            let _root_guard = RegKeyGuard(root_hkey);
+
+            let mut name_buf = vec![0u16; 256];
+            let mut idx = 0u32;
+            loop {
+                let mut name_len = name_buf.len() as u32;
+                // SAFETY: `name_buf` holds `name_len` UTF-16 code units; `root_hkey` is open for `KEY_READ`.
+                let er = unsafe {
+                    RegEnumKeyExW(
+                        root_hkey,
+                        idx,
+                        name_buf.as_mut_ptr(),
+                        &mut name_len,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                };
+                if er == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                if er == ERROR_MORE_DATA {
+                    if name_buf.len() < 4096 {
+                        name_buf.resize(name_buf.len() * 2, 0);
+                    } else {
+                        idx += 1;
+                    }
+                    continue;
+                }
+                idx += 1;
+                if er != ERROR_SUCCESS || name_len == 0 {
+                    continue;
+                }
+                let end = (name_len as usize).min(name_buf.len());
+                let mut sub_key_w = name_buf[..end].to_vec();
+                sub_key_w.push(0);
+
+                let mut app_hkey: HKEY = std::ptr::null_mut();
+                // SAFETY: `sub_key_w` is NUL-terminated UTF-16; valid `app_hkey` is immediately owned by `RegKeyGuard`.
+                let orc = unsafe {
+                    RegOpenKeyExW(root_hkey, sub_key_w.as_ptr(), 0, access, &mut app_hkey)
+                };
+                if orc != ERROR_SUCCESS || app_hkey.is_null() {
+                    continue;
+                }
+                let _app_guard = RegKeyGuard(app_hkey);
+
+                let Some(display_name) = reg_open_key_string(app_hkey, "DisplayName")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                entries.push(InstalledAppEntry {
+                    display_name,
+                    display_version: reg_open_key_string(app_hkey, "DisplayVersion")
+                        .unwrap_or_default(),
+                    publisher: reg_open_key_string(app_hkey, "Publisher").unwrap_or_default(),
+                    install_date: reg_open_key_string(app_hkey, "InstallDate").unwrap_or_default(),
+                    install_location: reg_open_key_string(app_hkey, "InstallLocation")
+                        .unwrap_or_default(),
+                });
+            }
+        }
+
+        if !opened_any {
+            bail!("failed to open Uninstall registry keys (code {last_rc})");
+        }
+        Ok(dedup_and_sort_installed_apps(entries))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Vec::new())
+    }
+}
+
+fn csv_escape_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+/// Format installed applications as RFC-4180 CSV with CRLF endings matching PowerShell `Export-Csv`.
+pub fn format_installed_apps_csv(apps: &[InstalledAppEntry]) -> String {
+    let mut out = String::from(
+        "\"DisplayName\",\"DisplayVersion\",\"Publisher\",\"InstallDate\",\"InstallLocation\"\r\n",
+    );
+    for app in apps {
+        out.push_str(&csv_escape_field(&app.display_name));
+        out.push(',');
+        out.push_str(&csv_escape_field(&app.display_version));
+        out.push(',');
+        out.push_str(&csv_escape_field(&app.publisher));
+        out.push(',');
+        out.push_str(&csv_escape_field(&app.install_date));
+        out.push(',');
+        out.push_str(&csv_escape_field(&app.install_location));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn sanitize_table_cell(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            _ => c,
+        })
+        .collect()
+}
+
+/// Format installed applications as an aligned plain-text table with CRLF endings.
+pub fn format_installed_apps_txt(apps: &[InstalledAppEntry]) -> String {
+    const HEADERS: [&str; 5] = [
+        "DisplayName",
+        "DisplayVersion",
+        "Publisher",
+        "InstallDate",
+        "InstallLocation",
+    ];
+    let mut widths = HEADERS.map(str::len);
+    let rows: Vec<[String; 5]> = apps
+        .iter()
+        .map(|a| {
+            let row = [
+                sanitize_table_cell(&a.display_name),
+                sanitize_table_cell(&a.display_version),
+                sanitize_table_cell(&a.publisher),
+                sanitize_table_cell(&a.install_date),
+                sanitize_table_cell(&a.install_location),
+            ];
+            for (w, cell) in widths.iter_mut().zip(row.iter()) {
+                *w = (*w).max(cell.chars().count());
+            }
+            row
+        })
+        .collect();
+
+    let mut out = String::new();
+    let write_row = |buf: &mut String, cols: [&str; 5], widths: [usize; 5]| {
+        let line = format!(
+            "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {}",
+            cols[0],
+            cols[1],
+            cols[2],
+            cols[3],
+            cols[4],
+            w0 = widths[0],
+            w1 = widths[1],
+            w2 = widths[2],
+            w3 = widths[3],
+        );
+        buf.push_str(line.trim_end());
+        buf.push_str("\r\n");
+    };
+
+    write_row(&mut out, HEADERS, widths);
+    let sep: [String; 5] = widths.map(|w| "-".repeat(w));
+    write_row(
+        &mut out,
+        [
+            sep[0].as_str(),
+            sep[1].as_str(),
+            sep[2].as_str(),
+            sep[3].as_str(),
+            sep[4].as_str(),
+        ],
+        widths,
+    );
+    for row in &rows {
+        write_row(
+            &mut out,
+            [
+                row[0].as_str(),
+                row[1].as_str(),
+                row[2].as_str(),
+                row[3].as_str(),
+                row[4].as_str(),
+            ],
+            widths,
+        );
+    }
+    out
+}
+
 /// Broadcast `WM_SETTINGCHANGE` (e.g. `"Environment"`) once with a 1s abort-if-hung timeout.
 pub fn broadcast_setting_change(area: &str) {
     #[cfg(windows)]
@@ -2525,5 +2854,122 @@ mod tests {
         let long_s = long_p.to_string_lossy();
         assert!(long_s.starts_with(r"\\?\C:\"));
         assert!(!long_s[4..].contains('/'));
+    }
+
+    #[test]
+    fn installed_apps_csv_escapes_quotes_commas_and_preserves_unicode() {
+        let apps = vec![
+            InstalledAppEntry {
+                display_name: "Alpha, \"Pro\"".into(),
+                display_version: "1.2.3".into(),
+                publisher: "Acme, Inc.".into(),
+                install_date: "20261201".into(),
+                install_location: r"C:\Program Files\Alpha".into(),
+            },
+            InstalledAppEntry {
+                display_name: "Công cụ Đạt".into(),
+                display_version: "2.0".into(),
+                publisher: "日本語 Co.".into(),
+                install_date: String::new(),
+                install_location: r"D:\Tools\Đạt".into(),
+            },
+        ];
+
+        let csv = format_installed_apps_csv(&apps);
+        let expected = concat!(
+            "\"DisplayName\",\"DisplayVersion\",\"Publisher\",\"InstallDate\",\"InstallLocation\"\r\n",
+            "\"Alpha, \"\"Pro\"\"\",\"1.2.3\",\"Acme, Inc.\",\"20261201\",\"C:\\Program Files\\Alpha\"\r\n",
+            "\"Công cụ Đạt\",\"2.0\",\"日本語 Co.\",\"\",\"D:\\Tools\\Đạt\"\r\n",
+        );
+        assert_eq!(csv, expected);
+
+        let empty_csv = format_installed_apps_csv(&[]);
+        assert_eq!(
+            empty_csv,
+            "\"DisplayName\",\"DisplayVersion\",\"Publisher\",\"InstallDate\",\"InstallLocation\"\r\n"
+        );
+    }
+
+    #[test]
+    fn installed_apps_txt_aligns_columns_and_sanitizes_control_whitespace() {
+        let apps = vec![
+            InstalledAppEntry {
+                display_name: "7-Zip\n24".into(),
+                display_version: "24.08".into(),
+                publisher: "Igor\tPavlov".into(),
+                install_date: "20260101".into(),
+                install_location: String::new(),
+            },
+            InstalledAppEntry {
+                display_name: "Super Long Application Name".into(),
+                display_version: "1.0".into(),
+                publisher: "Đạt".into(),
+                install_date: "20260102".into(),
+                install_location: r"C:\Apps\Super".into(),
+            },
+        ];
+
+        let txt = format_installed_apps_txt(&apps);
+        assert!(txt.contains("\r\n"));
+        let lines: Vec<&str> = txt.split("\r\n").collect();
+        assert_eq!(lines.len(), 5); // header, separator, 2 rows, trailing empty after final CRLF
+        assert_eq!(lines[4], "");
+        assert!(lines[0].starts_with("DisplayName"));
+        assert!(lines[0].contains("InstallLocation"));
+        assert!(lines[1].starts_with("---"));
+        assert!(lines[2].starts_with("7-Zip 24"));
+        assert!(lines[2].contains("Igor Pavlov"));
+        assert!(lines[3].contains(r"C:\Apps\Super"));
+        // Verify DisplayVersion column starts at identical character offset on header, sep, and rows.
+        let hdr_pos = lines[0].find("DisplayVersion").unwrap();
+        assert_eq!(lines[2].find("24.08").unwrap(), hdr_pos);
+        assert_eq!(lines[3].find("1.0").unwrap(), hdr_pos);
+        // Trailing empty InstallLocation must not leave trailing spaces.
+        assert_eq!(lines[2], lines[2].trim_end());
+
+        let empty_txt = format_installed_apps_txt(&[]);
+        let empty_lines: Vec<&str> = empty_txt.split("\r\n").collect();
+        assert_eq!(empty_lines.len(), 3);
+        assert_eq!(empty_lines[2], "");
+    }
+
+    #[test]
+    fn installed_apps_dedup_and_sort_is_case_insensitive() {
+        let raw = vec![
+            InstalledAppEntry {
+                display_name: "  ".into(),
+                display_version: "0.0".into(),
+                publisher: String::new(),
+                install_date: String::new(),
+                install_location: String::new(),
+            },
+            InstalledAppEntry {
+                display_name: "zeta".into(),
+                display_version: "1.0".into(),
+                publisher: String::new(),
+                install_date: String::new(),
+                install_location: String::new(),
+            },
+            InstalledAppEntry {
+                display_name: " Alpha ".into(),
+                display_version: "2.0".into(),
+                publisher: "First".into(),
+                install_date: String::new(),
+                install_location: String::new(),
+            },
+            InstalledAppEntry {
+                display_name: "alpha".into(),
+                display_version: "3.0".into(),
+                publisher: "Duplicate".into(),
+                install_date: String::new(),
+                install_location: String::new(),
+            },
+        ];
+
+        let sorted = dedup_and_sort_installed_apps(raw);
+        assert_eq!(sorted.len(), 2);
+        assert_eq!(sorted[0].display_name, "Alpha");
+        assert_eq!(sorted[0].publisher, "First");
+        assert_eq!(sorted[1].display_name, "zeta");
     }
 }
