@@ -278,7 +278,7 @@ RustRestore đang bị kẹp từ 3 phía mà chưa có vũ khí độc quyền:
 - [~] Backup mặc định lần đầu trên Windows 11 sạch (có bật OneDrive) **KHÔNG** ghi vào `C:\...\Documents`, **KHÔNG** tự backup đệ quy, và **cảnh báo rõ** mọi file OneDrive dehydrated bị bỏ qua *(code done & unit-tested; chờ smoke test trên Windows 11 thật)*.
 - [~] Mở đồng thời 2 instance (hoặc GUI + `--auto-backup`) lên cùng 1 `backup_root` → instance thứ 2 từ chối sạch bằng lock error rõ ràng *(code done; Windows CI unit tests PASS)*.
 - [~] Test thực tế restore Scoop package từ bucket `extras` trên máy sạch → tự add bucket & cài thành công *(code done; chờ smoke test trên Windows)*.
-- [x] `cargo deny check`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` đều xanh trên CI *(Wave 5 run `53284063091`, commit `eec0735`: Windows `189/189` tests, `fmt`, `clippy -D warnings`, binary `13,510,656 bytes`; strict Linux `cargo-deny` `38s` zero warnings)*.
+- [x] `cargo deny check`, `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked` đều xanh trên CI *(Wave 6 run `53286911475`, commit `f1f3329`: Windows `189/189` tests, `fmt`, `clippy -D warnings`, binary `13,514,752 bytes`; strict Linux `cargo-deny` `40s` zero warnings)*.
 - [ ] Release có chữ ký số miễn phí (Ed25519 offline key do chủ repo sinh; optional SignPath OSS sau này) và đã test kịch bản fail-closed khi `SHA256SUMS.txt` + `.zip` cùng bị sửa giả mạo.
 - [x] `src/crypto.rs` bind header vào AAD (`RRBAK003`) và reject `iterations < 100_000` (Windows CI unit tests PASS).
 - [x] Đã xóa sạch dead `WM_APP_WORKER`/`PostMessageW` và `worker-relay` thread.
