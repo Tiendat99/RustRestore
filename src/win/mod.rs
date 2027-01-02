@@ -47,8 +47,6 @@ impl Drop for TempDirGuard {
     }
 }
 
-/// Replace characters disallowed in Windows filenames and trim trailing spaces/dots.
-
 /// Convert a Rust `&str` to a NUL-terminated UTF-16 vector for Win32 `*W` APIs.
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()

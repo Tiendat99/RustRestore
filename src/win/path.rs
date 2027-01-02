@@ -9,8 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 
 use super::registry::reg_query_string;
-use super::{from_wide_buf, to_wide, TEMP_SEQ};
+use super::{to_wide, TEMP_SEQ};
 
+/// Replace characters disallowed in Windows filenames and trim trailing spaces/dots.
 pub fn safe_file_stem(name: &str) -> String {
     let replaced: String = name
         .chars()
