@@ -7,7 +7,7 @@ use anyhow::{bail, Result};
 use super::{AppDataChoice, BackupOptions, CustomChoice};
 use crate::fs_ops::{is_reparse_point, is_same_or_inside, probe_path, CACHE_DIR_EXCLUDES};
 use crate::i18n::{tr, Lang, K};
-use crate::targets::{BackupItem, ItemStrategy, ManifestEntry};
+use crate::targets::{find_steam_dir, BackupItem, ItemStrategy, ManifestEntry};
 use crate::win::{appdata_local, appdata_roaming, find_running_processes, CancelToken};
 
 const LOCAL_APPDATA_SYSTEM_SKIP: &[&str] = &[
@@ -107,7 +107,7 @@ pub fn scan_appdata_choices_cancellable(cancel: Option<&CancelToken>) -> Vec<App
     choices
 }
 
-fn sub_entry_names(set: &HashSet<String>) -> HashSet<String> {
+pub(super) fn sub_entry_names(set: &HashSet<String>) -> HashSet<String> {
     set.iter()
         .filter_map(|k| k.strip_prefix("entry::"))
         .map(str::to_string)
@@ -244,7 +244,7 @@ fn normalize_abs_key(path: &Path) -> String {
     stripped.trim_end_matches('\\').to_ascii_lowercase()
 }
 
-fn relative_exclude_key(src: &Path, target: &Path) -> Option<String> {
+pub(super) fn relative_exclude_key(src: &Path, target: &Path) -> Option<String> {
     if !is_same_or_inside(target, src) || is_same_or_inside(src, target) {
         return None;
     }

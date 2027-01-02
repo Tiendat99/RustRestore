@@ -2,18 +2,23 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::lock::STALE_LOCK_AGE_SECS;
+use super::lock::{current_epoch_secs, STALE_LOCK_AGE_SECS};
 use super::preflight::{
     builtin_subkeys_with_self_excludes, check_self_backup_guard, compute_selection_fingerprint,
+    relative_exclude_key, self_exclude_for_source,
 };
 use super::*;
-use crate::crypto::{decrypt_snapshot_archive, ENCRYPTED_ARCHIVE_FILE};
+use crate::crypto::{
+    decrypt_snapshot_archive, decrypt_snapshot_archive_filtered, ENCRYPTED_ARCHIVE_FILE,
+};
+use crate::discovery::save_manifest;
 use crate::fs_ops::CopyStats;
 use crate::targets::{
-    EntryKind, ItemStrategy, Manifest, ManifestEntry, OutcomeStatus, MANIFEST_FILE,
+    build_builtin_items, execute_dynamic_restore_with_ctx, EntryKind, ItemStrategy, Manifest,
+    ManifestEntry, OutcomeStatus, MANIFEST_FILE,
 };
 use crate::theme::CellTone;
-use crate::win::safe_file_stem;
+use crate::win::{read_text_no_bom, safe_file_stem};
 
 fn sample_manifest_entry(id: &str, restorable: bool, needs_admin: bool) -> ManifestEntry {
     ManifestEntry {

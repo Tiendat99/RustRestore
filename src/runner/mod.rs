@@ -9,11 +9,13 @@ mod workers;
 mod tests;
 
 pub use backup::run_backup_sync;
+#[cfg(test)]
 pub use lock::{BackupLockGuard, BACKUP_LOCK_FILE};
+#[cfg(test)]
+pub use preflight::required_backup_free_bytes;
 pub use preflight::{
-    required_backup_free_bytes, required_restore_temp_bytes, running_restore_processes,
-    scan_appdata_choices, scan_appdata_choices_cancellable, ENCRYPTED_RESTORE_TEMP_MARGIN_BYTES,
-    MIN_BACKUP_FREE_BYTES,
+    required_restore_temp_bytes, running_restore_processes, scan_appdata_choices,
+    ENCRYPTED_RESTORE_TEMP_MARGIN_BYTES, MIN_BACKUP_FREE_BYTES,
 };
 pub use restore::{spawn_restore_worker, spawn_snapshot_crypto_worker};
 pub use verify::{estimate_backup_dry_run, verify_snapshot_dir};

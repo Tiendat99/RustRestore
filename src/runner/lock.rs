@@ -12,7 +12,7 @@ pub struct BackupLockGuard {
     path: PathBuf,
 }
 
-fn current_epoch_secs() -> u64 {
+pub(super) fn current_epoch_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

@@ -9,8 +9,8 @@ use anyhow::{bail, Context, Result};
 use super::lock::{BackupLockGuard, InProgressMarker};
 use super::preflight::{
     builtin_subkeys_with_self_excludes, check_cancelled, check_self_backup_guard,
-    compute_selection_fingerprint, required_backup_free_bytes, self_exclude_for_source,
-    stable_path_hash,
+    compute_selection_fingerprint, relative_exclude_key, required_backup_free_bytes,
+    self_exclude_for_source, stable_path_hash, sub_entry_names,
 };
 use super::verify::estimate_selection_bytes;
 use super::{stats_to_outcome_lang, status_tag, BackupOptions, BackupSelection};
