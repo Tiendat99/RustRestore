@@ -9,13 +9,13 @@ use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMen
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    h_flex, v_flex, v_virtual_list, ActiveTheme as _, Disableable as _, Icon, Selectable as _,
-    Sizable as _, StyledExt as _, TitleBar,
+    h_flex, v_flex, v_virtual_list, ActiveTheme as _, Disableable as _, Selectable as _,
+    Sizable as _, StyledExt as _,
 };
 use gpui_kit::gpui::{
-    div, img, prelude::FluentBuilder as _, px, size, Anchor, AnyElement, ClickEvent, Context,
-    ExternalPaths, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, size, Anchor, ClickEvent, Context, ExternalPaths,
+    InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Size,
+    StatefulInteractiveElement as _, Styled as _,
 };
 use std::rc::Rc;
 

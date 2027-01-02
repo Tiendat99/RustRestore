@@ -3,20 +3,14 @@ use crate::ui::state::RustRestoreApp;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    h_flex, v_flex, v_virtual_list, ActiveTheme as _, Disableable as _, Icon, Sizable as _,
-    StyledExt as _, TitleBar,
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
 };
-use gpui_kit::gpui::{
-    div, img, prelude::px, size, Anchor, AnyElement, ClickEvent, Context, ExternalPaths, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, Window,
-};
+use gpui_kit::gpui::{div, px, Context, IntoElement, ParentElement as _, Styled as _};
 
 impl RustRestoreApp {
     pub(super) fn render_auto_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {

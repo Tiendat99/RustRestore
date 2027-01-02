@@ -7,6 +7,7 @@ use crate::ui::modals::{
     open_packages_picker_dialog, open_text_viewer_dialog, DialogTone,
 };
 use crate::ui::state::RustRestoreApp;
+use crate::updater::CURRENT_VERSION;
 use crate::win::CancelToken;
 use gpui_kit::gpui::{Context, Window};
 

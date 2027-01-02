@@ -12,6 +12,7 @@ use super::{
 };
 use crate::i18n::{tr, Lang, K};
 use crate::theme::CellTone;
+use crate::updater::CURRENT_VERSION;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -26,9 +27,9 @@ use gpui_kit::component::{
     Sizable as _, StyledExt as _, TitleBar,
 };
 use gpui_kit::gpui::{
-    div, img, prelude::FluentBuilder as _, px, size, Anchor, AnyElement, ClickEvent, Context,
-    ExternalPaths, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Window,
+    div, img, prelude::FluentBuilder as _, px, size, Anchor, AnyElement, Context, ExternalPaths,
+    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, Size, Styled as _,
+    Window,
 };
 use std::rc::Rc;
 

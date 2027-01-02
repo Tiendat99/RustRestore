@@ -11,12 +11,12 @@ use gpui_kit::component::select::Select;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
     h_flex, v_flex, v_virtual_list, ActiveTheme as _, Disableable as _, Icon, Sizable as _,
-    StyledExt as _, TitleBar,
+    StyledExt as _,
 };
 use gpui_kit::gpui::{
-    div, img, prelude::FluentBuilder as _, px, size, Anchor, AnyElement, ClickEvent, Context,
-    ExternalPaths, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, Size, StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px, size, Anchor, ClickEvent, Context,
+    InteractiveElement as _, IntoElement, ParentElement as _, Size,
+    StatefulInteractiveElement as _, Styled as _,
 };
 use std::rc::Rc;
 
