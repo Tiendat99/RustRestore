@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::crypto::ENCRYPTED_ARCHIVE_FILE;
-use crate::fs_ops::{dir_size, format_bytes, is_reparse_point};
+use crate::fs_ops::{dir_size, format_bytes, is_reparse_point, is_same_or_inside};
 use crate::i18n::{
     builtin_item_texts, category_label, fmt_cmp_added_hdr, fmt_cmp_removed_hdr, fmt_cmp_snap_line,
     fmt_cmp_summary_line, fmt_combo_snapshot, fmt_encrypted_subdir, fmt_pkg_count_note, tr, Lang,
@@ -261,12 +261,188 @@ pub fn clean_root_input(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+fn windows_drive_letter(path: &Path) -> Option<u8> {
+    let s = path.to_string_lossy();
+    let trimmed = s
+        .strip_prefix(r"\\?\")
+        .or_else(|| s.strip_prefix("//?/"))
+        .unwrap_or(&s);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(bytes[0].to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn is_unc_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let norm = s.replace('/', "\\");
+    norm.starts_with(r"\\?\UNC\") || (norm.starts_with(r"\\") && !norm.starts_with(r"\\?\"))
+}
+
+fn os_drive_letter() -> Option<u8> {
+    for var in ["SystemDrive", "WINDIR", "SystemRoot"] {
+        if let Some(val) = env::var_os(var) {
+            if let Some(letter) = windows_drive_letter(Path::new(&val)) {
+                return Some(letter);
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        Some(b'C')
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn is_same_drive_with_os(path: &Path, os_drive: Option<u8>) -> bool {
+    if path.as_os_str().is_empty() || is_unc_path(path) {
+        return false;
+    }
+    if let Some(drive) = windows_drive_letter(path) {
+        return os_drive.is_some_and(|os| drive == os);
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(cwd) = env::current_dir() {
+            if let Some(drive) = windows_drive_letter(&cwd) {
+                return os_drive.is_some_and(|os| drive == os);
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `path` resides on the OS drive (`%SystemDrive%`, typically `C:\`).
+pub fn is_same_drive_as_os(path: &Path) -> bool {
+    is_same_drive_with_os(path, os_drive_letter())
+}
+
+/// Returns `true` when any path segment matches a known cloud-synced folder root
+/// (OneDrive, Dropbox, Google Drive / My Drive, iCloud, Mega, Nextcloud, ownCloud, Box Sync).
+pub fn is_cloud_synced_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.split(['\\', '/']).any(|seg| {
+        let low = seg.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return false;
+        }
+        if low == "onedrive" || low.starts_with("onedrive - ") || low.starts_with("onedrive-") {
+            return true;
+        }
+        if low == "dropbox" || low.starts_with("dropbox (") {
+            return true;
+        }
+        matches!(
+            low.as_str(),
+            "google drive"
+                | "googledrive"
+                | "my drive"
+                | "icloud"
+                | "icloud drive"
+                | "mega"
+                | "nextcloud"
+                | "owncloud"
+                | "box sync"
+        )
+    })
+}
+
+/// Pure selector for the default backup fallback folder when the exe directory does not
+/// already contain snapshots. Prefers the first non-cloud data drive, then `local_appdata`
+/// (if outside `docs_dir` and cloud folders), then `system_drive_root\RustRestore Backups`.
+pub fn select_default_backup_fallback_from<I>(
+    data_drives: I,
+    local_appdata: &Path,
+    docs_dir: Option<&Path>,
+    system_drive_root: Option<&Path>,
+) -> PathBuf
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    for drive in data_drives {
+        if !drive.as_os_str().is_empty() && !is_cloud_synced_path(&drive) {
+            return drive.join("RustRestore Backups");
+        }
+    }
+    let local_candidate = local_appdata.join("RustRestore Backups");
+    let inside_docs = docs_dir.is_some_and(|d| is_same_or_inside(&local_candidate, d));
+    if !is_cloud_synced_path(&local_candidate) && !inside_docs {
+        return local_candidate;
+    }
+    if let Some(sys_root) = system_drive_root {
+        return sys_root.join("RustRestore Backups");
+    }
+    local_candidate
+}
+
+#[cfg(windows)]
+fn list_writable_data_drives() -> Vec<PathBuf> {
+    use std::fs::OpenOptions;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    const DRIVE_FIXED: u32 = 3;
+    let mut out = Vec::new();
+    for letter in b'D'..=b'Z' {
+        let root_str = format!(r"{}:\", letter as char);
+        let root_w = crate::win::to_wide(&root_str);
+        // SAFETY: `root_w` is NUL-terminated.
+        let dtype = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+        if dtype != DRIVE_FIXED {
+            continue;
+        }
+        let root = PathBuf::from(&root_str);
+        if is_same_drive_as_os(&root) || is_cloud_synced_path(&root) {
+            continue;
+        }
+        let existing_sub = root.join("RustRestore Backups");
+        let probe_dir = if existing_sub.is_dir() {
+            existing_sub
+        } else {
+            root.clone()
+        };
+        let probe = probe_dir.join(format!(".rr_drive_probe_{}", std::process::id()));
+        let writable = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .is_ok();
+        if writable {
+            let _ = fs::remove_file(&probe);
+            out.push(root);
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn list_writable_data_drives() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+fn pick_default_backup_fallback() -> PathBuf {
+    let data_drives = list_writable_data_drives();
+    let local_appdata = crate::win::appdata_local();
+    let docs_dir = crate::win::shell_folder("Personal", "Documents");
+    let sys_drive = os_drive_letter().map(|d| PathBuf::from(format!(r"{}:\", d as char)));
+    select_default_backup_fallback_from(
+        data_drives,
+        &local_appdata,
+        Some(&docs_dir),
+        sys_drive.as_deref(),
+    )
+}
+
 pub fn resolve_default_backup_root() -> PathBuf {
     let exe = env::current_exe().ok();
     let exe_dir = exe.as_deref().and_then(Path::parent);
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let docs_backup = crate::win::shell_folder("Personal", "Documents").join("RustRestore Backups");
-    resolve_default_backup_root_from(exe_dir, &docs_backup, &cwd)
+    let fallback = pick_default_backup_fallback();
+    resolve_default_backup_root_from(exe_dir, &fallback, &cwd)
 }
 
 pub fn resolve_default_backup_root_from(
@@ -1389,5 +1565,112 @@ mod tests {
             Some(r"D:\NewTools")
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn is_same_drive_with_os_handles_drives_long_prefix_and_unc() {
+        assert!(is_same_drive_with_os(
+            Path::new(r"C:\Users\Admin\Documents"),
+            Some(b'C')
+        ));
+        assert!(is_same_drive_with_os(
+            Path::new(r"c:/Backups/Snap"),
+            Some(b'C')
+        ));
+        assert!(is_same_drive_with_os(
+            Path::new(r"\\?\C:\RustRestore Backups"),
+            Some(b'C')
+        ));
+        assert!(!is_same_drive_with_os(
+            Path::new(r"D:\RustRestore Backups"),
+            Some(b'C')
+        ));
+        assert!(is_same_drive_with_os(Path::new(r"D:\Backups"), Some(b'D')));
+        assert!(!is_same_drive_with_os(
+            Path::new(r"\\server\share\Backups"),
+            Some(b'C')
+        ));
+        assert!(!is_same_drive_with_os(
+            Path::new(r"\\?\UNC\server\share\Backups"),
+            Some(b'C')
+        ));
+        assert!(!is_same_drive_with_os(Path::new(""), Some(b'C')));
+        assert!(!is_same_drive_with_os(Path::new(r"C:\Backups"), None));
+    }
+
+    #[test]
+    fn is_cloud_synced_path_detects_common_providers_without_false_positives() {
+        for p in [
+            r"C:\Users\Admin\OneDrive\Documents",
+            r"C:\Users\Admin\OneDrive - Contoso\Backups",
+            r"C:\Users\Admin\OneDrive-Work\Backups",
+            r"D:\Dropbox\RustRestore Backups",
+            r"C:\Users\Alice\Dropbox (Personal)\Backups",
+            r"G:\My Drive\Backups",
+            r"C:\Users\Bob\Google Drive\Backups",
+            r"C:\Users\Bob\GoogleDrive\Backups",
+            r"C:\Users\Bob\iCloudDrive\iCloud\Backups",
+            r"C:\Users\Bob\iCloud Drive\Backups",
+            r"D:\MEGA\Backups",
+            r"D:\Nextcloud\Backups",
+            r"D:\ownCloud\Backups",
+            r"C:\Users\Bob\Box Sync\Backups",
+        ] {
+            assert!(is_cloud_synced_path(Path::new(p)), "expected cloud: {p}");
+        }
+        for p in [
+            r"D:\RustRestore Backups",
+            r"C:\Users\Admin\AppData\Local\RustRestore Backups",
+            r"C:\Users\Admin\Documents\Backups",
+            r"D:\OneDriveTemp\Backups",
+            r"D:\MyMegaProject\Backups",
+        ] {
+            assert!(!is_cloud_synced_path(Path::new(p)), "unexpected cloud: {p}");
+        }
+    }
+
+    #[test]
+    fn select_default_backup_fallback_avoids_documents_and_cloud() {
+        // Prefers first non-cloud secondary drive.
+        let picked = select_default_backup_fallback_from(
+            [
+                PathBuf::from(r"D:\OneDrive"),
+                PathBuf::from(r"E:\"),
+                PathBuf::from(r"F:\"),
+            ],
+            Path::new(r"C:\Users\Admin\AppData\Local"),
+            Some(Path::new(r"C:\Users\Admin\Documents")),
+            Some(Path::new(r"C:\")),
+        );
+        assert_eq!(picked, PathBuf::from(r"E:\RustRestore Backups"));
+
+        // Falls back to LOCALAPPDATA (outside Documents) when no secondary drive exists.
+        let local_pick = select_default_backup_fallback_from(
+            std::iter::empty(),
+            Path::new(r"C:\Users\Admin\AppData\Local"),
+            Some(Path::new(r"C:\Users\Admin\Documents")),
+            Some(Path::new(r"C:\")),
+        );
+        assert_eq!(
+            local_pick,
+            PathBuf::from(r"C:\Users\Admin\AppData\Local\RustRestore Backups")
+        );
+
+        // Falls back to system drive root if LOCALAPPDATA itself is redirected into Documents or OneDrive.
+        let docs_redirect = select_default_backup_fallback_from(
+            std::iter::empty(),
+            Path::new(r"C:\Users\Admin\Documents\RedirectedLocal"),
+            Some(Path::new(r"C:\Users\Admin\Documents")),
+            Some(Path::new(r"C:\")),
+        );
+        assert_eq!(docs_redirect, PathBuf::from(r"C:\RustRestore Backups"));
+
+        let cloud_redirect = select_default_backup_fallback_from(
+            std::iter::empty(),
+            Path::new(r"C:\Users\Admin\OneDrive - Contoso\Local"),
+            Some(Path::new(r"C:\Users\Admin\Documents")),
+            Some(Path::new(r"C:\")),
+        );
+        assert_eq!(cloud_redirect, PathBuf::from(r"C:\RustRestore Backups"));
     }
 }

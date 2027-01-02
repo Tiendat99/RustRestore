@@ -48,11 +48,7 @@ impl ScheduleFrequency {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct SavedAppData {
-    pub scope_roaming: bool,
-    pub folder: String,
-}
+pub use crate::i18n::SavedAppDataPref as SavedAppData;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct AutoBackupConfig {
@@ -184,6 +180,41 @@ pub fn load_auto_config(path: &Path) -> Result<AutoBackupConfig> {
     Ok(cfg)
 }
 
+fn validate_task_arg_path(path: &Path, label: &str) -> Result<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("{label} path is empty");
+    }
+    if trimmed.contains('"') || trimmed.chars().any(|c| c.is_control()) {
+        bail!("{label} path contains invalid characters: {trimmed}");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Returns a warning if the executable appears to run from a volatile folder
+/// (`\Downloads\` or `\Temp\`) where moving or cleaning files will silently
+/// break a registered Windows Scheduled Task.
+pub fn warn_if_volatile_portable_path(exe_path: &Path) -> Option<&'static str> {
+    let norm = exe_path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if norm.contains("\\downloads\\") {
+        Some("Rust Restore is running from a Downloads folder. Moving or clearing Downloads will break the scheduled task.")
+    } else if norm.contains("\\temp\\") {
+        Some("Rust Restore is running from a Temp folder. Windows cleanup may delete it and break the scheduled task.")
+    } else {
+        None
+    }
+}
+
+/// Registers (or overwrites) the Windows Scheduled Task for unattended backups.
+///
+/// Note: Windows Task Scheduler stores absolute paths for `exe_path` and
+/// `config_path`. If this portable executable is moved or run from a removable
+/// drive whose letter changes, re-save the schedule to update the task.
+/// Elevated (`/RL HIGHEST`) privileges are applied only when saved as Admin.
 pub fn register_scheduled_task_with_day_lang(
     exe_path: &Path,
     config_path: &Path,
@@ -193,17 +224,21 @@ pub fn register_scheduled_task_with_day_lang(
     lang: Lang,
 ) -> Result<String> {
     let valid_time = validate_hhmm_lang(time_hhmm, lang)?;
+    let exe_arg = validate_task_arg_path(exe_path, "Executable")?;
+    let cfg_arg = validate_task_arg_path(config_path, "Config")?;
+    if !exe_path.is_file() {
+        bail!("Executable path does not exist: {exe_arg}");
+    }
+    if !config_path.is_file() {
+        bail!("Config path does not exist: {cfg_arg}");
+    }
     let day_norm = match weekly_day.trim().to_ascii_uppercase().as_str() {
         "MON" | "TUE" | "WED" | "THU" | "FRI" | "SAT" | "SUN" => {
             weekly_day.trim().to_ascii_uppercase()
         }
         _ => "SUN".to_string(),
     };
-    let tr_cmd = format!(
-        "\"{}\" --auto-backup --config \"{}\"",
-        exe_path.display().to_string().replace('"', ""),
-        config_path.display().to_string().replace('"', "")
-    );
+    let tr_cmd = format!("\"{exe_arg}\" --auto-backup --config \"{cfg_arg}\"");
 
     let mut args = vec![
         "/Create".to_string(),
@@ -695,5 +730,35 @@ mod tests {
             }
             assert_eq!(validate_hhmm_lang("08:05", lang).unwrap(), "08:05");
         }
+    }
+
+    #[test]
+    fn warn_if_volatile_portable_path_detects_downloads_and_temp() {
+        assert!(warn_if_volatile_portable_path(Path::new(
+            r"C:\Users\dev\Downloads\RustRestore.exe"
+        ))
+        .is_some());
+        assert!(warn_if_volatile_portable_path(Path::new(
+            r"C:\Users\dev\AppData\Local\Temp\rr.exe"
+        ))
+        .is_some());
+        assert!(warn_if_volatile_portable_path(Path::new("/home/dev/downloads/rr")).is_some());
+        assert!(warn_if_volatile_portable_path(Path::new(r"D:\Tools\RustRestore.exe")).is_none());
+        assert!(
+            warn_if_volatile_portable_path(Path::new(r"D:\Downloads_Archive\RustRestore.exe"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn validate_task_arg_path_rejects_quotes_control_and_empty() {
+        assert!(validate_task_arg_path(Path::new(""), "Executable").is_err());
+        assert!(validate_task_arg_path(Path::new("   "), "Config").is_err());
+        assert!(validate_task_arg_path(Path::new(r#"C:\bad"path\rr.exe"#), "Executable").is_err());
+        assert!(validate_task_arg_path(Path::new("C:\\bad\npath\\rr.exe"), "Config").is_err());
+        assert_eq!(
+            validate_task_arg_path(Path::new(r"D:\Tools\Rust Restore.exe"), "Executable").unwrap(),
+            r"D:\Tools\Rust Restore.exe"
+        );
     }
 }

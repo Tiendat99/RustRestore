@@ -1,0 +1,36 @@
+{
+    "version": "3.3.3",
+    "description": "Standalone Windows backup & restore GUI/CLI for user folders, browsers, dev configs, system settings, and Winget/Scoop/Chocolatey package lists.",
+    "homepage": "https://github.com/Tiendat99/RustRestore",
+    "license": "MIT",
+    "notes": "DRAFT TEMPLATE — replace <SHA256_OF_ZIP> with the real lowercase SHA-256 checksum of RUST-RESTORE-win64-portable.zip from GitHub Releases before submitting.",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/Tiendat99/RustRestore/releases/download/v3.3.3/RUST-RESTORE-win64-portable.zip",
+            "hash": "<SHA256_OF_ZIP>"
+        }
+    },
+    "bin": [
+        [
+            "Rust Restore.exe",
+            "rust-restore"
+        ]
+    ],
+    "shortcuts": [
+        [
+            "Rust Restore.exe",
+            "Rust Restore"
+        ]
+    ],
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/Tiendat99/RustRestore/releases/download/v$version/RUST-RESTORE-win64-portable.zip",
+                "hash": {
+                    "url": "https://github.com/Tiendat99/RustRestore/releases/download/v$version/SHA256SUMS.txt"
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,29 @@
+[package]
+name = "rust-restore-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.rust-restore]
+path = ".."
+
+[[bin]]
+name = "fuzz_crypto_reader"
+path = "fuzz_targets/fuzz_crypto_reader.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_win_path_validators"
+path = "fuzz_targets/fuzz_win_path_validators.rs"
+doc = false
+
+[[bin]]
+name = "fuzz_cli_parsers"
+path = "fuzz_targets/fuzz_cli_parsers.rs"
+doc = false

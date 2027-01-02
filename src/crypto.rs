@@ -22,9 +22,14 @@ use crate::fs_ops::is_reparse_point;
 use crate::win::{to_long_path, to_wide, validate_safe_rel_path, CancelToken};
 
 pub const ENCRYPTED_ARCHIVE_FILE: &str = "snapshot.rrbak";
-const FILE_MAGIC: &[u8; 8] = b"RRBAK002";
+const FILE_MAGIC: &[u8; 8] = b"RRBAK002"; // legacy v2 (read-compatible; chunk AAD omits file header)
+const FILE_MAGIC_V3: &[u8; 8] = b"RRBAK003"; // current v3 (binds full 44-byte header into chunk AAD)
 const STREAM_MAGIC: &[u8; 8] = b"RRARC001";
+const FILE_HEADER_LEN: usize = 44; // magic(8) + flags(4) + iterations(4) + salt(16) + base_nonce(12)
+const HEADER_FLAGS_MSZIP_OPTIONAL: u32 = 1; // flags: per-chunk MSZIP optional
 pub const PBKDF2_ITERATIONS: u32 = 600_000;
+pub const MIN_PBKDF2_ITERATIONS: u32 = 100_000;
+pub const MAX_PBKDF2_ITERATIONS: u32 = 2_000_000;
 const CHUNK_MAX_PLAIN: usize = 4 * 1024 * 1024; // 4 MiB per authenticated chunk
 const MAX_STORED_CHUNK: usize = CHUNK_MAX_PLAIN + 1024 * 1024;
 const SKIP_TOP_FILES: &[&str] = &[
@@ -34,6 +39,7 @@ const SKIP_TOP_FILES: &[&str] = &[
     "snapshot.rrbak.tmp",
     ".backup_in_progress",
     ".inc_staging",
+    ".rr.lock",
 ];
 
 #[derive(Debug, Default, Clone)]
@@ -415,6 +421,22 @@ fn derive_chunk_nonce(base: &[u8; 12], chunk_index: u64) -> [u8; 12] {
     out
 }
 
+fn build_file_header(
+    magic: &[u8; 8],
+    flags: u32,
+    iterations: u32,
+    salt: &[u8; 16],
+    base_nonce: &[u8; 12],
+) -> [u8; FILE_HEADER_LEN] {
+    let mut header = [0u8; FILE_HEADER_LEN];
+    header[0..8].copy_from_slice(magic);
+    header[8..12].copy_from_slice(&flags.to_le_bytes());
+    header[12..16].copy_from_slice(&iterations.to_le_bytes());
+    header[16..32].copy_from_slice(salt);
+    header[32..44].copy_from_slice(base_nonce);
+    header
+}
+
 fn build_chunk_aad(
     chunk_index: u64,
     is_final: u8,
@@ -431,6 +453,26 @@ fn build_chunk_aad(
     aad
 }
 
+fn build_chunk_aad_v3(
+    header: &[u8; FILE_HEADER_LEN],
+    chunk_index: u64,
+    is_final: u8,
+    compressed: u8,
+    plain_len: u32,
+    stored_len: u32,
+) -> [u8; FILE_HEADER_LEN + 18] {
+    let mut aad = [0u8; FILE_HEADER_LEN + 18];
+    aad[..FILE_HEADER_LEN].copy_from_slice(header);
+    aad[FILE_HEADER_LEN..].copy_from_slice(&build_chunk_aad(
+        chunk_index,
+        is_final,
+        compressed,
+        plain_len,
+        stored_len,
+    ));
+    aad
+}
+
 struct ZeroizeBufGuard<'a>(&'a mut [u8]);
 impl Drop for ZeroizeBufGuard<'_> {
     fn drop(&mut self) {
@@ -442,6 +484,7 @@ struct ChunkEncryptWriter<W: Write> {
     inner: Option<W>,
     key: AesGcmKey,
     compressor: Option<CompressorGuard>,
+    header_aad: Option<[u8; FILE_HEADER_LEN]>,
     base_nonce: [u8; 12],
     chunk_index: u64,
     buf: Vec<u8>,
@@ -454,23 +497,42 @@ impl<W: Write> Drop for ChunkEncryptWriter<W> {
 }
 
 impl<W: Write> ChunkEncryptWriter<W> {
-    fn create_with_iterations(mut inner: W, password: &str, iterations: u32) -> Result<Self> {
+    fn create_with_iterations(inner: W, password: &str, iterations: u32) -> Result<Self> {
+        Self::create_inner(inner, password, iterations, true)
+    }
+
+    #[cfg(test)]
+    fn create_legacy_v2_with_iterations(inner: W, password: &str, iterations: u32) -> Result<Self> {
+        Self::create_inner(inner, password, iterations, false)
+    }
+
+    fn create_inner(mut inner: W, password: &str, iterations: u32, is_v3: bool) -> Result<Self> {
+        if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&iterations) {
+            bail!(
+                "Invalid KDF iteration count {iterations} (must be {MIN_PBKDF2_ITERATIONS}..={MAX_PBKDF2_ITERATIONS})"
+            );
+        }
         let mut salt = [0u8; 16];
         let mut base_nonce = [0u8; 12];
         random_bytes(&mut salt)?;
         random_bytes(&mut base_nonce)?;
 
         let key = AesGcmKey::derive(password, &salt, iterations)?;
-        inner.write_all(FILE_MAGIC)?;
-        inner.write_all(&1u32.to_le_bytes())?; // flags: per-chunk MSZIP optional
-        inner.write_all(&iterations.to_le_bytes())?;
-        inner.write_all(&salt)?;
-        inner.write_all(&base_nonce)?;
+        let magic = if is_v3 { FILE_MAGIC_V3 } else { FILE_MAGIC };
+        let header = build_file_header(
+            magic,
+            HEADER_FLAGS_MSZIP_OPTIONAL,
+            iterations,
+            &salt,
+            &base_nonce,
+        );
+        inner.write_all(&header)?;
 
         Ok(Self {
             inner: Some(inner),
             key,
             compressor: CompressorGuard::create_mszip(),
+            header_aad: if is_v3 { Some(header) } else { None },
             base_nonce,
             chunk_index: 0,
             buf: Vec::with_capacity(CHUNK_MAX_PLAIN),
@@ -489,14 +551,32 @@ impl<W: Write> ChunkEncryptWriter<W> {
         let stored_len = payload.len() as u32;
         let final_flag = u8::from(is_final);
         let nonce = derive_chunk_nonce(&self.base_nonce, self.chunk_index);
-        let aad = build_chunk_aad(
-            self.chunk_index,
-            final_flag,
-            compressed_flag,
-            plain_len,
-            stored_len,
-        );
-        let enc_res = self.key.encrypt_chunk(&nonce, &aad, payload);
+        let v2_aad;
+        let v3_aad;
+        let aad: &[u8] = match &self.header_aad {
+            Some(hdr) => {
+                v3_aad = build_chunk_aad_v3(
+                    hdr,
+                    self.chunk_index,
+                    final_flag,
+                    compressed_flag,
+                    plain_len,
+                    stored_len,
+                );
+                &v3_aad
+            }
+            None => {
+                v2_aad = build_chunk_aad(
+                    self.chunk_index,
+                    final_flag,
+                    compressed_flag,
+                    plain_len,
+                    stored_len,
+                );
+                &v2_aad
+            }
+        };
+        let enc_res = self.key.encrypt_chunk(&nonce, aad, payload);
         if let Some(ref mut c) = owned_comp {
             zeroize_bytes(c);
         }
@@ -579,6 +659,7 @@ struct ChunkDecryptReader<R: Read> {
     inner: R,
     key: AesGcmKey,
     decompressor: DecompressorGuard,
+    header_aad: Option<[u8; FILE_HEADER_LEN]>,
     base_nonce: [u8; 12],
     chunk_index: u64,
     plain_buf: Vec<u8>,
@@ -594,28 +675,34 @@ impl<R: Read> Drop for ChunkDecryptReader<R> {
 
 impl<R: Read> ChunkDecryptReader<R> {
     fn open(mut inner: R, password: &str) -> Result<Self> {
-        let mut magic = [0u8; 8];
+        let mut header = [0u8; FILE_HEADER_LEN];
         inner
-            .read_exact(&mut magic)
+            .read_exact(&mut header)
             .context("Failed to read encrypted archive header")?;
-        if &magic != FILE_MAGIC {
+
+        let magic = &header[0..8];
+        let is_v3 = if magic == FILE_MAGIC_V3 {
+            true
+        } else if magic == FILE_MAGIC {
+            false
+        } else {
             bail!("Unsupported or corrupted encrypted snapshot header");
+        };
+
+        let flags = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+        if flags != HEADER_FLAGS_MSZIP_OPTIONAL {
+            bail!("Unsupported or corrupted archive header flags: {flags}");
         }
 
-        let mut u32_buf = [0u8; 4];
-        inner.read_exact(&mut u32_buf)?;
-        let _flags = u32::from_le_bytes(u32_buf);
-
-        inner.read_exact(&mut u32_buf)?;
-        let iterations = u32::from_le_bytes(u32_buf);
-        if iterations == 0 || iterations > 5_000_000 {
+        let iterations = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+        if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&iterations) {
             bail!("Invalid KDF iteration count in archive");
         }
 
         let mut salt = [0u8; 16];
+        salt.copy_from_slice(&header[16..32]);
         let mut base_nonce = [0u8; 12];
-        inner.read_exact(&mut salt)?;
-        inner.read_exact(&mut base_nonce)?;
+        base_nonce.copy_from_slice(&header[32..44]);
 
         let key = AesGcmKey::derive(password, &salt, iterations)?;
         let decompressor = DecompressorGuard::create_mszip()?;
@@ -623,6 +710,7 @@ impl<R: Read> ChunkDecryptReader<R> {
             inner,
             key,
             decompressor,
+            header_aad: if is_v3 { Some(header) } else { None },
             base_nonce,
             chunk_index: 0,
             plain_buf: Vec::new(),
@@ -656,14 +744,32 @@ impl<R: Read> ChunkDecryptReader<R> {
             .context("Encrypted archive payload truncated")?;
 
         let nonce = derive_chunk_nonce(&self.base_nonce, self.chunk_index);
-        let aad = build_chunk_aad(
-            self.chunk_index,
-            final_flag,
-            compressed_flag,
-            plain_len as u32,
-            stored_len as u32,
-        );
-        let mut decrypted = self.key.decrypt_chunk(&nonce, &aad, &cipher, &tag)?;
+        let v2_aad;
+        let v3_aad;
+        let aad: &[u8] = match &self.header_aad {
+            Some(header) => {
+                v3_aad = build_chunk_aad_v3(
+                    header,
+                    self.chunk_index,
+                    final_flag,
+                    compressed_flag,
+                    plain_len as u32,
+                    stored_len as u32,
+                );
+                &v3_aad
+            }
+            None => {
+                v2_aad = build_chunk_aad(
+                    self.chunk_index,
+                    final_flag,
+                    compressed_flag,
+                    plain_len as u32,
+                    stored_len as u32,
+                );
+                &v2_aad
+            }
+        };
+        let mut decrypted = self.key.decrypt_chunk(&nonce, aad, &cipher, &tag)?;
         let plain = if compressed_flag == 1 {
             let dec_res = self.decompressor.decompress(&decrypted, plain_len);
             zeroize_bytes(&mut decrypted);
@@ -852,6 +958,11 @@ pub fn encrypt_snapshot_dir_with_progress(
 ) -> Result<ArchiveStats> {
     if password.is_empty() {
         bail!("Password cannot be empty");
+    }
+    if !(MIN_PBKDF2_ITERATIONS..=MAX_PBKDF2_ITERATIONS).contains(&iterations) {
+        bail!(
+            "Invalid KDF iteration count {iterations} (must be {MIN_PBKDF2_ITERATIONS}..={MAX_PBKDF2_ITERATIONS})"
+        );
     }
     let archive_path = snapshot_dir.join(ENCRYPTED_ARCHIVE_FILE);
     if archive_path.exists() {
@@ -1303,10 +1414,14 @@ mod tests {
         fs::write(snap2.join("A").join("x.txt"), b"hello").unwrap();
         let tok = CancelToken::new();
         tok.cancel();
-        assert!(
-            encrypt_snapshot_dir_with_progress(&snap2, "pw123", 10_000, Some(&tok), |_, _| {})
-                .is_err()
-        );
+        assert!(encrypt_snapshot_dir_with_progress(
+            &snap2,
+            "pw123",
+            MIN_PBKDF2_ITERATIONS,
+            Some(&tok),
+            |_, _| {},
+        )
+        .is_err());
         assert!(!snap2.join("snapshot.rrbak.tmp").exists());
         assert!(!snap2.join(ENCRYPTED_ARCHIVE_FILE).exists());
 
@@ -1341,8 +1456,14 @@ mod tests {
         fs::write(snap.join("Custom").join("empty.txt"), b"").unwrap();
         fs::write(snap.join("Custom").join("Hồ sơ").join("chữ_ký.bin"), b"sig").unwrap();
 
-        let stats = encrypt_snapshot_dir_with_progress(&snap, "UniPass#1", 10_000, None, |_, _| {})
-            .unwrap();
+        let stats = encrypt_snapshot_dir_with_progress(
+            &snap,
+            "UniPass#1",
+            MIN_PBKDF2_ITERATIONS,
+            None,
+            |_, _| {},
+        )
+        .unwrap();
         assert_eq!(stats.files, 2);
 
         let rrbak = snap.join(ENCRYPTED_ARCHIVE_FILE);
@@ -1377,8 +1498,14 @@ mod tests {
         )
         .unwrap();
 
-        let st = encrypt_snapshot_dir_with_progress(&snap, "RightPw!7", 10_000, None, |_, _| {})
-            .unwrap();
+        let st = encrypt_snapshot_dir_with_progress(
+            &snap,
+            "RightPw!7",
+            MIN_PBKDF2_ITERATIONS,
+            None,
+            |_, _| {},
+        )
+        .unwrap();
         assert_eq!(st.files, 2);
         let rrbak = snap.join(ENCRYPTED_ARCHIVE_FILE);
         assert!(verify_snapshot_archive(&rrbak, "WrongPw!7", None, |_, _| {}).is_err());
@@ -1394,9 +1521,14 @@ mod tests {
         let empty_snap = base.join("empty_snap");
         fs::create_dir_all(&empty_snap).unwrap();
         fs::write(empty_snap.join("backup_manifest.json"), b"{\"items\":[]}").unwrap();
-        let st_empty =
-            encrypt_snapshot_dir_with_progress(&empty_snap, "RightPw!7", 10_000, None, |_, _| {})
-                .unwrap();
+        let st_empty = encrypt_snapshot_dir_with_progress(
+            &empty_snap,
+            "RightPw!7",
+            MIN_PBKDF2_ITERATIONS,
+            None,
+            |_, _| {},
+        )
+        .unwrap();
         assert_eq!(st_empty.files, 0);
         verify_snapshot_archive(
             &empty_snap.join(ENCRYPTED_ARCHIVE_FILE),
@@ -1421,7 +1553,14 @@ mod tests {
         )
         .unwrap();
 
-        encrypt_snapshot_dir_with_progress(&snap, "TamperPw#1", 10_000, None, |_, _| {}).unwrap();
+        encrypt_snapshot_dir_with_progress(
+            &snap,
+            "TamperPw#1",
+            MIN_PBKDF2_ITERATIONS,
+            None,
+            |_, _| {},
+        )
+        .unwrap();
         let raw = fs::read(snap.join(ENCRYPTED_ARCHIVE_FILE)).unwrap();
 
         // Corrupt magic header
@@ -1431,9 +1570,9 @@ mod tests {
         fs::write(&p_magic, &bad_magic).unwrap();
         assert!(verify_snapshot_archive(&p_magic, "TamperPw#1", None, |_, _| {}).is_err());
 
-        // Corrupt salt byte -> derived key mismatch
+        // Corrupt salt byte (header[16..32]) -> derived key and v3 AAD mismatch
         let mut bad_salt = raw.clone();
-        bad_salt[14] ^= 0x01;
+        bad_salt[20] ^= 0x01;
         let p_salt = base.join("bad_salt.rrbak");
         fs::write(&p_salt, &bad_salt).unwrap();
         assert!(verify_snapshot_archive(&p_salt, "TamperPw#1", None, |_, _| {}).is_err());
@@ -1481,7 +1620,14 @@ mod tests {
         fs::write(snap.join("A").join("a.txt"), vec![b'a'; 64 * 1024]).unwrap();
         fs::write(snap.join("B").join("b.txt"), vec![b'b'; 64 * 1024]).unwrap();
 
-        encrypt_snapshot_dir_with_progress(&snap, "FiltPw!99", 10_000, None, |_, _| {}).unwrap();
+        encrypt_snapshot_dir_with_progress(
+            &snap,
+            "FiltPw!99",
+            MIN_PBKDF2_ITERATIONS,
+            None,
+            |_, _| {},
+        )
+        .unwrap();
         let rrbak = snap.join(ENCRYPTED_ARCHIVE_FILE);
 
         let out_a = base.join("out_a");
@@ -1515,6 +1661,163 @@ mod tests {
 
         // Empty password must be rejected cleanly
         assert!(verify_snapshot_archive(&rrbak, "", None, |_, _| {}).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn v3_header_tamper_flags_iterations_salt_nonce_and_kdf_bounds_rejected() {
+        let base = std::env::temp_dir().join(format!("rr_crypto_v3_tamp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let snap = base.join("snap");
+        fs::create_dir_all(snap.join("Dev")).unwrap();
+        fs::write(snap.join("Dev").join("secret.txt"), b"v3-header-aad-test").unwrap();
+
+        // Writer rejects out-of-bounds PBKDF2 iteration counts
+        assert!(encrypt_snapshot_dir_with_progress(
+            &snap,
+            "V3Pass#1",
+            MIN_PBKDF2_ITERATIONS - 1,
+            None,
+            |_, _| {}
+        )
+        .is_err());
+        assert!(encrypt_snapshot_dir_with_progress(
+            &snap,
+            "V3Pass#1",
+            MAX_PBKDF2_ITERATIONS + 1,
+            None,
+            |_, _| {}
+        )
+        .is_err());
+
+        encrypt_snapshot_dir_with_progress(
+            &snap,
+            "V3Pass#1",
+            MIN_PBKDF2_ITERATIONS,
+            None,
+            |_, _| {},
+        )
+        .unwrap();
+        let rrbak = snap.join(ENCRYPTED_ARCHIVE_FILE);
+        let raw = fs::read(&rrbak).unwrap();
+        assert_eq!(&raw[0..8], FILE_MAGIC_V3);
+        assert_eq!(
+            u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            HEADER_FLAGS_MSZIP_OPTIONAL
+        );
+
+        // Verify v3 AAD binds all 44 header bytes + 18 chunk bytes = 62 bytes
+        let hdr: [u8; FILE_HEADER_LEN] = raw[..FILE_HEADER_LEN].try_into().unwrap();
+        let aad = build_chunk_aad_v3(&hdr, 0, 1, 0, 18, 18);
+        assert_eq!(aad.len(), 62);
+        assert_eq!(&aad[..FILE_HEADER_LEN], &hdr);
+        assert_eq!(&aad[FILE_HEADER_LEN..], &build_chunk_aad(0, 1, 0, 18, 18));
+        for i in 0..FILE_HEADER_LEN {
+            let mut flipped = hdr;
+            flipped[i] ^= 0x01;
+            assert_ne!(build_chunk_aad_v3(&flipped, 0, 1, 0, 18, 18), aad);
+        }
+
+        let check_rejected = |name: &str, mutated: &[u8]| {
+            let p = base.join(name);
+            fs::write(&p, mutated).unwrap();
+            assert!(
+                verify_snapshot_archive(&p, "V3Pass#1", None, |_, _| {}).is_err(),
+                "expected rejection for {name}"
+            );
+        };
+
+        // Tampered flags (0 and 2)
+        for bad_flags in [0u32, 2u32, 0xFFFF_FFFFu32] {
+            let mut buf = raw.clone();
+            buf[8..12].copy_from_slice(&bad_flags.to_le_bytes());
+            check_rejected(&format!("bad_flags_{bad_flags}.rrbak"), &buf);
+        }
+
+        // Tampered iterations: below minimum, zero, above maximum, and valid-range mismatch
+        for bad_iters in [
+            0u32,
+            1u32,
+            MIN_PBKDF2_ITERATIONS - 1,
+            MAX_PBKDF2_ITERATIONS + 1,
+            5_000_000u32,
+            MIN_PBKDF2_ITERATIONS + 1,
+        ] {
+            let mut buf = raw.clone();
+            buf[12..16].copy_from_slice(&bad_iters.to_le_bytes());
+            check_rejected(&format!("bad_iters_{bad_iters}.rrbak"), &buf);
+        }
+
+        // Tampered salt
+        let mut bad_salt = raw.clone();
+        bad_salt[20] ^= 0x80;
+        check_rejected("bad_salt.rrbak", &bad_salt);
+
+        // Tampered base_nonce
+        let mut bad_nonce = raw.clone();
+        bad_nonce[35] ^= 0x01;
+        check_rejected("bad_nonce.rrbak", &bad_nonce);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_v2_archive_roundtrip_and_strict_flags() {
+        let base = std::env::temp_dir().join(format!("rr_crypto_v2_compat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut enc = ChunkEncryptWriter::create_legacy_v2_with_iterations(
+            Vec::new(),
+            "LegacyPw#1",
+            MIN_PBKDF2_ITERATIONS,
+        )
+        .unwrap();
+        enc.write_all(STREAM_MAGIC).unwrap();
+        let rel = b"Dev/legacy.txt";
+        let payload = b"legacy-v2-payload-bytes";
+        enc.write_all(&(rel.len() as u16).to_le_bytes()).unwrap();
+        enc.write_all(rel).unwrap();
+        enc.write_all(&(payload.len() as u64).to_le_bytes())
+            .unwrap();
+        enc.write_all(payload).unwrap();
+        enc.write_all(&0u16.to_le_bytes()).unwrap();
+        let v2_bytes = enc.finish().unwrap();
+        assert_eq!(&v2_bytes[0..8], FILE_MAGIC);
+
+        let v2_path = base.join("legacy.rrbak");
+        fs::write(&v2_path, &v2_bytes).unwrap();
+        let v_stats = verify_snapshot_archive(&v2_path, "LegacyPw#1", None, |_, _| {}).unwrap();
+        assert_eq!(v_stats.files, 1);
+
+        let out = base.join("out");
+        let dec_stats = decrypt_snapshot_archive(&v2_path, &out, "LegacyPw#1").unwrap();
+        assert_eq!(dec_stats.files, 1);
+        assert_eq!(
+            fs::read(out.join("Dev").join("legacy.txt")).unwrap(),
+            payload
+        );
+
+        // Mutated flags must be rejected even on legacy RRBAK002
+        let mut bad_flags = v2_bytes.clone();
+        bad_flags[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let bad_flags_path = base.join("legacy_bad_flags.rrbak");
+        fs::write(&bad_flags_path, &bad_flags).unwrap();
+        assert!(verify_snapshot_archive(&bad_flags_path, "LegacyPw#1", None, |_, _| {}).is_err());
+
+        // Out-of-bounds KDF iterations must be rejected on legacy RRBAK002
+        let mut bad_low = v2_bytes.clone();
+        bad_low[12..16].copy_from_slice(&(MIN_PBKDF2_ITERATIONS - 1).to_le_bytes());
+        let bad_low_path = base.join("legacy_bad_low.rrbak");
+        fs::write(&bad_low_path, &bad_low).unwrap();
+        assert!(verify_snapshot_archive(&bad_low_path, "LegacyPw#1", None, |_, _| {}).is_err());
+
+        let mut bad_high = v2_bytes;
+        bad_high[12..16].copy_from_slice(&(MAX_PBKDF2_ITERATIONS + 1).to_le_bytes());
+        let bad_high_path = base.join("legacy_bad_high.rrbak");
+        fs::write(&bad_high_path, &bad_high).unwrap();
+        assert!(verify_snapshot_archive(&bad_high_path, "LegacyPw#1", None, |_, _| {}).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,4 +1,4 @@
-//! GPUI desktop application entrypoint, keyboard shortcuts, worker async relay, and lifecycle.
+//! GPUI desktop application entrypoint, keyboard shortcuts, worker event channel, and lifecycle.
 
 mod actions;
 mod modals;
@@ -7,7 +7,7 @@ mod state;
 mod tree;
 mod views;
 
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 
 use anyhow::Result;
 use gpui_kit::assets::AllAssets;
@@ -52,18 +52,7 @@ impl RustRestoreApp {
         let lang = Lang::from_code(&prefs.language).unwrap_or_else(detect_system_lang);
         let admin = is_admin();
 
-        let (sync_tx, sync_rx) = mpsc::channel::<WorkerEvent>();
         let (async_tx, async_rx) = async_channel::unbounded::<WorkerEvent>();
-        std::thread::Builder::new()
-            .name("worker-relay".to_string())
-            .spawn(move || {
-                while let Ok(ev) = sync_rx.recv() {
-                    if async_tx.send_blocking(ev).is_err() {
-                        break;
-                    }
-                }
-            })
-            .expect("spawn worker relay thread");
 
         let root_default = if prefs.last_root.trim().is_empty() {
             resolve_default_backup_root()
@@ -201,14 +190,15 @@ impl RustRestoreApp {
         cx.subscribe_in(
             &select_adv_amode,
             window,
-            |this, _, ev: &SelectEvent<SearchableVec<SelectOption>>, _, cx| {
+            |this, _, ev: &SelectEvent<SearchableVec<SelectOption>>, win, cx| {
                 if let SelectEvent::Confirm(Some(idx)) = ev {
-                    this.adv.amode_idx = *idx;
-                    this.adv.incremental = *idx == 0;
+                    this.adv.amode_idx = (*idx).min(1);
+                    this.adv.incremental = this.adv.amode_idx == 0;
                     if !this.adv.incremental {
                         this.adv.mirror = false;
                     }
                     this.refresh_backup_summary();
+                    this.persist_ui_prefs(Some(win), cx);
                     cx.notify();
                 }
             },
@@ -227,25 +217,20 @@ impl RustRestoreApp {
         )
         .detach();
 
-        let custom: Vec<CustomChoice> = prefs
+        let custom_paths_to_probe: Vec<std::path::PathBuf> = prefs
             .saved_custom_paths
             .iter()
-            .filter_map(|raw| {
-                let p = std::path::PathBuf::from(raw);
-                p.exists().then(|| {
-                    let bytes = probe_path(&p, CACHE_DIR_EXCLUDES, 256).bytes;
-                    let badge = if bytes > 0 {
-                        crate::fs_ops::format_bytes(bytes)
-                    } else {
-                        tr(lang, K::BadgeReady).to_string()
-                    };
-                    CustomChoice {
-                        path: p,
-                        badge,
-                        checked: true,
-                        bytes,
-                    }
-                })
+            .filter(|raw| !raw.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
+        let custom: Vec<CustomChoice> = custom_paths_to_probe
+            .iter()
+            .cloned()
+            .map(|path| CustomChoice {
+                path,
+                badge: "...".to_string(),
+                checked: true,
+                bytes: 0,
             })
             .collect();
 
@@ -303,12 +288,13 @@ impl RustRestoreApp {
             restore: RestoreData::default(),
             adv: AdvancedData {
                 incremental: prefs.incremental,
-                mirror: prefs.mirror,
+                mirror: prefs.incremental && prefs.mirror,
                 encrypt_enabled: prefs.encrypt_enabled,
+                amode_idx: if prefs.incremental { 0 } else { 1 },
                 ..Default::default()
             },
             recent_roots: prefs.recent_roots,
-            tx: sync_tx.clone(),
+            tx: async_tx.clone(),
             log_lines: Vec::new(),
         };
 
@@ -316,7 +302,7 @@ impl RustRestoreApp {
         app.append_log(tr(lang, K::StartupLogTip));
         app.load_advanced_defaults(window, cx);
         app.trigger_backup_scan();
-        spawn_appdata_scan_worker(0, sync_tx, false, None);
+        spawn_appdata_scan_worker(async_tx, false, None);
         app.trigger_snapshots_refresh(cx);
         app.refresh_tools_status();
         app.focus_handle.focus(window, cx);
@@ -333,6 +319,69 @@ impl RustRestoreApp {
                 }
             })
             .detach();
+
+        if !custom_paths_to_probe.is_empty() {
+            let (custom_tx, custom_rx) =
+                async_channel::unbounded::<Vec<(std::path::PathBuf, Option<u64>)>>();
+            let _ = std::thread::Builder::new()
+                .name("custom-probe".to_string())
+                .spawn(move || {
+                    let results: Vec<(std::path::PathBuf, Option<u64>)> = custom_paths_to_probe
+                        .into_iter()
+                        .map(|p| {
+                            if p.exists() {
+                                let bytes = probe_path(&p, CACHE_DIR_EXCLUDES, 256).bytes;
+                                (p, Some(bytes))
+                            } else {
+                                (p, None)
+                            }
+                        })
+                        .collect();
+                    let _ = custom_tx.send_blocking(results);
+                });
+
+            let entity_custom = cx.entity().downgrade();
+            window
+                .spawn(cx, async move |cx| {
+                    if let Ok(results) = custom_rx.recv().await {
+                        let _ = cx.update(|_, cx| {
+                            let _ = entity_custom.update(cx, |this, cx| {
+                                let lang = this.lang;
+                                let mut changed = false;
+                                this.backup.custom.retain_mut(|choice| {
+                                    let Some((_, probed)) =
+                                        results.iter().find(|(p, _)| p == &choice.path)
+                                    else {
+                                        return true;
+                                    };
+                                    match probed {
+                                        Some(bytes) => {
+                                            choice.bytes = *bytes;
+                                            choice.badge = if *bytes > 0 {
+                                                crate::fs_ops::format_bytes(*bytes)
+                                            } else {
+                                                tr(lang, K::BadgeReady).to_string()
+                                            };
+                                            changed = true;
+                                            true
+                                        }
+                                        None => {
+                                            changed = true;
+                                            false
+                                        }
+                                    }
+                                });
+                                if changed {
+                                    this.rebuild_backup_tree(cx);
+                                    this.refresh_backup_summary();
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    }
+                })
+                .detach();
+        }
 
         app
     }

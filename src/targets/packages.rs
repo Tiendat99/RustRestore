@@ -7,7 +7,8 @@ use crate::i18n::{
     fmt_pkg_install_log, fmt_pkg_installed, fmt_store_exported, tr, Lang, K,
 };
 use crate::win::{
-    atomic_write, has_choco, has_scoop, has_winget, hidden_cmd, parse_winget_packages, ps_quote,
+    atomic_write, enum_installed_apps, format_installed_apps_csv, format_installed_apps_txt,
+    has_choco, has_scoop, has_winget, hidden_cmd, parse_winget_packages, ps_quote,
     run_cmd_capture_timeout, run_ps_with_timeout, validate_safe_cli_id, AppPackage, CancelToken,
     PackageSource,
 };
@@ -22,124 +23,199 @@ pub(super) fn backup_apps_list_opts(
     cancel: Option<&CancelToken>,
 ) -> ItemOutcome {
     let mut notes = Vec::new();
-    let mut reg_err: Option<String> = None;
+    let mut warnings: Vec<String> = Vec::new();
 
     if subkey_allowed(subkeys, "apps::reg") {
-        let ps = format!(
-            r#"
-$paths = @(
-    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
-    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
-)
-$apps = Get-ItemProperty $paths -ErrorAction SilentlyContinue |
-    Where-Object {{ $_.DisplayName }} |
-    Select-Object DisplayName, DisplayVersion, Publisher, InstallDate, InstallLocation |
-    Sort-Object DisplayName -Unique
-$dest = {dest}
-$apps | Export-Csv (Join-Path $dest 'InstalledApps.csv') -NoTypeInformation -Encoding UTF8
-$apps | Format-Table -AutoSize | Out-String -Width 240 | Out-File (Join-Path $dest 'InstalledApps.txt') -Encoding UTF8
-Write-Output ("APPS=" + $apps.Count)
-"#,
-            dest = ps_quote(dest)
-        );
-
-        match run_ps_with_timeout(&ps, Duration::from_secs(45), cancel) {
-            Ok((true, out)) => {
-                let count_str = out
-                    .lines()
-                    .find(|l| l.starts_with("APPS="))
-                    .and_then(|l| l.strip_prefix("APPS="))
-                    .unwrap_or("?");
-                notes.push(fmt_apps_reg_count(lang, count_str));
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+        }
+        match enum_installed_apps() {
+            Ok(apps) => {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+                }
+                let csv = format_installed_apps_csv(&apps);
+                let txt = format_installed_apps_txt(&apps);
+                let mut write_failed = false;
+                if let Err(e) = atomic_write(&dest.join("InstalledApps.csv"), csv.as_bytes()) {
+                    warnings.push(format!("registry csv: {e}"));
+                    write_failed = true;
+                }
+                if let Err(e) = atomic_write(&dest.join("InstalledApps.txt"), txt.as_bytes()) {
+                    warnings.push(format!("registry txt: {e}"));
+                    write_failed = true;
+                }
+                if !write_failed {
+                    notes.push(fmt_apps_reg_count(lang, &apps.len().to_string()));
+                }
             }
-            Ok((false, out)) => reg_err = Some(out),
-            Err(e) => reg_err = Some(e.to_string()),
+            Err(e) => warnings.push(format!("registry: {e}")),
         }
     }
 
-    if subkey_allowed(subkeys, "apps::winget") && has_winget() {
-        let wj = dest.join("WingetApps.json");
-        let mut cmd = hidden_cmd("winget");
-        cmd.args([
-            "export",
-            "-o",
-            &wj.to_string_lossy(),
-            "--accept-source-agreements",
-        ]);
-        if let Ok((ok, _, _, _)) = run_cmd_capture_timeout(cmd, Duration::from_secs(90), cancel) {
-            if wj.exists() {
-                let count = parse_winget_packages(&wj).len();
-                let suffix = if ok { "" } else { tr(lang, K::SuffixPartial) };
-                notes.push(format!("{count} winget{suffix}"));
-            }
+    if subkey_allowed(subkeys, "apps::winget") {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return ItemOutcome::warn(tr(lang, K::TitleCancelled));
         }
-    }
-
-    if subkey_allowed(subkeys, "apps::scoop") && has_scoop() {
-        let sj = dest.join("ScoopApps.json");
-        let mut cmd = hidden_cmd("cmd");
-        cmd.args(["/c", "scoop", "export"]);
-        if let Ok((true, _, stdout, _)) =
-            run_cmd_capture_timeout(cmd, Duration::from_secs(45), cancel)
-        {
-            if !stdout.is_empty() {
-                let _ = atomic_write(&sj, stdout.as_bytes());
-                let count = crate::win::parse_scoop_packages(&sj).len();
-                notes.push(format!("{count} scoop"));
-            }
-        }
-    }
-
-    if subkey_allowed(subkeys, "apps::choco") && has_choco() {
-        let cj = dest.join("ChocoApps.json");
-        let mut ver_cmd = hidden_cmd("cmd");
-        ver_cmd.args(["/c", "choco", "--version"]);
-        let is_v1 = run_cmd_capture_timeout(ver_cmd, Duration::from_secs(10), cancel)
-            .ok()
-            .and_then(|(_, _, out, _)| {
-                out.trim()
-                    .split('.')
-                    .next()
-                    .and_then(|m| m.parse::<u32>().ok())
-            })
-            .is_some_and(|major| major < 2);
-        let mut cmd = hidden_cmd("cmd");
-        if is_v1 {
-            cmd.args(["/c", "choco", "list", "--local-only", "--limit-output"]);
-        } else {
-            cmd.args(["/c", "choco", "list", "--limit-output"]);
-        }
-        if let Ok((true, _, text, _)) =
-            run_cmd_capture_timeout(cmd, Duration::from_secs(45), cancel)
-        {
-            let pkgs: Vec<crate::win::WingetPackage> = text
-                .lines()
-                .filter_map(|line| {
-                    let (id, ver) = line.trim().split_once('|')?;
-                    if id.is_empty() || id.eq_ignore_ascii_case("chocolatey") {
-                        return None;
+        if has_winget() {
+            let wj = dest.join("WingetApps.json");
+            let mut cmd = hidden_cmd("winget");
+            cmd.args([
+                "export",
+                "-o",
+                &wj.to_string_lossy(),
+                "--accept-source-agreements",
+            ]);
+            match run_cmd_capture_timeout(cmd, Duration::from_secs(90), cancel) {
+                Ok((ok, _, out, err)) => {
+                    if wj.exists() {
+                        let count = parse_winget_packages(&wj).len();
+                        let suffix = if ok { "" } else { tr(lang, K::SuffixPartial) };
+                        notes.push(format!("{count} winget{suffix}"));
                     }
-                    Some(crate::win::WingetPackage {
-                        id: id.trim().to_string(),
-                        version: Some(ver.trim().to_string()),
-                    })
-                })
-                .collect();
-            if let Ok(json) = serde_json::to_string_pretty(&pkgs) {
-                let _ = atomic_write(&cj, json.as_bytes());
-                notes.push(format!("{} choco", pkgs.len()));
+                    if !ok {
+                        let snippet = first_error_snippet(&out, &err);
+                        warnings.push(if snippet.is_empty() {
+                            "winget export failed".into()
+                        } else {
+                            format!("winget: {snippet}")
+                        });
+                    }
+                }
+                Err(e) => warnings.push(format!("winget: {e}")),
             }
         }
     }
 
-    if let Some(err) = reg_err {
-        ItemOutcome::warn(fmt_apps_partial_export(lang, &notes.join(", "), &err))
+    if subkey_allowed(subkeys, "apps::scoop") {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+        }
+        if has_scoop() {
+            let sj = dest.join("ScoopApps.json");
+            let mut cmd = hidden_cmd("cmd");
+            cmd.args(["/c", "scoop", "export"]);
+            match run_cmd_capture_timeout(cmd, Duration::from_secs(45), cancel) {
+                Ok((true, _, stdout, _)) => {
+                    if !stdout.is_empty() {
+                        if let Err(e) = atomic_write(&sj, stdout.as_bytes()) {
+                            warnings.push(format!("scoop: {e}"));
+                        } else {
+                            let count = crate::win::parse_scoop_packages(&sj).len();
+                            notes.push(format!("{count} scoop"));
+                        }
+                    }
+                }
+                Ok((false, _, stdout, stderr)) => {
+                    let snippet = first_error_snippet(&stdout, &stderr);
+                    warnings.push(if snippet.is_empty() {
+                        "scoop export failed".into()
+                    } else {
+                        format!("scoop: {snippet}")
+                    });
+                }
+                Err(e) => warnings.push(format!("scoop: {e}")),
+            }
+        }
+    }
+
+    if subkey_allowed(subkeys, "apps::choco") {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+        }
+        if has_choco() {
+            let cj = dest.join("ChocoApps.json");
+            let mut ver_cmd = hidden_cmd("cmd");
+            ver_cmd.args(["/c", "choco", "--version"]);
+            let is_v1 = run_cmd_capture_timeout(ver_cmd, Duration::from_secs(10), cancel)
+                .ok()
+                .and_then(|(_, _, out, _)| {
+                    out.trim()
+                        .split('.')
+                        .next()
+                        .and_then(|m| m.parse::<u32>().ok())
+                })
+                .is_some_and(|major| major < 2);
+            let mut cmd = hidden_cmd("cmd");
+            if is_v1 {
+                cmd.args(["/c", "choco", "list", "--local-only", "--limit-output"]);
+            } else {
+                cmd.args(["/c", "choco", "list", "--limit-output"]);
+            }
+            match run_cmd_capture_timeout(cmd, Duration::from_secs(45), cancel) {
+                Ok((true, _, text, _)) => {
+                    let pkgs: Vec<crate::win::WingetPackage> = text
+                        .lines()
+                        .filter_map(|line| {
+                            let (id, ver) = line.trim().split_once('|')?;
+                            if id.is_empty() || id.eq_ignore_ascii_case("chocolatey") {
+                                return None;
+                            }
+                            Some(crate::win::WingetPackage {
+                                id: id.trim().to_string(),
+                                version: Some(ver.trim().to_string()),
+                            })
+                        })
+                        .collect();
+                    match serde_json::to_string_pretty(&pkgs) {
+                        Ok(json) => {
+                            if let Err(e) = atomic_write(&cj, json.as_bytes()) {
+                                warnings.push(format!("choco: {e}"));
+                            } else {
+                                notes.push(format!("{} choco", pkgs.len()));
+                            }
+                        }
+                        Err(e) => warnings.push(format!("choco: {e}")),
+                    }
+                }
+                Ok((false, _, out, err)) => {
+                    let snippet = first_error_snippet(&out, &err);
+                    warnings.push(if snippet.is_empty() {
+                        "choco list failed".into()
+                    } else {
+                        format!("choco: {snippet}")
+                    });
+                }
+                Err(e) => warnings.push(format!("choco: {e}")),
+            }
+        }
+    }
+
+    if !warnings.is_empty() {
+        ItemOutcome::warn(fmt_apps_partial_export(
+            lang,
+            &notes.join(", "),
+            &warnings.join("; "),
+        ))
     } else if notes.is_empty() {
         ItemOutcome::skipped(tr(lang, K::OutAppsNoTargets))
     } else {
         ItemOutcome::ok(fmt_apps_exported(lang, &notes.join(", ")))
     }
+}
+
+pub(super) fn unique_scoop_buckets(selected: &[AppPackage]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut buckets = Vec::new();
+    for pkg in selected {
+        if pkg.source != PackageSource::Scoop {
+            continue;
+        }
+        let Some(raw) = pkg.extra.as_deref() else {
+            continue;
+        };
+        let bucket = raw.trim();
+        if bucket.is_empty()
+            || bucket.eq_ignore_ascii_case("main")
+            || validate_safe_cli_id(bucket).is_err()
+        {
+            continue;
+        }
+        if seen.insert(bucket.to_ascii_lowercase()) {
+            buckets.push(bucket.to_string());
+        }
+    }
+    buckets
 }
 
 pub(super) fn is_winget_already_present(code: Option<i32>, stdout: &str, stderr: &str) -> bool {
@@ -179,6 +255,9 @@ pub(super) fn restore_packages(
     if selected.is_empty() {
         return ItemOutcome::skipped(tr(lang, K::OutNoPkgsSelected));
     }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+    }
 
     let need_winget = selected.iter().any(|p| p.source == PackageSource::Winget);
     let need_scoop = selected.iter().any(|p| p.source == PackageSource::Scoop);
@@ -189,6 +268,39 @@ pub(super) fn restore_packages(
     let wg_ok = !need_winget || has_winget();
     let sc_ok = !need_scoop || has_scoop();
     let ch_ok = !need_choco || has_choco();
+    let ch_admin = !need_choco || crate::win::is_admin();
+
+    if need_scoop && sc_ok {
+        for bucket in unique_scoop_buckets(selected) {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return ItemOutcome::warn(tr(lang, K::TitleCancelled));
+            }
+            log(&format!("  [INFO] scoop bucket add {bucket}"));
+            let mut cmd = hidden_cmd("cmd");
+            cmd.args(["/c", "scoop", "bucket", "add", &bucket]);
+            match run_cmd_capture_timeout(cmd, Duration::from_secs(60), cancel) {
+                Ok((true, _, _, _)) => {
+                    log(&format!("  [OK] Scoop bucket '{bucket}' added"));
+                }
+                Ok((false, _, out, err)) => {
+                    let combined = format!("{out}\n{err}").to_ascii_lowercase();
+                    if combined.contains("already exists") || combined.contains("already added") {
+                        log(&format!("  [INFO] Scoop bucket '{bucket}' already exists"));
+                    } else {
+                        let snippet = first_error_snippet(&out, &err);
+                        log(&format!("  [WARN] Scoop bucket '{bucket}': {snippet}"));
+                    }
+                }
+                Err(e) => {
+                    log(&format!("  [WARN] Scoop bucket '{bucket}': {e}"));
+                }
+            }
+        }
+    }
+
+    if need_choco && ch_ok && !ch_admin {
+        log("  [WARN] Administrator privileges required for Chocolatey — skipping Choco packages");
+    }
 
     let mut installed = 0usize;
     let mut failed: Vec<String> = Vec::new();
@@ -251,6 +363,11 @@ pub(super) fn restore_packages(
             PackageSource::Chocolatey => {
                 if !ch_ok {
                     (false, "choco missing".into())
+                } else if !ch_admin {
+                    (
+                        false,
+                        "Administrator privileges required for Chocolatey".into(),
+                    )
                 } else if let Err(e) = validate_safe_cli_id(&pkg.id) {
                     (false, e.to_string())
                 } else {

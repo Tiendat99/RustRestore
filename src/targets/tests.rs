@@ -6,7 +6,7 @@ use crate::i18n::Lang;
 
 use super::browsers::{chromium_profile_display_label, detect_chromium_profiles};
 use super::common::{create_pre_restore_dir_in, prune_pre_restore_dirs};
-use super::packages::is_winget_already_present;
+use super::packages::{is_winget_already_present, unique_scoop_buckets};
 use super::system::{extract_xml_tag, parse_fonts_reg_entries, parse_netsh_profiles_output};
 use super::*;
 use crate::win::safe_file_stem;
@@ -603,6 +603,43 @@ fn winget_already_present_helper_recognizes_codes_and_text() {
 }
 
 #[test]
+fn unique_scoop_buckets_deduplicates_and_filters_safely() {
+    use crate::win::{AppPackage, PackageSource};
+
+    let mk = |source, id: &str, extra: Option<&str>| AppPackage {
+        source,
+        id: id.into(),
+        version: None,
+        extra: extra.map(str::to_string),
+    };
+
+    let selected = vec![
+        mk(PackageSource::Scoop, "rg", Some("main")),
+        mk(PackageSource::Scoop, "git", Some(" MAIN ")),
+        mk(PackageSource::Scoop, "jq", Some("")),
+        mk(PackageSource::Scoop, "fd", Some("   ")),
+        mk(PackageSource::Scoop, "bat", None),
+        mk(PackageSource::Scoop, "vscode", Some("extras")),
+        mk(PackageSource::Scoop, "obsidian", Some("EXTRAS")),
+        mk(PackageSource::Scoop, "cascadia", Some(" nerd-fonts ")),
+        mk(PackageSource::Scoop, "pwsh", Some("versions")),
+        mk(PackageSource::Scoop, "evil1", Some("extras & calc")),
+        mk(PackageSource::Scoop, "evil2", Some("-flag")),
+        mk(PackageSource::Scoop, "evil3", Some("../evil")),
+        mk(PackageSource::Scoop, "evil4", Some("bad|pipe")),
+        mk(PackageSource::Scoop, "evil5", Some("%COMSPEC%")),
+        mk(PackageSource::Winget, "Git.Git", Some("winget-extra")),
+        mk(PackageSource::Chocolatey, "7zip", Some("choco-extra")),
+    ];
+
+    assert_eq!(
+        unique_scoop_buckets(&selected),
+        vec!["extras", "nerd-fonts", "versions"]
+    );
+    assert!(unique_scoop_buckets(&[]).is_empty());
+}
+
+#[test]
 fn detect_chromium_profiles_without_default_profile() {
     let base = std::env::temp_dir().join(format!("items_chrom_nodef_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
@@ -804,6 +841,129 @@ fn dynamic_restore_rejects_unsafe_custom_paths() {
             out.message
         );
     }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn probe_all_lang_shows_counts_and_sizes_for_browsers() {
+    let base = crate::win::unique_temp_path("items_browser_probe");
+    let chrom_dir = base.join("ChromiumUserData");
+    let prof_dir = chrom_dir.join("Default");
+    let gecko_dir = base.join("ZenRoot");
+    let empty_chrom_dir = base.join("EmptyChrom");
+    let missing_dir = base.join("MissingChrom");
+    fs::create_dir_all(&prof_dir).unwrap();
+    fs::create_dir_all(gecko_dir.join("Profiles").join("abc.default")).unwrap();
+    fs::create_dir_all(empty_chrom_dir.join("Default")).unwrap();
+    fs::write(chrom_dir.join("Local State"), b"{}").unwrap();
+    fs::write(prof_dir.join("Bookmarks"), b"bookmarks-data").unwrap();
+    fs::write(
+        gecko_dir
+            .join("Profiles")
+            .join("abc.default")
+            .join("places.sqlite"),
+        b"sqlite-payload",
+    )
+    .unwrap();
+
+    let mk = |id: &str, strategy: ItemStrategy| BackupItem {
+        id: id.into(),
+        display: id.into(),
+        category: "Browsers".into(),
+        subdir: id.into(),
+        default_on: true,
+        restorable: true,
+        restore_note: "copy back (close browser first)".into(),
+        needs_admin_restore: false,
+        strategy,
+    };
+
+    let probed = probe_all_lang(
+        vec![
+            mk(
+                "chrom_ok",
+                ItemStrategy::ChromiumBrowser {
+                    user_data_dir: chrom_dir,
+                    process_exe: "brave.exe",
+                },
+            ),
+            mk(
+                "chrom_empty_prof",
+                ItemStrategy::ChromiumBrowser {
+                    user_data_dir: empty_chrom_dir,
+                    process_exe: "chrome.exe",
+                },
+            ),
+            mk(
+                "chrom_missing",
+                ItemStrategy::ChromiumBrowser {
+                    user_data_dir: missing_dir,
+                    process_exe: "msedge.exe",
+                },
+            ),
+            mk(
+                "gecko_ok",
+                ItemStrategy::GeckoBrowser {
+                    root_dir: gecko_dir,
+                    process_exe: "zen.exe",
+                },
+            ),
+        ],
+        Lang::En,
+    );
+
+    assert!(probed[0].found);
+    assert_eq!(probed[0].badge_tone, crate::theme::CellTone::Green);
+    assert_eq!(probed[0].est_bytes, 2 + 14);
+    assert!(
+        probed[0].status_badge.contains("2 files"),
+        "expected file count in badge, got: {}",
+        probed[0].status_badge
+    );
+
+    assert!(probed[1].found);
+    assert_eq!(probed[1].badge_tone, crate::theme::CellTone::Green);
+    assert_eq!(probed[1].status_badge, "found");
+
+    assert!(!probed[2].found);
+    assert_eq!(probed[2].badge_tone, crate::theme::CellTone::Muted);
+    assert_eq!(probed[2].status_badge, "not found");
+
+    assert!(probed[3].found);
+    assert_eq!(probed[3].badge_tone, crate::theme::CellTone::Green);
+    assert_eq!(probed[3].est_bytes, 14);
+    assert!(
+        probed[3].status_badge.contains("1 file"),
+        "expected file count in gecko badge, got: {}",
+        probed[3].status_badge
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn backup_apps_list_respects_pre_cancel_and_csv_wraps_embedded_newlines() {
+    let base = std::env::temp_dir().join(format!("items_apps_reg_cancel_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let token = crate::win::CancelToken::new();
+    token.cancel();
+    let sub = HashSet::from(["apps::reg".to_string()]);
+    let outcome = super::packages::backup_apps_list_opts(&base, Some(&sub), Lang::En, Some(&token));
+    assert!(matches!(outcome.status, OutcomeStatus::Warning));
+    assert!(!base.join("InstalledApps.csv").exists());
+    assert!(!base.join("InstalledApps.txt").exists());
+
+    let csv = crate::win::format_installed_apps_csv(&[crate::win::InstalledAppEntry {
+        display_name: "Line1\r\nLine2".into(),
+        display_version: "1.0".into(),
+        publisher: "Pub".into(),
+        install_date: "20260101".into(),
+        install_location: String::new(),
+    }]);
+    assert!(csv.contains("\"Line1\r\nLine2\",\"1.0\",\"Pub\",\"20260101\",\"\"\r\n"));
 
     let _ = fs::remove_dir_all(&base);
 }

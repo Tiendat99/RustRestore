@@ -74,3 +74,19 @@ jobs:
           name: rust-restore-win64-portable
           path: dist/portable
           if-no-files-found: error
+
+  security-audit:
+    name: Security & Dependency Audit (Linux)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Clear Windows-only rust-toolchain override for Linux container
+        run: rm -f rust-toolchain.toml
+
+      - name: Run cargo-deny (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources

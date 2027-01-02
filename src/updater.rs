@@ -1,3 +1,16 @@
+//! Self-updater client for GitHub Releases (`Tiendat99/RustRestore`).
+//!
+//! # Security & Supply-Chain Trust Gap
+//! Releases are currently verified against `SHA256SUMS.txt` fetched over HTTPS from the **same**
+//! GitHub Release origin as the downloaded asset. That protects against CDN corruption, accidental
+//! truncation, and download tampering in transit, but does **not** protect against compromise of
+//! the GitHub account or release token (an attacker could replace both the archive/EXE and
+//! `SHA256SUMS.txt`).
+//!
+//! Asymmetric signature verification (pinned Ed25519 release signature verification and/or
+//! Authenticode `WinVerifyTrust` checking) is planned for the next milestone once official signing
+//! keys/certificates are provisioned. Do not hardcode placeholder public keys here.
+
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::env;
@@ -5,11 +18,11 @@ use std::ffi::c_void;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use async_channel::Sender;
 use serde::Deserialize;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::{
@@ -20,11 +33,10 @@ use windows_sys::Win32::Networking::WinHttp::{
     WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_OPTION_URL, WINHTTP_QUERY_CONTENT_LENGTH,
     WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub use crate::cng::sha256_file;
 use crate::i18n::{fmt_update_applying_log, tr, Lang, K};
-use crate::runner::{WorkerEvent, WM_APP_WORKER};
+use crate::runner::WorkerEvent;
 use crate::win::{
     from_wide_buf, hidden_cmd, powershell_exe_path, ps_quote, run_ps_with_timeout, to_wide,
     unique_temp_path, validate_single_segment_name, CancelToken,
@@ -36,6 +48,8 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_API_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ASSET_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 200;
+const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
 const NOTES_PREVIEW_MAX_CHARS: usize = 420;
 const NOTES_PREVIEW_MAX_LINES: usize = 7;
 
@@ -184,16 +198,6 @@ impl Drop for StagingCleanupGuard {
         if let Some(p) = &self.path {
             let _ = fs::remove_dir_all(p);
         }
-    }
-}
-
-fn post_wakeup(hwnd_raw: isize) {
-    if hwnd_raw == 0 {
-        return;
-    }
-    // SAFETY: `hwnd_raw` is the main window handle; `PostMessageW` is thread-safe.
-    unsafe {
-        PostMessageW(hwnd_raw as _, WM_APP_WORKER, 0, 0);
     }
 }
 
@@ -900,14 +904,11 @@ pub fn verify_dir_writable(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn extract_zip_safe(
-    zip_path: &Path,
-    extract_dir: &Path,
-    cancel: Option<&CancelToken>,
-) -> Result<()> {
-    fs::create_dir_all(extract_dir)?;
-    let script = format!(
+fn build_extract_zip_script(zip_path: &Path, extract_dir: &Path) -> String {
+    format!(
         "Add-Type -AssemblyName System.IO.Compression.FileSystem\r\n\
+         $maxEntries = {max_entries}\r\n\
+         $maxBytes = [long]{max_bytes}\r\n\
          $zipPath = {zip}\r\n\
          $destFull = [System.IO.Path]::GetFullPath({dest})\r\n\
          if (-not $destFull.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {{\r\n\
@@ -915,25 +916,76 @@ fn extract_zip_safe(
          }}\r\n\
          $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)\r\n\
          try {{\r\n\
+             if ($zip.Entries.Count -gt $maxEntries) {{\r\n\
+                 throw \"Update ZIP contains too many entries ($($zip.Entries.Count) > $maxEntries)\"\r\n\
+             }}\r\n\
+             [long]$totalDeclaredBytes = 0\r\n\
+             [long]$totalExtractedBytes = 0\r\n\
+             $entryCount = 0\r\n\
              foreach ($entry in $zip.Entries) {{\r\n\
-                 if ([string]::IsNullOrEmpty($entry.Name)) {{ continue }}\r\n\
-                 if ($entry.FullName -match '(^|[\\\\/])(\\.\\.|CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\.[^\\\\/]*)?([\\\\/]|$)') {{\r\n\
-                     throw \"Unsafe zip entry path: $($entry.FullName)\"\r\n\
+                 $entryCount++\r\n\
+                 if ($entryCount -gt $maxEntries) {{\r\n\
+                     throw \"Update ZIP exceeded entry limit ($maxEntries)\"\r\n\
                  }}\r\n\
-                 $target = [System.IO.Path]::GetFullPath((Join-Path $destFull $entry.FullName))\r\n\
+                 if ([string]::IsNullOrEmpty($entry.Name)) {{ continue }}\r\n\
+                 $fullName = $entry.FullName\r\n\
+                 if ($fullName.IndexOf([char]0) -ge 0 -or $fullName.Contains(':') -or $fullName.StartsWith('\\') -or $fullName.StartsWith('/') -or $fullName.Contains('\\\\')) {{\r\n\
+                     throw \"Unsafe zip entry path: $fullName\"\r\n\
+                 }}\r\n\
+                 if ($fullName -match '(^|[\\\\/])(\\.\\.|CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\\.[^\\\\/]*)?([\\\\/]|$)') {{\r\n\
+                     throw \"Unsafe zip entry path: $fullName\"\r\n\
+                 }}\r\n\
+                 if ($entry.Length -lt 0 -or $entry.Length -gt $maxBytes -or $totalDeclaredBytes -gt ($maxBytes - [long]$entry.Length)) {{\r\n\
+                     throw \"Update ZIP exceeds maximum extracted size ($maxBytes bytes)\"\r\n\
+                 }}\r\n\
+                 $totalDeclaredBytes += [long]$entry.Length\r\n\
+                 $target = [System.IO.Path]::GetFullPath((Join-Path $destFull $fullName))\r\n\
                  if (-not $target.StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)) {{\r\n\
-                     throw \"Unsafe zip entry path: $($entry.FullName)\"\r\n\
+                     throw \"Unsafe zip entry path: $fullName\"\r\n\
                  }}\r\n\
                  $parent = Split-Path -Parent $target\r\n\
-                 if (-not (Test-Path $parent)) {{ New-Item -ItemType Directory -Force -Path $parent | Out-Null }}\r\n\
-                 [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)\r\n\
+                 if ([string]::IsNullOrEmpty($parent)) {{\r\n\
+                     throw \"Unsafe zip entry parent path: $fullName\"\r\n\
+                 }}\r\n\
+                 if (-not (Test-Path -LiteralPath $parent)) {{\r\n\
+                     New-Item -ItemType Directory -Force -Path $parent | Out-Null\r\n\
+                 }}\r\n\
+                 $inStream = $entry.Open()\r\n\
+                 try {{\r\n\
+                     $outStream = [System.IO.File]::Open($target, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)\r\n\
+                     try {{\r\n\
+                         $buf = New-Object byte[] 65536\r\n\
+                         while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {{\r\n\
+                             $totalExtractedBytes += [long]$read\r\n\
+                             if ($totalExtractedBytes -gt $maxBytes) {{\r\n\
+                                 throw \"Update ZIP exceeds maximum extracted size ($maxBytes bytes)\"\r\n\
+                             }}\r\n\
+                             $outStream.Write($buf, 0, $read)\r\n\
+                         }}\r\n\
+                     }} finally {{\r\n\
+                         $outStream.Dispose()\r\n\
+                     }}\r\n\
+                 }} finally {{\r\n\
+                     $inStream.Dispose()\r\n\
+                 }}\r\n\
              }}\r\n\
          }} finally {{\r\n\
              $zip.Dispose()\r\n\
          }}\r\n",
+        max_entries = MAX_ZIP_ENTRIES,
+        max_bytes = MAX_EXTRACTED_BYTES,
         zip = ps_quote(zip_path),
         dest = ps_quote(extract_dir),
-    );
+    )
+}
+
+fn extract_zip_safe(
+    zip_path: &Path,
+    extract_dir: &Path,
+    cancel: Option<&CancelToken>,
+) -> Result<()> {
+    fs::create_dir_all(extract_dir)?;
+    let script = build_extract_zip_script(zip_path, extract_dir);
     let (ok, out) = run_ps_with_timeout(&script, Duration::from_secs(60), cancel)?;
     if !ok {
         bail!("Failed to extract update ZIP: {out}");
@@ -977,6 +1029,12 @@ fn locate_extracted_exe(root: &Path) -> Result<(PathBuf, PathBuf)> {
     bail!("Extracted update archive does not contain Rust Restore.exe")
 }
 
+/// Verifies a downloaded file's SHA-256 against `sums` parsed from `SHA256SUMS.txt`.
+///
+/// NOTE: `SHA256SUMS.txt` currently comes from the same GitHub Release origin as the asset,
+/// so this guards against corrupt downloads / CDN faults rather than repository account
+/// compromise. Ed25519 / Authenticode signature verification is planned for the next milestone
+/// once release signing keys/certs exist.
 fn verify_expected_sha256(
     file_path: &Path,
     sums: &HashMap<String, String>,
@@ -1010,6 +1068,121 @@ fn verify_expected_sha256(
     Ok(())
 }
 
+fn default_update_error_log(install_dir: &Path) -> PathBuf {
+    env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|d| {
+            PathBuf::from(d)
+                .join("RustRestore")
+                .join("update_error.log")
+        })
+        .unwrap_or_else(|| install_dir.join("update_error.log"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_apply_update_script(
+    pid: u32,
+    target_exe: &Path,
+    install_dir: &Path,
+    new_dir: &Path,
+    new_exe: &Path,
+    backup_exe: &Path,
+    stage_dir: &Path,
+    update_log: &Path,
+    error_log: &Path,
+) -> String {
+    format!(
+        "$ErrorActionPreference = 'Stop'\r\n\
+         $oldPid = {pid}\r\n\
+         $targetExe = {target_exe}\r\n\
+         $installDir = {install_dir}\r\n\
+         $newDir = {new_dir}\r\n\
+         $newExe = {new_exe}\r\n\
+         $backupExe = {backup_exe}\r\n\
+         $stageDir = {stage_dir}\r\n\
+         $logFile = {update_log}\r\n\
+         $errorLog = {error_log}\r\n\
+         function Log($m) {{\r\n\
+             try {{ Add-Content -LiteralPath $logFile -Value (\"[\" + (Get-Date -Format 's') + \"] \" + $m) -Encoding UTF8 }} catch {{}}\r\n\
+         }}\r\n\
+         function Write-UpdateError($m) {{\r\n\
+             Log (\"ERROR: \" + $m)\r\n\
+             try {{\r\n\
+                 $errDir = Split-Path -Parent $errorLog\r\n\
+                 if (-not [string]::IsNullOrEmpty($errDir) -and -not (Test-Path -LiteralPath $errDir)) {{\r\n\
+                     New-Item -ItemType Directory -Force -Path $errDir | Out-Null\r\n\
+                 }}\r\n\
+                 $content = \"[\" + (Get-Date -Format 's') + \"] RustRestore update failed: \" + $m + \"`r`nLog: \" + $logFile\r\n\
+                 Set-Content -LiteralPath $errorLog -Value $content -Encoding UTF8 -Force\r\n\
+             }} catch {{}}\r\n\
+         }}\r\n\
+         try {{\r\n\
+             Log 'Waiting for Rust Restore process exit'\r\n\
+             $deadline = (Get-Date).AddSeconds(30)\r\n\
+             while ((Get-Date) -lt $deadline) {{\r\n\
+                 if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
+                 Start-Sleep -Milliseconds 150\r\n\
+             }}\r\n\
+             $backupOk = $false\r\n\
+             if (Test-Path -LiteralPath $targetExe) {{\r\n\
+                 try {{\r\n\
+                     Copy-Item -LiteralPath $targetExe -Destination $backupExe -Force\r\n\
+                     $backupOk = $true\r\n\
+                 }} catch {{\r\n\
+                     Log (\"Warning: failed to back up existing EXE: \" + $_.Exception.Message)\r\n\
+                 }}\r\n\
+             }}\r\n\
+             $copied = $false\r\n\
+             $lastErr = ''\r\n\
+             for ($i = 0; $i -lt 30; $i++) {{\r\n\
+                 try {{\r\n\
+                     Copy-Item -LiteralPath $newExe -Destination $targetExe -Force\r\n\
+                     $copied = $true\r\n\
+                     break\r\n\
+                 }} catch {{\r\n\
+                     $lastErr = $_.Exception.Message\r\n\
+                     Log (\"Copy attempt \" + ($i + 1) + \" failed: \" + $lastErr)\r\n\
+                     Start-Sleep -Milliseconds 300\r\n\
+                 }}\r\n\
+             }}\r\n\
+             if (-not $copied) {{\r\n\
+                 Write-UpdateError (\"Swap failed after 30 attempts: \" + $lastErr)\r\n\
+                 if ($backupOk -and (Test-Path -LiteralPath $backupExe)) {{\r\n\
+                     try {{\r\n\
+                         Copy-Item -LiteralPath $backupExe -Destination $targetExe -Force\r\n\
+                         Log 'Restored previous EXE from backup'\r\n\
+                     }} catch {{\r\n\
+                         Write-UpdateError (\"Failed to restore backup EXE: \" + $_.Exception.Message)\r\n\
+                     }}\r\n\
+                 }}\r\n\
+                 exit 1\r\n\
+             }}\r\n\
+             foreach ($doc in @('README.txt', 'LICENSE', 'SHA256SUMS.txt')) {{\r\n\
+                 $srcDoc = Join-Path $newDir $doc\r\n\
+                 if (Test-Path -LiteralPath $srcDoc) {{\r\n\
+                     try {{ Copy-Item -LiteralPath $srcDoc -Destination (Join-Path $installDir $doc) -Force }} catch {{}}\r\n\
+                 }}\r\n\
+             }}\r\n\
+             Log 'Starting updated Rust Restore executable'\r\n\
+             Start-Process -FilePath $targetExe -WorkingDirectory $installDir\r\n\
+             try {{ Remove-Item -LiteralPath $errorLog -Force -ErrorAction SilentlyContinue }} catch {{}}\r\n\
+             try {{ Remove-Item -LiteralPath $stageDir -Recurse -Force }} catch {{}}\r\n\
+             try {{ Remove-Item -LiteralPath $logFile -Force }} catch {{}}\r\n\
+         }} catch {{\r\n\
+             Write-UpdateError $_.Exception.Message\r\n\
+             exit 1\r\n\
+         }}\r\n",
+        target_exe = ps_quote(target_exe),
+        install_dir = ps_quote(install_dir),
+        new_dir = ps_quote(new_dir),
+        new_exe = ps_quote(new_exe),
+        backup_exe = ps_quote(backup_exe),
+        stage_dir = ps_quote(stage_dir),
+        update_log = ps_quote(update_log),
+        error_log = ps_quote(error_log),
+    )
+}
+
 fn stage_and_spawn_helper(
     stage_dir: &Path,
     new_dir: &Path,
@@ -1021,62 +1194,18 @@ fn stage_and_spawn_helper(
     let backup_exe = stage_dir.join("previous_rust_restore.exe.bak");
     let helper_script = stage_dir.join("apply_update.ps1");
     let update_log = unique_temp_path("rr_update").with_extension("log");
+    let error_log = default_update_error_log(install_dir);
 
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'\r\n\
-         $oldPid = {pid}\r\n\
-         $targetExe = {target_exe}\r\n\
-         $installDir = {install_dir}\r\n\
-         $newDir = {new_dir}\r\n\
-         $newExe = {new_exe}\r\n\
-         $backupExe = {backup_exe}\r\n\
-         $stageDir = {stage_dir}\r\n\
-         $logFile = {update_log}\r\n\
-         function Log($m) {{ Add-Content -LiteralPath $logFile -Value (\"[\" + (Get-Date -Format 's') + \"] \" + $m) -Encoding UTF8 }}\r\n\
-         Log 'Waiting for Rust Restore process exit'\r\n\
-         $deadline = (Get-Date).AddSeconds(30)\r\n\
-         while ((Get-Date) -lt $deadline) {{\r\n\
-             if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
-             Start-Sleep -Milliseconds 150\r\n\
-         }}\r\n\
-         if (Test-Path -LiteralPath $targetExe) {{\r\n\
-             Copy-Item -LiteralPath $targetExe -Destination $backupExe -Force\r\n\
-         }}\r\n\
-         $copied = $false\r\n\
-         for ($i = 0; $i -lt 30; $i++) {{\r\n\
-             try {{\r\n\
-                 Copy-Item -LiteralPath $newExe -Destination $targetExe -Force\r\n\
-                 $copied = $true\r\n\
-                 break\r\n\
-             }} catch {{\r\n\
-                 Log (\"Copy attempt \" + ($i + 1) + \" failed: \" + $_.Exception.Message)\r\n\
-                 Start-Sleep -Milliseconds 300\r\n\
-             }}\r\n\
-         }}\r\n\
-         if (-not $copied) {{\r\n\
-             Log 'Swap failed; restoring previous EXE'\r\n\
-             if (Test-Path -LiteralPath $backupExe) {{\r\n\
-                 try {{ Copy-Item -LiteralPath $backupExe -Destination $targetExe -Force }} catch {{}}\r\n\
-             }}\r\n\
-             exit 1\r\n\
-         }}\r\n\
-         foreach ($doc in @('README.txt', 'LICENSE', 'SHA256SUMS.txt')) {{\r\n\
-             $srcDoc = Join-Path $newDir $doc\r\n\
-             if (Test-Path -LiteralPath $srcDoc) {{\r\n\
-                 try {{ Copy-Item -LiteralPath $srcDoc -Destination (Join-Path $installDir $doc) -Force }} catch {{}}\r\n\
-             }}\r\n\
-         }}\r\n\
-         Log 'Starting updated Rust Restore executable'\r\n\
-         Start-Process -FilePath $targetExe -WorkingDirectory $installDir\r\n\
-         try {{ Remove-Item -LiteralPath $stageDir -Recurse -Force }} catch {{}}\r\n\
-         try {{ Remove-Item -LiteralPath $logFile -Force }} catch {{}}\r\n",
-        target_exe = ps_quote(target_exe),
-        install_dir = ps_quote(install_dir),
-        new_dir = ps_quote(new_dir),
-        new_exe = ps_quote(new_exe),
-        backup_exe = ps_quote(&backup_exe),
-        stage_dir = ps_quote(stage_dir),
-        update_log = ps_quote(&update_log),
+    let script = build_apply_update_script(
+        pid,
+        target_exe,
+        install_dir,
+        new_dir,
+        new_exe,
+        &backup_exe,
+        stage_dir,
+        &update_log,
+        &error_log,
     );
 
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
@@ -1099,6 +1228,12 @@ fn stage_and_spawn_helper(
     Ok(())
 }
 
+/// Downloads, verifies (via same-origin `SHA256SUMS.txt` + PE header check), extracts safely,
+/// and spawns the swap helper for a GitHub Release update.
+///
+/// # Trust Limitation
+/// Asymmetric signature verification (Ed25519 / Authenticode) is not yet implemented because
+/// release signing keys/certificates are not yet provisioned; see module-level documentation.
 fn apply_update_sync(
     release: &GitHubRelease,
     lang: Lang,
@@ -1220,16 +1355,14 @@ fn apply_update_sync(
     Ok(release.tag_name.clone())
 }
 
-pub fn spawn_check_update_worker(hwnd_raw: isize, tx: Sender<WorkerEvent>, cancel: CancelToken) {
+pub fn spawn_check_update_worker(tx: Sender<WorkerEvent>, cancel: CancelToken) {
     thread::spawn(move || {
         let res = check_latest_release_with_cancel(Some(&cancel)).map_err(|e| format!("{e:#}"));
-        let _ = tx.send(WorkerEvent::UpdateCheckFinished(res));
-        post_wakeup(hwnd_raw);
+        let _ = tx.send_blocking(WorkerEvent::UpdateCheckFinished(res));
     });
 }
 
 pub fn spawn_apply_update_worker(
-    hwnd_raw: isize,
     tx: Sender<WorkerEvent>,
     release: GitHubRelease,
     lang: Lang,
@@ -1241,23 +1374,20 @@ pub fn spawn_apply_update_worker(
             lang,
             Some(&cancel),
             |step, total, status| {
-                let _ = tx.send(WorkerEvent::Progress(step, total, status));
-                post_wakeup(hwnd_raw);
+                let _ = tx.send_blocking(WorkerEvent::Progress(step, total, status));
             },
             |line| {
-                let _ = tx.send(WorkerEvent::Log(line));
-                post_wakeup(hwnd_raw);
+                let _ = tx.send_blocking(WorkerEvent::Log(line));
             },
         );
         match res {
             Ok(version) => {
-                let _ = tx.send(WorkerEvent::UpdateReadyToRestart { version });
+                let _ = tx.send_blocking(WorkerEvent::UpdateReadyToRestart { version });
             }
             Err(err) => {
-                let _ = tx.send(WorkerEvent::UpdateFailed(format!("{err:#}")));
+                let _ = tx.send_blocking(WorkerEvent::UpdateFailed(format!("{err:#}")));
             }
         }
-        post_wakeup(hwnd_raw);
     });
 }
 
@@ -1476,5 +1606,83 @@ mod tests {
             }],
         };
         assert!(select_release_assets(&no_asset_rel).is_err());
+    }
+
+    #[test]
+    fn extract_zip_script_enforces_ads_unc_traversal_and_zip_bomb_limits() {
+        let script = build_extract_zip_script(
+            Path::new(r"C:\Temp\update.zip"),
+            Path::new(r"C:\Temp\extract"),
+        );
+
+        // Entry count and extracted size caps
+        assert!(script.contains(&format!("$maxEntries = {MAX_ZIP_ENTRIES}")));
+        assert!(script.contains(&format!("$maxBytes = [long]{MAX_EXTRACTED_BYTES}")));
+        assert!(script.contains("$zip.Entries.Count -gt $maxEntries"));
+        assert!(script.contains("$entry.Length -lt 0 -or $entry.Length -gt $maxBytes -or $totalDeclaredBytes -gt ($maxBytes - [long]$entry.Length)"));
+        assert!(script.contains("$totalExtractedBytes -gt $maxBytes"));
+
+        // Blocks drive letters, NTFS ADS (':'), rooted/UNC prefixes, and NUL bytes
+        assert!(script.contains("$fullName.IndexOf([char]0) -ge 0"));
+        assert!(script.contains("$fullName.Contains(':')"));
+        assert!(script.contains(r"$fullName.StartsWith('\')"));
+        assert!(script.contains("$fullName.StartsWith('/')"));
+        assert!(script.contains(r"$fullName.Contains('\\')"));
+
+        // Keeps traversal & Windows reserved device name checks
+        assert!(script.contains("CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]"));
+        assert!(script.contains(r"\.\."));
+        assert!(
+            script.contains("StartsWith($destFull, [System.StringComparison]::OrdinalIgnoreCase)")
+        );
+
+        // Safe directory check and bounded streaming extraction (never unbounded ExtractToFile)
+        assert!(script.contains("Test-Path -LiteralPath $parent"));
+        assert!(script.contains("$inStream.Read($buf, 0, $buf.Length)"));
+        assert!(!script.contains("ExtractToFile"));
+    }
+
+    #[test]
+    fn apply_update_script_guards_backup_and_preserves_log_on_failure() {
+        let script = build_apply_update_script(
+            4242,
+            Path::new(r"C:\Apps\Rust Restore.exe"),
+            Path::new(r"C:\Apps"),
+            Path::new(r"C:\Temp\stage\extracted"),
+            Path::new(r"C:\Temp\stage\extracted\Rust Restore.exe"),
+            Path::new(r"C:\Temp\stage\previous_rust_restore.exe.bak"),
+            Path::new(r"C:\Temp\stage"),
+            Path::new(r"C:\Temp\rr_update.log"),
+            Path::new(r"C:\Users\u\AppData\Local\RustRestore\update_error.log"),
+        );
+
+        // Initial backup copy is wrapped in try/catch rather than aborting under Stop
+        let backup_pos = script
+            .find("Copy-Item -LiteralPath $targetExe -Destination $backupExe -Force")
+            .unwrap();
+        let before_backup = &script[..backup_pos];
+        assert!(before_backup.contains("$backupOk = $false"));
+        assert!(before_backup.trim_end().ends_with("try {"));
+
+        // Failure paths record an explicit error marker file and restore the backup EXE
+        assert!(script.contains("function Write-UpdateError($m)"));
+        assert!(script.contains("Set-Content -LiteralPath $errorLog"));
+        assert!(script.contains("if ($backupOk -and (Test-Path -LiteralPath $backupExe))"));
+        assert!(
+            script.contains("Write-UpdateError (\"Swap failed after 30 attempts: \" + $lastErr)")
+        );
+        assert!(script.contains("Write-UpdateError $_.Exception.Message"));
+
+        // Log file is removed ONLY on the success path after Start-Process succeeds
+        let start_pos = script
+            .find("Start-Process -FilePath $targetExe -WorkingDirectory $installDir")
+            .unwrap();
+        let rm_log_pos = script.find("Remove-Item -LiteralPath $logFile").unwrap();
+        assert!(rm_log_pos > start_pos);
+        // Ensure there is only one Remove-Item for $logFile
+        assert_eq!(
+            script.matches("Remove-Item -LiteralPath $logFile").count(),
+            1
+        );
     }
 }

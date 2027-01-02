@@ -1,0 +1,58 @@
+# cargo-deny configuration (v0.16+ schema v2)
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+targets = [
+    { triple = "x86_64-pc-windows-msvc" },
+]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "warn"
+unmaintained = "all"
+ignore = [
+    # Add temporary upstream advisory exceptions here with a justification and expiry note.
+    { id = "RUSTSEC-2024-0436", reason = "Transitive via gpui-kit; no upstream fix yet" }, # paste 1.0.15 (unmaintained)
+    { id = "RUSTSEC-2026-0192", reason = "Transitive via gpui-kit; no upstream fix yet" }, # ttf-parser 0.25.1 (unmaintained)
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "MIT-0",
+    "0BSD", # enum-iterator / enum-iterator-derive
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

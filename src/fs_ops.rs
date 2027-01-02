@@ -134,11 +134,163 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+pub const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+/// Base tag for Cloud Files filter placeholders (`0x9000_001A`..=`0x9000_F01A`).
+pub const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
+/// Mask stripping the 4-bit version nibble of `IO_REPARSE_TAG_CLOUD*` tags.
+pub const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
+
+/// Classification of a filesystem entry's reparse-point / cloud-placeholder status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReparseKind {
+    None,
+    CloudPlaceholder { dehydrated: bool },
+    SymlinkOrJunction,
+}
+
+pub fn is_cloud_reparse_tag(tag: u32) -> bool {
+    (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_BASE
+}
+
+pub fn is_dehydrated_attrs(file_attributes: u32) -> bool {
+    (file_attributes & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) != 0
+}
+
+/// Pure classifier mapping Win32 file attributes + `WIN32_FIND_DATAW.dwReserved0` tag to [`ReparseKind`].
+pub fn classify_reparse_tag(file_attributes: u32, reparse_tag: u32) -> ReparseKind {
+    if is_dehydrated_attrs(file_attributes) {
+        if (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+            || is_cloud_reparse_tag(reparse_tag)
+        {
+            return ReparseKind::CloudPlaceholder { dehydrated: true };
+        }
+        return ReparseKind::SymlinkOrJunction;
+    }
+    if (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return ReparseKind::None;
+    }
+    if is_cloud_reparse_tag(reparse_tag) {
+        ReparseKind::CloudPlaceholder { dehydrated: false }
+    } else {
+        ReparseKind::SymlinkOrJunction
+    }
+}
+
+#[cfg(windows)]
+fn read_reparse_tag_win(path: &Path) -> Option<u32> {
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+
+    struct FindHandleGuard(HANDLE);
+    impl Drop for FindHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                // SAFETY: `self.0` is a valid search handle returned by `FindFirstFileW`
+                // and is closed exactly once when the guard drops.
+                unsafe {
+                    FindClose(self.0);
+                }
+            }
+        }
+    }
+
+    let long = to_long_path(path);
+    let s = long.to_string_lossy();
+    // `FindFirstFileW` rejects trailing separators on non-root paths.
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let wide = crate::win::to_wide(trimmed);
+    // SAFETY: `WIN32_FIND_DATAW` is a plain-old-data Win32 struct valid when zero-initialized.
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `wide` is NUL-terminated and `data` is a valid writable `WIN32_FIND_DATAW`.
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    let _guard = FindHandleGuard(handle);
+    Some(data.dwReserved0)
+}
+
+/// Inspect whether `path` is a normal entry, a cloud placeholder (hydrated vs dehydrated),
+/// or a symlink/junction/unknown reparse point.
+pub fn inspect_reparse_point(path: &Path, meta: &fs::Metadata) -> ReparseKind {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let attrs = meta.file_attributes();
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && !is_dehydrated_attrs(attrs) {
+            return ReparseKind::None;
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+            return classify_reparse_tag(attrs, 0);
+        }
+        let Some(tag) = read_reparse_tag_win(path) else {
+            // Fail closed when the tag cannot be queried unless recall flags already
+            // identify a dehydrated cloud placeholder.
+            return if is_dehydrated_attrs(attrs) {
+                ReparseKind::CloudPlaceholder { dehydrated: true }
+            } else {
+                ReparseKind::SymlinkOrJunction
+            };
+        };
+        classify_reparse_tag(attrs, tag)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        if meta.file_type().is_symlink() {
+            ReparseKind::SymlinkOrJunction
+        } else {
+            ReparseKind::None
+        }
+    }
+}
+
+fn is_recall_on_open(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & FILE_ATTRIBUTE_RECALL_ON_OPEN) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceSkipReason {
+    SymlinkOrJunction,
+    DehydratedCloud,
+}
+
+fn should_skip_reparse_source(path: &Path, meta: &fs::Metadata) -> Option<SourceSkipReason> {
+    match inspect_reparse_point(path, meta) {
+        ReparseKind::None => None,
+        ReparseKind::SymlinkOrJunction => Some(SourceSkipReason::SymlinkOrJunction),
+        ReparseKind::CloudPlaceholder { dehydrated: false } => None,
+        ReparseKind::CloudPlaceholder { dehydrated: true } => {
+            // Cloud Files sets RECALL_ON_DATA_ACCESS on directories that merely contain
+            // one or more cloud-only children; descend so hydrated siblings are still backed up
+            // while individual dehydrated files (and RECALL_ON_OPEN dirs) are skipped cleanly.
+            if meta.is_dir() && !is_recall_on_open(meta) {
+                None
+            } else {
+                Some(SourceSkipReason::DehydratedCloud)
+            }
+        }
+    }
+}
+
 pub fn is_reparse_point(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
     #[cfg(not(windows))]
@@ -147,16 +299,105 @@ pub fn is_reparse_point(meta: &fs::Metadata) -> bool {
     }
 }
 
+fn looks_like_windows_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.contains('\\') || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+fn normalized_components(path: &Path, case_insensitive: bool) -> Vec<String> {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix("//?/UNC/"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+    {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
+    let is_unc = stripped.starts_with(r"\\") || stripped.starts_with("//");
+    let norm = stripped.replace('\\', "/");
+    let mut parts: Vec<String> = Vec::new();
+    if is_unc {
+        parts.push("//".to_string());
+    } else if norm.starts_with('/') {
+        parts.push("/".to_string());
+    }
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(last) = parts.last() {
+                let is_root_anchor = last == "//"
+                    || last == "/"
+                    || (parts.len() == 1
+                        && last.len() == 2
+                        && last.as_bytes()[0].is_ascii_alphabetic()
+                        && last.as_bytes()[1] == b':');
+                if !is_root_anchor {
+                    parts.pop();
+                }
+            }
+            continue;
+        }
+        let item = if case_insensitive {
+            seg.to_ascii_lowercase()
+        } else {
+            seg.to_string()
+        };
+        parts.push(item);
+    }
+    parts
+}
+
+/// Returns `true` if `candidate` is the same path as `root` or strictly nested inside `root`.
+///
+/// Compares normalized path components (handling `\\?\` prefixes, slash differences, `.`/`..`,
+/// and case-insensitivity on Windows paths) so `C:\Backup2` never false-matches `C:\Backup`.
+pub fn is_same_or_inside(candidate: &Path, root: &Path) -> bool {
+    if candidate.as_os_str().is_empty() || root.as_os_str().is_empty() {
+        return false;
+    }
+    let cand_s = candidate.to_string_lossy();
+    let root_s = root.to_string_lossy();
+    let case_insensitive =
+        cfg!(windows) || looks_like_windows_path(&cand_s) || looks_like_windows_path(&root_s);
+    let cand_parts = normalized_components(candidate, case_insensitive);
+    let root_parts = normalized_components(root, case_insensitive);
+    if root_parts.is_empty() || cand_parts.len() < root_parts.len() {
+        return false;
+    }
+    cand_parts[..root_parts.len()] == root_parts[..]
+}
+
 fn matches_ignore(name: &str, ignores: &[&str]) -> bool {
     ignores.iter().any(|ex| name.eq_ignore_ascii_case(ex))
 }
 
 /// Fast bounded probe for UI display so large folders don't block startup.
 pub fn probe_path(path: &Path, exclude_dirs: &[&str], max_entries: usize) -> QuickProbe {
+    probe_path_excluding_root(path, exclude_dirs, max_entries, None)
+}
+
+/// Fast bounded probe that also skips any subtree contained in `exclude_root`.
+pub fn probe_path_excluding_root(
+    path: &Path,
+    exclude_dirs: &[&str],
+    max_entries: usize,
+    exclude_root: Option<&Path>,
+) -> QuickProbe {
+    if exclude_root.is_some_and(|er| is_same_or_inside(path, er)) {
+        return QuickProbe::default();
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return QuickProbe::default();
     };
-    if is_reparse_point(&meta) {
+    if should_skip_reparse_source(path, &meta).is_some() {
         return QuickProbe::default();
     }
     if meta.is_file() {
@@ -172,7 +413,14 @@ pub fn probe_path(path: &Path, exclude_dirs: &[&str], max_entries: usize) -> Qui
         ..Default::default()
     };
     let mut seen = 0usize;
-    probe_dir_inner(path, exclude_dirs, max_entries, &mut seen, &mut probe);
+    probe_dir_inner(
+        path,
+        exclude_dirs,
+        max_entries,
+        exclude_root,
+        &mut seen,
+        &mut probe,
+    );
     probe
 }
 
@@ -180,6 +428,7 @@ fn probe_dir_inner(
     dir: &Path,
     exclude_dirs: &[&str],
     max_entries: usize,
+    exclude_root: Option<&Path>,
     seen: &mut usize,
     probe: &mut QuickProbe,
 ) {
@@ -192,11 +441,14 @@ fn probe_dir_inner(
     };
     for entry in entries.flatten() {
         let p = entry.path();
+        if exclude_root.is_some_and(|er| is_same_or_inside(&p, er)) {
+            continue;
+        }
         let Ok(meta) = fs::symlink_metadata(to_long_path(&p)) else {
             probe.truncated = true;
             continue;
         };
-        if is_reparse_point(&meta) {
+        if should_skip_reparse_source(&p, &meta).is_some() {
             continue;
         }
         if meta.is_dir() {
@@ -210,7 +462,7 @@ fn probe_dir_inner(
                 return;
             }
             *seen += 1;
-            probe_dir_inner(&p, exclude_dirs, max_entries, seen, probe);
+            probe_dir_inner(&p, exclude_dirs, max_entries, exclude_root, seen, probe);
             if probe.truncated {
                 return;
             }
@@ -474,7 +726,7 @@ fn scan_dir_homogeneity(
         let Ok(meta) = fs::symlink_metadata(&p) else {
             continue;
         };
-        if is_reparse_point(&meta) {
+        if should_skip_reparse_source(&p, &meta).is_some() {
             continue;
         }
         if meta.is_dir() {
@@ -620,6 +872,18 @@ pub fn copy_path_with_options(
     opts: &CopyOptions<'_>,
     on_progress: &mut dyn FnMut(&CopyStats),
 ) -> CopyStats {
+    copy_path_with_options_excluding_root(src, dst, None, opts, on_progress)
+}
+
+/// Like [`copy_path_with_options`], but also skips any source path equal to or nested inside
+/// `exclude_root` (preventing recursive self-backup when the backup folder lives under a source).
+pub fn copy_path_with_options_excluding_root(
+    src: &Path,
+    dst: &Path,
+    exclude_root: Option<&Path>,
+    opts: &CopyOptions<'_>,
+    on_progress: &mut dyn FnMut(&CopyStats),
+) -> CopyStats {
     let mut stats = CopyStats::default();
     if opts.cancel.is_some_and(CancelToken::is_cancelled) {
         stats.cancelled = true;
@@ -628,6 +892,14 @@ pub fn copy_path_with_options(
     let norm_prefix = normalize_rel_key(opts.rel_prefix);
     if !norm_prefix.is_empty() && opts.exclude_rel_paths.contains(&norm_prefix) {
         stats.skipped += 1;
+        return stats;
+    }
+    if exclude_root.is_some_and(|er| is_same_or_inside(src, er)) {
+        stats.skipped += 1;
+        stats.errors.push(format!(
+            "{}: skipped to prevent recursive self-backup",
+            src.display()
+        ));
         return stats;
     }
 
@@ -640,8 +912,14 @@ pub fn copy_path_with_options(
         }
     };
 
-    if is_reparse_point(&meta) {
+    if let Some(reason) = should_skip_reparse_source(src, &meta) {
         stats.skipped += 1;
+        if reason == SourceSkipReason::DehydratedCloud {
+            stats.errors.push(format!(
+                "{}: skipped dehydrated cloud placeholder (download locally first)",
+                src.display()
+            ));
+        }
         return stats;
     }
 
@@ -656,7 +934,17 @@ pub fn copy_path_with_options(
         return stats;
     }
 
-    copy_dir_inner(src, dst, opts, &norm_prefix, &mut stats, on_progress);
+    // Even when callers don't pass `exclude_root`, guard against copying a directory into itself.
+    let effective_exclude = exclude_root.or_else(|| is_same_or_inside(dst, src).then_some(dst));
+    copy_dir_inner(
+        src,
+        dst,
+        effective_exclude,
+        opts,
+        &norm_prefix,
+        &mut stats,
+        on_progress,
+    );
     stats
 }
 
@@ -683,6 +971,7 @@ pub fn copy_selected_entries_with_options(
     let norm_prefix = normalize_rel_key(opts.rel_prefix);
     let track_mirror = opts.mirror && opts.mode == CopyMode::Incremental;
     let mut kept_lower = HashSet::new();
+    let self_exclude = is_same_or_inside(dst_dir, src_dir).then_some(dst_dir);
 
     for entry in entries.flatten() {
         if opts.cancel.is_some_and(CancelToken::is_cancelled) {
@@ -707,7 +996,13 @@ pub fn copy_selected_entries_with_options(
             rel_prefix: &child_rel,
             ..*opts
         };
-        stats.merge(copy_path_with_options(&sp, &dp, &sub_opts, on_progress));
+        stats.merge(copy_path_with_options_excluding_root(
+            &sp,
+            &dp,
+            self_exclude,
+            &sub_opts,
+            on_progress,
+        ));
     }
 
     if track_mirror && !stats.cancelled && dst_dir.is_dir() {
@@ -719,6 +1014,7 @@ pub fn copy_selected_entries_with_options(
 fn copy_dir_inner(
     src: &Path,
     dst: &Path,
+    exclude_root: Option<&Path>,
     opts: &CopyOptions<'_>,
     cur_rel: &str,
     stats: &mut CopyStats,
@@ -726,6 +1022,14 @@ fn copy_dir_inner(
 ) {
     if opts.cancel.is_some_and(CancelToken::is_cancelled) {
         stats.cancelled = true;
+        return;
+    }
+    if exclude_root.is_some_and(|er| is_same_or_inside(src, er)) {
+        stats.skipped += 1;
+        stats.errors.push(format!(
+            "{}: skipped to prevent recursive self-backup",
+            src.display()
+        ));
         return;
     }
     let long_src = to_long_path(src);
@@ -781,6 +1085,14 @@ fn copy_dir_inner(
         };
 
         let sp = entry.path();
+        if exclude_root.is_some_and(|er| is_same_or_inside(&sp, er)) {
+            stats.skipped += 1;
+            stats.errors.push(format!(
+                "{}: skipped to prevent recursive self-backup",
+                sp.display()
+            ));
+            continue;
+        }
         let dp = dst.join(entry.file_name());
         let name = entry.file_name().to_string_lossy().to_string();
         let lower_name = name.to_ascii_lowercase();
@@ -803,8 +1115,18 @@ fn copy_dir_inner(
             }
         };
 
-        if is_reparse_point(&meta) {
+        if let Some(reason) = should_skip_reparse_source(&sp, &meta) {
             stats.skipped += 1;
+            if reason == SourceSkipReason::DehydratedCloud {
+                // Keep any previously backed-up local copy during mirror sync.
+                if let Some(ref mut exp) = expected_lower {
+                    exp.insert(lower_name);
+                }
+                stats.errors.push(format!(
+                    "{}: skipped dehydrated cloud placeholder (download locally first)",
+                    sp.display()
+                ));
+            }
             continue;
         }
 
@@ -816,7 +1138,7 @@ fn copy_dir_inner(
             if let Some(ref mut exp) = expected_lower {
                 exp.insert(lower_name);
             }
-            copy_dir_inner(&sp, &dp, opts, &child_rel, stats, on_progress);
+            copy_dir_inner(&sp, &dp, exclude_root, opts, &child_rel, stats, on_progress);
         } else if meta.is_file() {
             if let Some(ext) = sp.extension().and_then(|e| e.to_str()) {
                 if matches_ignore(ext, opts.exclude_exts) {
@@ -899,7 +1221,7 @@ pub fn dir_size_and_count(path: &Path) -> (u64, usize) {
     let Ok(meta) = fs::symlink_metadata(&long) else {
         return (0, 0);
     };
-    if is_reparse_point(&meta) {
+    if should_skip_reparse_source(path, &meta).is_some() {
         return (0, 0);
     }
     if meta.is_file() {
@@ -1367,5 +1689,187 @@ mod tests {
         assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn is_same_or_inside_handles_windows_prefix_case_dots_and_boundaries() {
+        assert!(is_same_or_inside(
+            Path::new(r"C:\Backup"),
+            Path::new(r"C:\Backup")
+        ));
+        assert!(is_same_or_inside(
+            Path::new(r"c:\backup\sub\item.txt"),
+            Path::new(r"C:\Backup\")
+        ));
+        assert!(is_same_or_inside(
+            Path::new(r"\\?\C:\BACKUP\Snap"),
+            Path::new(r"C:\Backup")
+        ));
+        assert!(is_same_or_inside(
+            Path::new(r"C:/Backup/sub"),
+            Path::new(r"C:\Backup")
+        ));
+        assert!(!is_same_or_inside(
+            Path::new(r"C:\Backup2"),
+            Path::new(r"C:\Backup")
+        ));
+        assert!(!is_same_or_inside(
+            Path::new(r"C:\Backup\..\Backup2"),
+            Path::new(r"C:\Backup")
+        ));
+        assert!(is_same_or_inside(
+            Path::new(r"C:\Backup\sub\..\inner"),
+            Path::new(r"C:\Backup")
+        ));
+        assert!(is_same_or_inside(
+            Path::new(r"\\server\share\Backups\Snap"),
+            Path::new(r"\\server\share\Backups")
+        ));
+        assert!(!is_same_or_inside(
+            Path::new(r"\\server\share\Backups2"),
+            Path::new(r"\\server\share\Backups")
+        ));
+        assert!(!is_same_or_inside(Path::new(""), Path::new(r"C:\Backup")));
+        assert!(!is_same_or_inside(Path::new(r"C:\Backup"), Path::new("")));
+        assert!(!is_same_or_inside(
+            Path::new(r"D:\Backup"),
+            Path::new(r"C:\Backup")
+        ));
+    }
+
+    #[test]
+    fn copy_path_prevents_recursive_self_backup_and_probe_excludes_root() {
+        let base = std::env::temp_dir().join(format!("rr_fs_self_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("Documents");
+        let backup_root = src.join("RustRestore Backups");
+        let dst = backup_root
+            .join("Backup_1")
+            .join("UserFolders")
+            .join("Documents");
+        fs::create_dir_all(src.join("notes")).unwrap();
+        fs::create_dir_all(&backup_root).unwrap();
+        fs::write(src.join("notes").join("keep.txt"), b"hello").unwrap();
+        fs::write(backup_root.join("old_backup.bin"), b"should_skip").unwrap();
+
+        let opts = CopyOptions::default();
+
+        // Explicit exclude_root skips the entire backup_root tree.
+        let stats = copy_path_with_options_excluding_root(
+            &src,
+            &dst,
+            Some(&backup_root),
+            &opts,
+            &mut |_| {},
+        );
+        assert_eq!(stats.files, 1);
+        assert_eq!(stats.skipped, 1);
+        assert!(dst.join("notes").join("keep.txt").is_file());
+        assert!(!dst.join("RustRestore Backups").exists());
+        assert!(
+            stats
+                .errors
+                .iter()
+                .any(|e| e.contains("recursive self-backup")),
+            "expected self-backup warning, got {:?}",
+            stats.errors
+        );
+
+        // probe_path_excluding_root ignores backup_root contents.
+        let pr = probe_path_excluding_root(&src, &[], 100, Some(&backup_root));
+        assert!(pr.exists);
+        assert_eq!(pr.files, 1);
+        assert_eq!(pr.bytes, 5);
+
+        // Even without explicit exclude_root, copying into a nested destination stops recursion.
+        let dst2 = src.join("NestedDst");
+        let stats2 = copy_path_with_options(&src, &dst2, &opts, &mut |_| {});
+        assert!(!dst2.join("NestedDst").exists());
+        assert!(stats2.skipped >= 1);
+
+        // Copying a directory directly onto itself refuses cleanly.
+        let same_stats = copy_path_with_options(&src, &src, &opts, &mut |_| {});
+        assert_eq!(same_stats.files, 0);
+        assert_eq!(same_stats.skipped, 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn classify_reparse_tag_distinguishes_cloud_hydrated_dehydrated_and_links() {
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x0080;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0020;
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        const IO_REPARSE_TAG_PROJFS: u32 = 0x9000_001C;
+        const IO_REPARSE_TAG_CLOUD: u32 = 0x9000_001A;
+        const IO_REPARSE_TAG_CLOUD_1: u32 = 0x9000_101A;
+        const IO_REPARSE_TAG_CLOUD_F: u32 = 0x9000_F01A;
+
+        // Normal file -> None
+        assert_eq!(
+            classify_reparse_tag(FILE_ATTRIBUTE_NORMAL, 0),
+            ReparseKind::None
+        );
+
+        // Symlink / Junction / ProjFS / unknown reparse tag -> SymlinkOrJunction
+        for tag in [
+            IO_REPARSE_TAG_MOUNT_POINT,
+            IO_REPARSE_TAG_SYMLINK,
+            IO_REPARSE_TAG_PROJFS,
+            0x8000_0099,
+        ] {
+            assert_eq!(
+                classify_reparse_tag(FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY, tag),
+                ReparseKind::SymlinkOrJunction
+            );
+            assert!(!is_cloud_reparse_tag(tag));
+        }
+
+        // Hydrated Cloud Files (OneDrive local copy) -> CloudPlaceholder { dehydrated: false }
+        for tag in [
+            IO_REPARSE_TAG_CLOUD,
+            IO_REPARSE_TAG_CLOUD_1,
+            IO_REPARSE_TAG_CLOUD_F,
+        ] {
+            assert!(is_cloud_reparse_tag(tag));
+            assert_eq!(
+                classify_reparse_tag(FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_ARCHIVE, tag),
+                ReparseKind::CloudPlaceholder { dehydrated: false }
+            );
+        }
+
+        // Dehydrated Cloud Files (RECALL_ON_OPEN or RECALL_ON_DATA_ACCESS)
+        assert_eq!(
+            classify_reparse_tag(
+                FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_RECALL_ON_OPEN,
+                IO_REPARSE_TAG_CLOUD
+            ),
+            ReparseKind::CloudPlaceholder { dehydrated: true }
+        );
+        assert_eq!(
+            classify_reparse_tag(
+                FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+                IO_REPARSE_TAG_CLOUD_1
+            ),
+            ReparseKind::CloudPlaceholder { dehydrated: true }
+        );
+        assert_eq!(
+            classify_reparse_tag(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, 0),
+            ReparseKind::CloudPlaceholder { dehydrated: true }
+        );
+
+        // Recall attribute combined with a symlink/non-cloud reparse tag still fails closed.
+        assert_eq!(
+            classify_reparse_tag(
+                FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_RECALL_ON_OPEN,
+                IO_REPARSE_TAG_SYMLINK
+            ),
+            ReparseKind::SymlinkOrJunction
+        );
+        assert!(is_dehydrated_attrs(FILE_ATTRIBUTE_RECALL_ON_OPEN));
+        assert!(is_dehydrated_attrs(FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS));
+        assert!(!is_dehydrated_attrs(FILE_ATTRIBUTE_ARCHIVE));
     }
 }
