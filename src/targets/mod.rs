@@ -5,7 +5,7 @@ mod catalog;
 mod common;
 mod dev;
 mod packages;
-mod system;
+pub mod system;
 mod tree;
 
 #[cfg(test)]

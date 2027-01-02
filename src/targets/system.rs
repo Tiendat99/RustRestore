@@ -430,7 +430,7 @@ fn parse_reg_quoted_str(s: &str) -> Option<(String, &str)> {
     None
 }
 
-pub(super) fn parse_fonts_reg_entries(bytes: &[u8]) -> Vec<(String, String)> {
+pub fn parse_fonts_reg_entries(bytes: &[u8]) -> Vec<(String, String)> {
     let text = decode_reg_file_text(bytes);
     let mut in_fonts_section = false;
     let mut entries = Vec::new();
@@ -646,7 +646,7 @@ Write-Output "OK"
     }
 }
 
-pub(super) fn parse_netsh_profiles_output(text: &str) -> Vec<String> {
+pub fn parse_netsh_profiles_output(text: &str) -> Vec<String> {
     let mut out = Vec::<String>::new();
     let mut seen = HashSet::<String>::new();
     let mut saw_separator = false;

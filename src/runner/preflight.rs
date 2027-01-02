@@ -400,12 +400,16 @@ pub(super) fn builtin_subkeys_with_self_excludes(
 /// Detect running processes whose data may conflict with selected restore targets (in <1ms).
 pub fn running_restore_processes(entries: &[ManifestEntry]) -> Vec<String> {
     let mut watch = Vec::new();
+    let mut check_coccoc = false;
     for entry in entries {
+        if entry.id == "coccoc" {
+            check_coccoc = true;
+            continue;
+        }
         let exe = match entry.id.as_str() {
             "chrome" => Some("chrome.exe"),
             "edge" => Some("msedge.exe"),
             "brave" => Some("brave.exe"),
-            "coccoc" => Some("browser.exe"),
             "firefox" => Some("firefox.exe"),
             "opera" => Some("opera.exe"),
             "vivaldi" => Some("vivaldi.exe"),
@@ -421,5 +425,12 @@ pub fn running_restore_processes(entries: &[ManifestEntry]) -> Vec<String> {
             }
         }
     }
-    find_running_processes(&watch)
+    let mut found = find_running_processes(&watch);
+    if check_coccoc
+        && crate::win::is_process_running_matching("browser.exe", Some("coccoc"))
+        && !found.iter().any(|p| p.eq_ignore_ascii_case("browser.exe"))
+    {
+        found.push("browser.exe".to_string());
+    }
+    found
 }

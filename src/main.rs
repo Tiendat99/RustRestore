@@ -1,22 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 #![deny(unsafe_op_in_unsafe_fn)]
 
-mod cli;
-mod cng;
-mod crypto;
-mod discovery;
-#[cfg(test)]
-mod e2e_tests;
-mod fs_ops;
-mod i18n;
-mod readiness;
-mod runner;
-mod schedule;
-mod targets;
-mod theme;
-mod ui;
-mod updater;
-mod win;
+use rust_restore::{cli, i18n, ui, win};
 
 fn attach_parent_console_if_needed() {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -127,7 +112,7 @@ fn acquire_gui_single_instance() -> Option<SingleInstanceGuard> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
-    let name = crate::win::to_wide(r"Local\RustRestoreGuiSingleInstance");
+    let name = win::to_wide(r"Local\RustRestoreGuiSingleInstance");
     // SAFETY: `name` is a NUL-terminated UTF-16 string valid for the call duration;
     // null security attributes apply the default process security descriptor.
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
@@ -141,10 +126,10 @@ fn acquire_gui_single_instance() -> Option<SingleInstanceGuard> {
         unsafe {
             CloseHandle(handle);
         }
-        let msg = crate::win::to_wide(
+        let msg = win::to_wide(
             "Rust Restore is already running.\n\nPlease switch to the existing window.",
         );
-        let title = crate::win::to_wide("Rust Restore");
+        let title = win::to_wide("Rust Restore");
         // SAFETY: `msg` and `title` are NUL-terminated UTF-16 buffers valid for the call;
         // a null owner HWND displays a standalone informational dialog.
         unsafe {
@@ -197,12 +182,12 @@ fn main() {
 
     if let Err(err) = ui::run() {
         let lang = i18n::load_or_detect_lang();
-        let msg = crate::win::to_wide(&format!(
+        let msg = win::to_wide(&format!(
             "{}\n\n{:#}",
             i18n::tr(lang, i18n::K::StartupErrPrefix),
             err
         ));
-        let title = crate::win::to_wide(i18n::tr(lang, i18n::K::StartupErrTitle));
+        let title = win::to_wide(i18n::tr(lang, i18n::K::StartupErrTitle));
         // SAFETY: `msg` and `title` are NUL-terminated UTF-16 buffers valid for the duration
         // of the call; a null owner HWND displays a standalone modal error dialog.
         unsafe {
